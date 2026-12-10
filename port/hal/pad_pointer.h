@@ -52,6 +52,17 @@ void hal_padptr_draw_inset(unsigned int *dst, int w, int h, int stride);   /* th
 /* poll_touch saw the real pen (a mouse press) on the touch screen: the pointer steps aside until the pad is used again */
 void hal_padptr_mouse_down(void);
 
+/* WHAT THE SCREEN IN FRONT WANTS (hal/pad_menus.cpp says it once a frame, for a controller with no mouse beside it):
+     AUTO    the rules above
+     FREE    a page only a pen can use (the drawing page): on at once, both sticks and the D-pad move it, as in a minigame
+     SPOTS   a page of buttons: on at once; the menu code puts the arrow on a button, the right stick still moves it anywhere
+     NONE    no pointer here
+   Returns 1 while the pointer is on. A new scene starts at AUTO. */
+enum { PADPTR_AUTO = 0, PADPTR_FREE, PADPTR_SPOTS, PADPTR_NONE };
+int  hal_padptr_screen(int kind);
+void hal_padptr_place(int x, int y);          /* the arrow's tip, DS bottom-screen pixels */
+int  hal_padptr_place_get(int *x, int *y);    /* 0 while the pointer is off */
+
 /* 1 while the pointer is on (for the proof traces and the pad seam that must not double a confirm) */
 int  hal_padptr_on(void);
 

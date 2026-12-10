@@ -6,6 +6,7 @@
 // the matched src files; this is the seam they need to reach the host.
 #include "port_d16.h"
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -536,6 +537,19 @@ void hal_camera_widen_frustum(void)
     long long m4c = data_0209f43c[0x4c / 4];
     data_0209f43c[0x4c / 4] =
         (int)((m4c * (ntr::active_w * 3)) / (ntr::active_h * 4));
+    if (ntr::tall) {
+        /* A TALL PICTURE (ntr/ppu.h) shows as much sideways as the cartridge and more
+           up and down: the half angle (byte 0x58, 65536 to the circle) grows so that
+           its tangent is the cartridge's over ds_view_y(). The aspect scaled above
+           then gives the old width back. */
+        unsigned short *const fov = (unsigned short *)&data_0209f43c[0x58 / 4];
+        const double turn = 6.283185307179586 / 65536.0;
+        const unsigned short was = *fov;
+        *fov = (unsigned short)(std::atan(std::tan(was * turn) / ntr::ds_view_y()) / turn + 0.5);
+        _ZN8dClipper19UpdateFrustumPlanesEv(&data_0209f43c);
+        *fov = was;
+        return;
+    }
     _ZN8dClipper19UpdateFrustumPlanesEv(&data_0209f43c);
 }
 

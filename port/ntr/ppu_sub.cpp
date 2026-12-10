@@ -2195,7 +2195,7 @@ void hr_build(const SubFramebuffer &fb, uint32_t dispcnt, const uint8_t *skip)
     HrSlot &hs = g_hr[g_hr_slot & 1];
     hs.valid = false;
     const int pol = g_hr_policy ? g_hr_policy() : 0;
-    const int S = active_h / SUB_H;
+    const int S = ds_scale();
     if (!(pol & 3) || S < 2 || S > 8) return;
     const unsigned disp_mode = (dispcnt >> 16) & 3;
     if (disp_mode == 0 || ((dispcnt >> 7) & 1)) return;
@@ -2434,7 +2434,7 @@ int caphr_score(const CapHr &c, const SubFramebuffer &fb)
 void caphr_overlay(const SubFramebuffer &fb)
 {
     const int pol = g_hr_policy ? g_hr_policy() : 0;
-    const int S = active_h / SUB_H;
+    const int S = ds_scale();
     if (!(pol & 4) || S < 2 || S > 8) return;
     const auto t0 = std::chrono::steady_clock::now();
     int best = -1, bs = 0;
@@ -5275,7 +5275,7 @@ StackLayout stack_layout(int gap_ds, int head_ds, int obj_shift_ds,
        tiers active_h/active_w equal SCREEN_H/STACK_W and this is unchanged; on
        NTR_WIDE_RT the toggle picks 512x384 (scale 2, width 512 -- the old 2x
        stacked image, pan_x0 0) or 1024x576 (scale 3, width 1024, pan_x0 128). */
-    l.scale = active_h / SUB_H;
+    l.scale = ds_scale();    /* active_h / SUB_H; a tall picture counts its columns (ntr/ppu.h) */
     l.w = active_w;
     /* THE PANEL BOX FIRST, because the regions are sized from it. See the
        note on pan_x0 / pan_w / pan_h in ntr/ppu.h. */
@@ -5557,7 +5557,7 @@ static void wipe_star_stacked(uint32_t *dst, int dst_w, int x0, int y0, float s,
 
 static void wipe_circle_stacked(uint32_t *dst, int dst_w, int a_y, int a_rows, int b_y, int b_x0, int b_rows)
 {
-    if (active_h < 576) return;
+    if ((tall ? a_rows : active_h) < 576) return;
     static int off = -1;
     if (off < 0) { const char *e = std::getenv("SM64DS_WIPE_SMOOTH"); off = (e && *e == '0') ? 1 : 0; }
     if (off) return;
@@ -5788,7 +5788,7 @@ void ppu_compose_stacked(const uint32_t *top, const SubFramebuffer &sub,
      * stride dst_w), so the engine-A copy is row-wise across the two strides. */
     if (lay.pan_x0 > 0) {
         const int px0 = lay.pan_x0, pw = lay.pan_w;
-        const int ry = active_h / SUB_H;   /* uniform scale, both axes */
+        const int ry = ds_scale();   /* uniform scale, both axes */
 
         /* Engine A verbatim and full width, exactly as the square path does it.
            Its screen is top_h rows tall in the upper position (all of active_h)
@@ -5891,7 +5891,8 @@ void ppu_compose_stacked(const uint32_t *top, const SubFramebuffer &sub,
     // somewhere to draw, and the spelled-out number has been wrong since
     // (found by run link100, lane INT20). The loop below always read the
     // constant; only the prose was stale.
-    for (int y = 0; y < active_h; ++y)
+    const int sh = tall ? lay.top_h : active_h;   /* a tall picture's screens are shorter than its frame */
+    for (int y = 0; y < sh; ++y)
         std::memcpy(dst + (size_t)(a_y + y) * dst_w,
                     top + (size_t)y * SCREEN_W, (size_t)active_w * 4);
 
@@ -5917,13 +5918,13 @@ void ppu_compose_stacked(const uint32_t *top, const SubFramebuffer &sub,
        masking it in blend_apply instead is what keeps it lit. evy/to_white
        stay live below for the gap band's own seam/straddle fade, a host UI
        element and not part of the DS raster. */
-    const int rx = active_w / SUB_W, ry = active_h / SUB_H;
+    const int rx = active_w / SUB_W, ry = sh / SUB_H;
     /* MGHIRES1: the render-scale panel when hr_build made one for this picture */
-    const uint32_t *hrs = (ry >= 2 && rx == ry && active_w == SUB_W * rx && active_h == SUB_H * ry) ? hr_for(sub, ry) : nullptr;
-    for (int y = 0; hrs && y < active_h; ++y)
+    const uint32_t *hrs = (ry >= 2 && rx == ry && active_w == SUB_W * rx && sh == SUB_H * ry) ? hr_for(sub, ry) : nullptr;
+    for (int y = 0; hrs && y < sh; ++y)
         std::memcpy(dst + (size_t)(b_y + y) * dst_w, hrs + (size_t)y * active_w, (size_t)active_w * 4);
-    for (int y = 0; !hrs && y < active_h; ++y) {
-        const int sy = ry > 0 ? y / ry : (y * SUB_H) / active_h;
+    for (int y = 0; !hrs && y < sh; ++y) {
+        const int sy = ry > 0 ? y / ry : (y * SUB_H) / sh;
         const uint32_t *src = sub.px[sy < SUB_H ? sy : SUB_H - 1];
         uint32_t *out = dst + (size_t)(b_y + y) * dst_w;
         for (int x = 0; x < active_w; ++x) {
@@ -5977,7 +5978,7 @@ void ppu_compose_stacked(const uint32_t *top, const SubFramebuffer &sub,
        what it was before this existed. */
     hinge_paint(dst, dst_w, lay);
 
-    wipe_circle_stacked(dst, dst_w, a_y, active_h, b_y, -1, active_h);
+    wipe_circle_stacked(dst, dst_w, a_y, sh, b_y, -1, sh);
 }
 
 /* MGINTERP1: engine B's panel of the stacked image only, the same nearest scale-up ppu_compose_stacked makes into the same
@@ -5988,7 +5989,7 @@ void ppu_compose_sub_panel(const SubFramebuffer &sub, uint32_t *dst, const Stack
     if (!dst) return;
     const int b_y = lay.main_lower ? lay.top_y : lay.bottom_y;
     if (lay.pan_x0 > 0) {
-        const int px0 = lay.pan_x0, pw = lay.pan_w, ry = active_h / SUB_H, dst_w = lay.w;
+        const int px0 = lay.pan_x0, pw = lay.pan_w, ry = ds_scale(), dst_w = lay.w;
         if (ry <= 0) return;
         /* MGHIRES1: the render-scale panel, as ppu_compose_stacked takes it */
         if (const uint32_t *hrp = (ry >= 2 && pw == SUB_W * ry && lay.pan_h <= SUB_H * ry) ? hr_for(sub, ry) : nullptr) {
@@ -6009,14 +6010,15 @@ void ppu_compose_sub_panel(const SubFramebuffer &sub, uint32_t *dst, const Stack
         }
         return;
     }
-    const int rx = active_w / SUB_W, ry = active_h / SUB_H, dst_w = lay.w;
-    if (const uint32_t *hrs = (ry >= 2 && rx == ry && active_w == SUB_W * rx && active_h == SUB_H * ry) ? hr_for(sub, ry) : nullptr) {
-        for (int y = 0; y < active_h; ++y)
+    const int sh = tall ? lay.pan_h : active_h;
+    const int rx = active_w / SUB_W, ry = sh / SUB_H, dst_w = lay.w;
+    if (const uint32_t *hrs = (ry >= 2 && rx == ry && active_w == SUB_W * rx && sh == SUB_H * ry) ? hr_for(sub, ry) : nullptr) {
+        for (int y = 0; y < sh; ++y)
             std::memcpy(dst + (size_t)(b_y + y) * dst_w, hrs + (size_t)y * active_w, (size_t)active_w * 4);
         return;
     }
-    for (int y = 0; y < active_h; ++y) {
-        const int sy = ry > 0 ? y / ry : (y * SUB_H) / active_h;
+    for (int y = 0; y < sh; ++y) {
+        const int sy = ry > 0 ? y / ry : (y * SUB_H) / sh;
         const uint32_t *src = sub.px[sy < SUB_H ? sy : SUB_H - 1];
         uint32_t *out = dst + (size_t)(b_y + y) * dst_w;
         for (int x = 0; x < active_w; ++x) {

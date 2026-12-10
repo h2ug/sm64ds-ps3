@@ -15,6 +15,7 @@
             ROM's cursor (data_ov007_02103360) names 7 while it is selected.
    Nothing here draws or reads a device. */
 #include "settings_page.h"
+#include "pad_menus.h"
 
 #include <stdint.h>
 
@@ -42,6 +43,10 @@ enum { TGT_NONE = 0, TGT_PAUSE = 1, TGT_TITLE = 2 };
 int armed_target()
 {
     if (settings_page_open()) return TGT_NONE;
+#ifdef PORT_PLATFORM_WASM
+    if (hal_padmenu_pause_main()) return TGT_PAUSE;
+    if (hal_padmenu_title_main()) return TGT_TITLE;
+#endif
     return TGT_NONE;
 }
 
@@ -57,7 +62,11 @@ int wrench_box(int *x0, int *y0, int *x1, int *y1)
    ROM sees it, in either menu mode: a stylus on the button's box, or a confirm while the ROM's cursor is on it. */
 int title_main_page()
 {
+#ifdef PORT_PLATFORM_WASM
+    return hal_padmenu_title_main();
+#else
     return 0;   /* the page reader (port_title_page_state) is not in the plain build: no title page is a host page here */
+#endif
 }
 
 /* NAME1: the file select page itself (top 0, element machine 5), and the ROM cursor's element (0xff = not shown) */
@@ -200,10 +209,21 @@ extern "C" int settings_page_hook_touch(unsigned char down, unsigned char sx, un
     if (tgt == TGT_PAUSE) {
         const unsigned st = sPauseState;
         const unsigned y0 = st == 1 ? 0x70u : 0x68u;
+#ifdef PORT_PLATFORM_WASM      /* the row above, Controls, too: pad_menus.h says why */
+        const int controls = (unsigned char)(sx - 8) < 0xf0 && (unsigned char)(sy - (y0 - 0x28u)) < 0x20;
+        if (controls || ((unsigned char)(sx - 8) < 0xf0 && (unsigned char)(sy - y0) < 0x20)) {
+            settings_page_open_on(controls ? SP_TAB_CONTROLS : SP_TAB_GENERAL);
+            settings_page_set_source(tgt); settings_page_request(); return 1;
+        }
+#else
         if ((unsigned char)(sx - 8) < 0xf0 && (unsigned char)(sy - y0) < 0x20) { settings_page_set_source(tgt); settings_page_request(); return 1; }
+#endif
     } else {
         int x0, y0, x1, y1;
         wrench_box(&x0, &y0, &x1, &y1);
+#ifdef PORT_PLATFORM_WASM
+        settings_page_open_on(SP_TAB_GENERAL);
+#endif
         if (sx >= x0 && sx < x1 && sy >= y0 && sy < y1) { settings_page_set_source(tgt); settings_page_request(); return 1; }
     }
     return 0;

@@ -600,12 +600,24 @@ static inline void menu_wide_place(float &cx, float &cy, float cw) {
     }
 }
 
+/* THE TALL PICTURE (ntr/ppu.h): there the field grows up and down instead of sideways,
+   so the sideways factor is 1 and clip.y takes tall_squeeze(). A game viewport smaller
+   than the screen (the ending's letterbox) is placed at the DS's own scale by the
+   VIEWPORT case and needs no squeeze. */
+static inline float persp_widen() {
+    if (tall && !present_native()) return 1.0f;
+    return (4.0f / 3.0f) * ((float)present_h() / (float)present_w());
+}
+static inline float tall_squeeze() {
+    return tall && g.vp_h == active_h ? ds_view_y() : 1.0f;
+}
+
 __forceinline Vec4 view_to_clip(const Vec4 &view) {
     Vec4 c = mul(view, g.proj);
     if (g.proj.m[3] != 0.0f || g.proj.m[7] != 0.0f || g.proj.m[11] != 0.0f) {
-        const float widen =
-            (4.0f / 3.0f) * ((float)present_h() / (float)present_w());
+        const float widen = persp_widen();
         c.x *= widen;
+        if (tall) c.y *= tall_squeeze();
     }
     return c;
 }
@@ -1130,8 +1142,8 @@ static void smooth_emit_grid_cpu(const float *pts, int tf, const SmoothVertex s[
     const Mat &pj = proj_in ? *proj_in : g.proj;
     const bool persp = pj.m[3] != 0.0f || pj.m[7] != 0.0f ||
                        pj.m[11] != 0.0f;
-    const float widen = widen_in ? *widen_in : persp
-        ? (4.0f / 3.0f) * ((float)present_h() / (float)present_w()) : 1.0f;
+    const float widen = widen_in ? *widen_in : persp ? persp_widen() : 1.0f;
+    const float squeeze = tall && persp ? tall_squeeze() : 1.0f;
     /* The barycentric weights of every grid point, from the kernel's table:
        the floats the old loop recomputed (ia * (1/tf), 1 - a - b clamped). */
     const SmoothGridTable &T = *smooth_grid_table(tf);
@@ -1191,7 +1203,7 @@ static void smooth_emit_grid_cpu(const float *pts, int tf, const SmoothVertex s[
         _mm_storeu_ps(vv, vw);
         GxVertex &o = v[i];
         o.x = persp ? cv[0] * widen : cv[0];
-        o.y = cv[1]; o.z = cv[2]; o.w = cv[3];
+        o.y = tall ? cv[1] * squeeze : cv[1]; o.z = cv[2]; o.w = cv[3];
         o.vx = vv[0]; o.vy = vv[1]; o.vz = vv[2]; o.vw = vv[3];
         SmoothVertex at;
         smooth_grid_attrs_inline(s[0], s[1], s[2], T.a[i], T.b[i], T.c[i], at);
@@ -1319,8 +1331,7 @@ static bool grid_defer_try(const float *pts, long pool_off, int tf,
     }
     const Mat &pj = g.proj;
     const bool persp = pj.m[3] != 0.0f || pj.m[7] != 0.0f || pj.m[11] != 0.0f;
-    const float widen = persp
-        ? (4.0f / 3.0f) * ((float)present_h() / (float)present_w()) : 1.0f;
+    const float widen = persp ? persp_widen() : 1.0f;
     /* the eight corners of the box through the position matrix and the
        projection: near-plane test and the screen box in one pass. The box of
        a set of points that is wholly in front of the near plane projects to a
@@ -1354,10 +1365,11 @@ static bool grid_defer_try(const float *pts, long pool_off, int tf,
                 vz = _mm_add_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(px, S4(xm[2])), _mm_mul_ps(py, S4(xm[6]))), _mm_mul_ps(pz, S4(xm[10]))), S4(xm[14]));
             }
             __m128 cx = _mm_add_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(vx, S4(pm[0])), _mm_mul_ps(vy, S4(pm[4]))), _mm_mul_ps(vz, S4(pm[8]))), S4(pm[12]));
-            const __m128 cy = _mm_add_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(vx, S4(pm[1])), _mm_mul_ps(vy, S4(pm[5]))), _mm_mul_ps(vz, S4(pm[9]))), S4(pm[13]));
+            __m128 cy = _mm_add_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(vx, S4(pm[1])), _mm_mul_ps(vy, S4(pm[5]))), _mm_mul_ps(vz, S4(pm[9]))), S4(pm[13]));
             const __m128 cz = _mm_add_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(vx, S4(pm[2])), _mm_mul_ps(vy, S4(pm[6]))), _mm_mul_ps(vz, S4(pm[10]))), S4(pm[14]));
             const __m128 cw = _mm_add_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(vx, S4(pm[3])), _mm_mul_ps(vy, S4(pm[7]))), _mm_mul_ps(vz, S4(pm[11]))), S4(pm[15]));
             if (persp) cx = _mm_mul_ps(cx, S4(widen));
+            if (tall && persp) cy = _mm_mul_ps(cy, S4(tall_squeeze()));
             if (persp) {
                 const __m128 nd = _mm_add_ps(cz, cw);
                 const __m128 thr = _mm_mul_ps(S4(1e-4f), _mm_add_ps(_mm_and_ps(cz, absmask), _mm_and_ps(cw, absmask)));
@@ -2817,6 +2829,13 @@ void exec(unsigned cmd, const uint32_t *p, int np) {   /* a full-width argument 
             g.vp_y = py + y1 * ph / 192;
             g.vp_w = (x2 - x1 + 1) * pw / 256;
             g.vp_h = (y2 - y1 + 1) * ph / 192;
+            if (tall && !present_native() && (y1 != 0 || y2 != 191)) {
+                /* a tall level: a part of the screen keeps the DS's scale and its place
+                   in the DS's rows, which sit in the middle of the picture */
+                const int rows = ds_rows(), top = (active_h - rows) / 2;
+                g.vp_y = top + y1 * rows / 192;
+                g.vp_h = (y2 - y1 + 1) * rows / 192;
+            }
             ++g.vp_writes;
             break;
         }

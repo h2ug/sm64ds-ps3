@@ -45,8 +45,12 @@ struct State {
     int last_hx, last_hy;      /* menu mode: where the hover was last pushed */
     int stick_was;             /* the right stick was past the dead zone last frame */
     int idle;                  /* frames with no stick push and no pen (outside a minigame the pointer goes away after about four seconds of that) */
+    int kind;                  /* the PADPTR_* it was last driven with */
 };
 State S;
+
+int g_kind;                    /* what the screen in front wants (hal_padptr_screen) */
+int g_place, g_place_x, g_place_y;     /* a place asked for and not taken yet: a new screen's reset must not lose it */
 
 /* what the render side reads (the picture can be built on another thread than the frame step) */
 std::atomic<int> g_on{0}, g_mode{0}, g_x{0}, g_y{0}, g_down{0}, g_hint{0}, g_mg{0};
@@ -149,7 +153,11 @@ void draw_arrow(unsigned int *img, int stride, int w, int h, int tx, int ty, int
 /* the hint on a dark plate, centred on cx, its top at ty; the font pixel is as big as fits in maxw (1..3) */
 void draw_hint(unsigned int *img, int stride, int w, int h, int cx, int ty, int maxw, int minigame)
 {
+#ifdef PORT_PLATFORM_WASM     /* no letter: the same button has another name on every pad */
+    const char *t = minigame ? "STICK OR D-PAD MOVES THE POINTER, JUMP TAPS" : "RIGHT STICK MOVES THE POINTER, JUMP TAPS";
+#else
     const char *t = minigame ? "STICK OR D-PAD MOVES THE POINTER, A TAPS" : "RIGHT STICK MOVES THE POINTER, A TAPS";
+#endif
     const int n = (int)strlen(t);
     int s = (maxw - 24) / (n * 6);
     if (s < 1) s = 1;
@@ -197,13 +205,19 @@ extern "C" void hal_padptr_frame(const PadPtrIn *in, PadPtrOut *out)
     { int ix, iy, iw, ih; if (hal_sub_inset_rect(&ix, &iy, &iw, &ih)) mode = MODE_INSET; }
     /* the settings page owns the controller (its own cursor, tabs on the bumpers) */
     if (mode == MODE_MENU && settings_page_swallow_back()) mode = MODE_NONE;
-    const int mg = is_minigame(scene);
-    g_mg.store(mg);
+    if (scene != S.scene && S.scene != -2) g_kind = PADPTR_AUTO;     /* the last screen's wish is not the new one's */
+    const int kind = g_kind;
+    if (kind == PADPTR_NONE) mode = MODE_NONE;
+    const int mg = is_minigame(scene) && kind != PADPTR_SPOTS;
+    const int all = mg || kind == PADPTR_FREE;         /* both sticks and the D-pad move it */
+    const int asked = kind == PADPTR_FREE || kind == PADPTR_SPOTS;
+    g_mg.store(all);
 
     if (!in->pad_live || mode == MODE_NONE) {
         if (S.on && trace_on()) fprintf(stderr, "[padptr] f%d off (%s)\n", in->frame, !in->pad_live ? "no pad" : "no touch surface");
         S.on = 0; S.down = 0; S.hold = 0; S.hint = 0;
         S.mode = -1; S.scene = -2;                       /* the next live frame is a fresh start */
+        S.kind = kind;
         publish();
         return;
     }
@@ -213,6 +227,17 @@ extern "C" void hal_padptr_frame(const PadPtrIn *in, PadPtrOut *out)
         S.armed = in->confirm ? 0 : 1;                  /* the A that brought us here is not a tap */
         g_mouse.store(0);
         reset_pos(mode, &S.x256, &S.y256);
+        S.kind = kind;
+    }
+    if (kind != S.kind) {                               /* another page of the same screen */
+        S.kind = kind;
+        S.armed = in->confirm ? 0 : 1;
+        S.hold = 0; S.down = 0; S.hint = 0;
+        if (kind == PADPTR_AUTO && !mg) S.on = 0;       /* its buttons are the game's again */
+    }
+    if (g_place) {
+        g_place = 0;
+        S.x256 = g_place_x * 256; S.y256 = g_place_y * 256;
     }
 
     const int rs = iabs(in->rx) > iabs(in->ry) ? iabs(in->rx) : iabs(in->ry);
@@ -220,20 +245,20 @@ extern "C" void hal_padptr_frame(const PadPtrIn *in, PadPtrOut *out)
     const int rs_on = rs > 8192;                        /* the stick is past the dead zone: it moves the pointer, and counts as use */
     const int rs_push = rs > 16000;                     /* a deliberate push (about half way): what switches the pointer on, so a drifting stick never does */
     const int dpad = in->dpad & 15;
-    const int act = rs_push || (mg && (dpad || ls > 16000)) || (mg && in->confirm && S.armed);   /* the pad is being used */
+    const int act = rs_push || ((all || asked) && (dpad || ls > 16000 || (in->confirm && S.armed)));   /* the pad is being used */
     if (act) g_mouse.store(0);
 
     if (!S.on) {
         /* switched on by the right stick anywhere; in a minigame by any use of the pad (nothing else on that screen takes it); never while the mouse is the pen */
-        if (act && !g_mouse.load()) {
+        if ((act || asked) && !g_mouse.load()) {
             S.on = 1;
-            if (!S.hint_done && !in->confirm) { S.hint = 360; S.hint_done = 1; }
+            if (!S.hint_done && !in->confirm && kind != PADPTR_SPOTS) { S.hint = 360; S.hint_done = 1; }
             if (trace_on()) fprintf(stderr, "[padptr] f%d on scene=%d mode=%d at %d,%d\n", in->frame, scene, mode, S.x256 / 256, S.y256 / 256);
         }
     } else if (g_mouse.load()) {
         S.on = 0; S.down = 0; S.hold = 0; S.hint = 0;
         if (trace_on()) fprintf(stderr, "[padptr] f%d off (the mouse took over)\n", in->frame);
-    } else if (!mg && (dpad || ls > 24000) && !rs_on) {
+    } else if (!mg && !asked && (dpad || ls > 24000) && !rs_on) {
         /* the D-pad and the left stick belong to the game's own cursor outside a minigame: hand them back */
         S.on = 0; S.down = 0; S.hold = 0; S.hint = 0;
         if (trace_on()) fprintf(stderr, "[padptr] f%d off (buttons handed back)\n", in->frame);
@@ -241,7 +266,7 @@ extern "C" void hal_padptr_frame(const PadPtrIn *in, PadPtrOut *out)
     S.stick_was = rs_on;
     if (S.on) {
         if (rs_on || in->confirm || S.down) S.idle = 0; else ++S.idle;
-        if (!mg && S.idle > 240) {                      /* the pointer was left alone: give the buttons back */
+        if (!mg && !asked && S.idle > 240) {            /* the pointer was left alone: give the buttons back */
             S.on = 0; S.down = 0; S.hold = 0; S.hint = 0; S.idle = 0;
             if (trace_on()) fprintf(stderr, "[padptr] f%d off (idle)\n", in->frame);
         }
@@ -259,12 +284,12 @@ extern "C" void hal_padptr_frame(const PadPtrIn *in, PadPtrOut *out)
     }
     int vx = stick_speed(in->rx, 4 * 256);
     int vy = -stick_speed(in->ry, 4 * 256);
-    if (mg) {       /* a minigame has no other use for the left stick: it moves the pointer too (the faster of the two sticks wins per axis) */
+    if (all) {      /* a minigame has no other use for the left stick: it moves the pointer too (the faster of the two sticks wins per axis) */
         const int lvx = stick_speed(in->lx, 4 * 256), lvy = -stick_speed(in->ly, 4 * 256);
         if (iabs(lvx) > iabs(vx)) vx = lvx;
         if (iabs(lvy) > iabs(vy)) vy = lvy;
     }
-    if (mg && dpad) {
+    if (all && dpad) {
         ++S.dpad_frames;
         const int sp = S.dpad_frames > 30 ? 896 : 512;
         if (dpad & 8) vx += sp;
@@ -310,7 +335,7 @@ extern "C" void hal_padptr_frame(const PadPtrIn *in, PadPtrOut *out)
     }
 
     out->eat_confirm = 1;
-    out->eat_dpad = mg ? 1 : 0;
+    out->eat_dpad = mg || asked ? 1 : 0;
     if (trace_on() && (S.down != was_down || (in->frame % 30) == 0 || trace_on() == 2))
         fprintf(stderr, "[padptr] f%d pos=%d,%d down=%d\n", in->frame, S.x256 / 256, S.y256 / 256, S.down);
     publish();
@@ -326,6 +351,34 @@ extern "C" int hal_padptr_poll(int *mode, int *x, int *y)
 }
 
 extern "C" int hal_padptr_on(void) { return g_on.load(); }
+
+extern "C" int hal_padptr_screen(int kind)
+{
+    if (kind != g_kind && trace_on()) fprintf(stderr, "[padptr] screen wants %d (was %d)\n", kind, g_kind);
+    g_kind = kind;
+    if (kind == PADPTR_NONE && S.on) {                         /* at once: a level has no pointer frame that would do it */
+        S.on = 0; S.down = 0; S.hold = 0; S.hint = 0;
+        publish();
+    }
+    return g_on.load();
+}
+
+extern "C" void hal_padptr_place(int x, int y)
+{
+    g_place = 1; g_place_x = x; g_place_y = y;
+    if (S.on) {                                                /* seen and tapped at the new place from this frame on */
+        S.x256 = x * 256; S.y256 = y * 256;
+        publish();
+    }
+}
+
+extern "C" int hal_padptr_place_get(int *x, int *y)
+{
+    if (!S.on) return 0;
+    *x = S.x256 / 256;
+    *y = S.y256 / 256;
+    return 1;
+}
 
 extern "C" void hal_padptr_draw_stacked(unsigned int *img, int w, int h)
 {

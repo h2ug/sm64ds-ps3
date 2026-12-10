@@ -1,6 +1,6 @@
-/* port/wasm/host_linux/testaid.c -- pictures out and input in, for unattended runs.
+/* port/wasm/host_common/testaid.c -- pictures out and input in, for unattended runs.
  *
- * All off unless the environment asks:
+ * All off unless the environment asks (on the PS3 that is USRDIR/options.txt, main.c):
  *
  *   SM64_HOST_SHOTS=DIR[:EVERY]   every EVERY-th picture shown (default 60) goes to
  *                                 DIR/shot_NNNNNN.png. They hold game graphics: keep
@@ -14,20 +14,23 @@
  *                                 vsync). Q > 0: pictures wait their turn, at most Q of
  *                                 them, and a picture handed over while Q wait blocks until
  *                                 the next refresh (vsync). Reports what a player would see.
- *   SM64_HOST_HIDDEN=1            with a real video driver: the window is made but never shown.
+ *   SM64_HOST_HIDDEN=1            Linux, with a real video driver: the window is made but never shown.
+ *   SM64_HOST_WINDOW=1280x720     Linux: the window has this size whatever the game asks for, which is
+ *                                 how the PS3 host does it.
  *   SM64_HOST_FRAMES=N            close the window after N pictures (the module's own
  *                                 way out, so its end-of-run report still prints).
  *   SM64_HOST_TURBO=1             never sleep: a wait moves the clock on instead (wasi.c).
+ *   SM64_HOST_TURBO=2             the same on a made-up clock, so that two runs show exactly the
+ *                                 same pictures, also on different hosts.
  *   SM64_HOST_SCRIPT="..."        input, by picture number; entries separated by spaces:
- *         300:Return              tap a key (SDL scancode name; _ for a space) for 6 pictures
+ *         300:Return              tap a key (Return, Escape, Up, ...; _ for a space) for 6 pictures
  *         300-420:Up              hold it from picture 300 to 420
  *         300:@240,600            touch (left button) at that client position for 6 pictures
  *         300-420:@240,600        hold the touch
  *         300-420:stick=0.5,1     left analog stick (+y is up); this plugs in a virtual pad
  *         300:pad=A               pad button: A B X Y START BACK LB RB UP DOWN LEFT RIGHT
  *
- * Headless: SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy. */
-#include <SDL2/SDL.h>
+ * Headless on Linux: SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -125,7 +128,7 @@ static void parse(const char *script)
             e.kind = K_KEY;
             for (char *c = what; *c; ++c)
                 if (*c == '_') *c = ' ';
-            e.vk = port_sdl_vk(SDL_GetScancodeFromName(what));
+            e.vk = host_vk_by_name(what);
             if (!e.vk) host_fatal("SM64_HOST_SCRIPT: unknown key \"%s\"", what);
         }
         g_e = realloc(g_e, (size_t)(g_n + 1) * sizeof *g_e);
@@ -165,64 +168,63 @@ uint32_t aid_shown(void) { return g_shown; }
 /* SM64_HOST_BURST */
 #define BURST_MAX 240
 static struct {
-    uint8_t *px;
+    uint32_t *px;
     int w, h;
     uint32_t n;
     double ms;
 } g_burst[BURST_MAX];
 static uint32_t g_burst_n;
 
-static void shot_as(uint32_t n, const uint8_t *bgrx, int w, int h, int pitch)
+static double now_ms(void) { return (double)host_clock_ns(0) / 1e6; }
+
+static void shot_as(uint32_t n, const uint32_t *px, int w, int h, int pitch)
 {
     uint8_t *rgb = malloc((size_t)w * (size_t)h * 3);
     if (!rgb) return;
-    for (int y = 0; y < h; ++y)
+    for (int y = 0; y < h; ++y) {
+        const uint32_t *row = (const uint32_t *)((const uint8_t *)px + (size_t)y * (size_t)pitch);
         for (int x = 0; x < w; ++x) {
-            const uint8_t *s = bgrx + (size_t)y * (size_t)pitch + (size_t)x * 4;
             uint8_t *d = rgb + ((size_t)y * (size_t)w + (size_t)x) * 3;
-            d[0] = s[2];
-            d[1] = s[1];
-            d[2] = s[0];
+            d[0] = (uint8_t)(row[x] >> 16);
+            d[1] = (uint8_t)(row[x] >> 8);
+            d[2] = (uint8_t)row[x];
         }
+    }
     char path[600];
     snprintf(path, sizeof path, "%s/shot_%06u.png", g_dir, n);
-    if (!stbi_write_png(path, w, h, 3, rgb, w * 3)) fprintf(stderr, "[host] cannot write %s\n", path);
+    if (!stbi_write_png(path, w, h, 3, rgb, w * 3)) host_log("[host] cannot write %s\n", path);
     free(rgb);
 }
 
-static void burst(const uint8_t *bgrx, int w, int h, int pitch)
+static void burst(const uint32_t *src, int w, int h, int pitch)
 {
     if (g_burst_n < BURST_MAX) {
-        uint8_t *px = malloc((size_t)w * (size_t)h * 4);
+        uint32_t *px = malloc((size_t)w * (size_t)h * 4);
         if (px) {
-            for (int y = 0; y < h; ++y) memcpy(px + (size_t)y * (size_t)w * 4, bgrx + (size_t)y * (size_t)pitch, (size_t)w * 4);
+            for (int y = 0; y < h; ++y)
+                memcpy(px + (size_t)y * (size_t)w, (const uint8_t *)src + (size_t)y * (size_t)pitch, (size_t)w * 4);
             g_burst[g_burst_n].px = px;
             g_burst[g_burst_n].w = w;
             g_burst[g_burst_n].h = h;
             g_burst[g_burst_n].n = g_shown;
-            g_burst[g_burst_n].ms = (double)SDL_GetPerformanceCounter() * 1000.0 / (double)SDL_GetPerformanceFrequency();
+            g_burst[g_burst_n].ms = now_ms();
             ++g_burst_n;
         }
     }
     if (g_shown != g_burst_b) return;
     for (uint32_t i = 0; i < g_burst_n; ++i) {
-        fprintf(stderr, "[host] burst: picture %u at %.2f ms\n", g_burst[i].n, g_burst[i].ms - g_burst[0].ms);
+        host_log("[host] burst: picture %u at %.2f ms\n", g_burst[i].n, g_burst[i].ms - g_burst[0].ms);
         shot_as(g_burst[i].n, g_burst[i].px, g_burst[i].w, g_burst[i].h, g_burst[i].w * 4);
         free(g_burst[i].px);
     }
     g_burst_n = 0;
 }
 
-static double now_ms(void)
-{
-    return (double)SDL_GetPerformanceCounter() * 1000.0 / (double)SDL_GetPerformanceFrequency();
-}
-
 static void disp_report(void)
 {
     if (!g_disp.refreshes) return;
-    fprintf(stderr, "[host] display: %u refreshes, %u showed a new picture, %u repeated one (longest repeat %u), %u pictures never shown, %.1f ms waited\n",
-            g_disp.refreshes, g_disp.fresh, g_disp.repeats, g_disp.longest, g_disp.lost, g_disp.waited);
+    host_log("[host] display: %u refreshes, %u showed a new picture, %u repeated one (longest repeat %u), %u pictures never shown, %.1f ms waited\n",
+             g_disp.refreshes, g_disp.fresh, g_disp.repeats, g_disp.longest, g_disp.lost, g_disp.waited);
 }
 
 static void disp_run_to(double t)
@@ -254,7 +256,7 @@ static double disp_present(void)   /* milliseconds waited */
     if (!g_disp.next) g_disp.next = t + g_disp.phase;
     disp_run_to(t);
     while (g_disp.depth && g_disp.q >= g_disp.depth) {
-        if (g_disp.next - t > 1.5) SDL_Delay((Uint32)(g_disp.next - t - 1.0));
+        if (g_disp.next - t > 1.5) host_sleep_ns((uint64_t)((g_disp.next - t - 1.0) * 1e6));
         t = now_ms();
         disp_run_to(t);
     }
@@ -264,11 +266,17 @@ static double disp_present(void)   /* milliseconds waited */
     return t - t0;
 }
 
-/* One picture went out (rows top-down, B,G,R,X). */
-uint32_t aid_present(const uint8_t *bgrx, int w, int h, int pitch)
+static int in_burst(void) { return g_burst_b && g_shown >= g_burst_a && g_shown <= g_burst_b; }
+
+int aid_wants(void) { return g_dir[0] && (in_burst() || g_shown % g_every == 0); }
+
+/* One picture went out. */
+uint32_t aid_present(const uint32_t *px, int w, int h, int pitch)
 {
-    if (g_dir[0] && g_burst_b && g_shown >= g_burst_a && g_shown <= g_burst_b) burst(bgrx, w, h, pitch);
-    else if (g_dir[0] && g_shown % g_every == 0) shot_as(g_shown, bgrx, w, h, pitch);
+    if (px && aid_wants()) {
+        if (in_burst()) burst(px, w, h, pitch);
+        else shot_as(g_shown, px, w, h, pitch);
+    }
     double waited = disp_present();
     ++g_shown;
     for (int i = 0; i < g_n; ++i) {
@@ -277,12 +285,12 @@ uint32_t aid_present(const uint8_t *bgrx, int w, int h, int pitch)
         if (on == e->on) continue;
         e->on = on;
         uint32_t at = (uint32_t)(uint16_t)e->x | ((uint32_t)(uint16_t)e->y << 16);
-        if (e->kind == K_KEY) push(on ? 0x0100 : 0x0101, (uint32_t)port_sdl_vk_msg(e->vk), on ? 1u : 0xC0000001u);
+        if (e->kind == K_KEY) push(on ? 0x0100 : 0x0101, (uint32_t)aid_vk_msg(e->vk), on ? 1u : 0xC0000001u);
         if (e->kind == K_TOUCH) {
             if (on) push(0x0200, 0, at);                     /* WM_MOUSEMOVE first */
             push(on ? 0x0201 : 0x0202, on ? 1 : 0, at);      /* WM_LBUTTONDOWN / UP */
         }
-        fprintf(stderr, "[host] script: picture %u, entry %d %s\n", g_shown, i, on ? "down" : "up");
+        host_log("[host] script: picture %u, entry %d %s\n", g_shown, i, on ? "down" : "up");
     }
     if (g_limit && g_shown == g_limit) push(0x0010, 0, 0);   /* WM_CLOSE */
     return (uint32_t)(waited * 1000.0);
@@ -298,11 +306,20 @@ int aid_poll(uint32_t *msg, uint32_t *wp, uint32_t *lp)
     return 1;
 }
 
+/* The VK the window procedure sees: Windows reports generic shift/ctrl/alt there. */
+int aid_vk_msg(int vk)
+{
+    if (vk == 0xA0 || vk == 0xA1) return 0x10;
+    if (vk == 0xA2 || vk == 0xA3) return 0x11;
+    if (vk == 0xA4 || vk == 0xA5) return 0x12;
+    return vk;
+}
+
 int aid_key(int vk)
 {
     for (int i = 0; i < g_n; ++i) {
         if (!g_e[i].on) continue;
-        if (g_e[i].kind == K_KEY && (g_e[i].vk == vk || port_sdl_vk_msg(g_e[i].vk) == vk)) return 1;
+        if (g_e[i].kind == K_KEY && (g_e[i].vk == vk || aid_vk_msg(g_e[i].vk) == vk)) return 1;
         if (g_e[i].kind == K_TOUCH && vk == 1) return 1;
     }
     return 0;

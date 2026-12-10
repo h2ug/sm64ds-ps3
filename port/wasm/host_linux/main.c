@@ -1,14 +1,16 @@
-/* port/wasm/host_linux/main.c -- start the module; traps, fibers, exit.
+/* port/wasm/host_linux/main.c -- start the module; traps, fibers, threads, exit.
  *
  * usage: sm64ds-linux [--root DIR] [--trace]
  *   --root DIR  the directory the module sees as "/" (its .exe's folder: settings,
  *               save/, the extracted assets). Default: $SM64_WASM_ROOT, else ".".
  *   --trace     log file opens and fiber switches to stderr.
- * Unattended runs (pictures to files, scripted input, no sleeping): testaid.c.
+ * Unattended runs (pictures to files, scripted input, no sleeping): host_common/testaid.c.
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <errno.h>
 #include <execinfo.h>
+#include <limits.h>
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
@@ -17,10 +19,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <ucontext.h>
 #include <unistd.h>
 
 #include "host.h"
+#include "port_sdl.h"
 #include "testaid.h"
 #include "wasm-rt.h"
 
@@ -28,6 +32,55 @@ w2c_sm64 g_inst;
 int g_trace;
 static struct w2c_port g_port;
 static struct w2c_wasi__snapshot__preview1 g_wasi;
+
+/* ------------------------------------------------- what the shared files ask for (host.h) */
+void host_log(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(stderr, fmt, ap);
+    va_end(ap);
+}
+
+void host_console(int fd, const void *text, size_t n)
+{
+    while (n) {
+        ssize_t r = write(fd, text, n);
+        if (r <= 0) return;
+        text = (const char *)text + r;
+        n -= (size_t)r;
+    }
+}
+
+uint64_t host_clock_ns(int realtime)
+{
+    struct timespec ts;
+    clock_gettime(realtime ? CLOCK_REALTIME : CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+void host_sleep_ns(uint64_t ns)
+{
+    struct timespec ts = {(time_t)(ns / 1000000000), (long)(ns % 1000000000)};
+    while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {
+    }
+}
+
+const char *host_place(const void *pc, char *buf, size_t cap)
+{
+    Dl_info at = {0};
+    if (!pc || !dladdr(pc, &at) || !at.dli_sname) snprintf(buf, cap, "?");
+    else if (pc == at.dli_saddr) snprintf(buf, cap, "%s", at.dli_sname);
+    else snprintf(buf, cap, "%s+0x%lx", at.dli_sname, (unsigned long)((const char *)pc - (const char *)at.dli_saddr));
+    return buf;
+}
+
+__attribute__((noinline)) const void *host_caller(int up)
+{
+    void *pcs[16] = {0};
+    int n = backtrace(pcs, 16);   /* 0 is here, 1 in the function that asks */
+    return 2 + up < n ? pcs[2 + up] : NULL;
+}
 
 static void backtrace_here(void)
 {
@@ -70,81 +123,6 @@ void host_exit(int code)
     _exit(code);
 }
 
-/* --------------------------------------------------------- relaxed call_indirect
- * The port was written for x86, where calling a function through a pointer of another
- * type works as long as the callee only uses what it was given. wasm traps on that, so
- * the build patches wasm2c's check (build.py: relax) to call through anyway and report
- * each table slot once here. The x86-64 and PPC64 calling conventions pass arguments in
- * registers, so a spare argument or an ignored result costs nothing there. What does
- * matter is marked "LOOK": an argument the callee reads and nobody passed, int against
- * float, or a result the caller may use and the callee never set. */
-#include "sm64-types.h"
-#define X(i, n) extern const char *const w2c_sm64_t##i;
-SM64_FUNC_TYPES(X)
-#undef X
-
-static const char *type_name(const void *t)
-{
-#define X(i, n) if (t == (const void *)w2c_sm64_t##i || (t && !memcmp(t, w2c_sm64_t##i, 32))) return n;
-    SM64_FUNC_TYPES(X)
-#undef X
-    return "?";
-}
-
-static const char *verdict(const char *call, const char *fn)
-{
-    const char *cr = strchr(call, '_'), *fr = strchr(fn, '_');
-    if (!cr || !fr) return "LOOK: unknown type";
-    size_t nc = (size_t)(cr - call), nf = (size_t)(fr - fn);
-    for (size_t i = 0; i < nf; ++i) {
-        if (i >= nc) return "LOOK: the function takes an argument nobody passed";
-        if (call[i] != fn[i]) return "LOOK: an argument changes type";
-    }
-    if (strcmp(cr, "_v") && !strcmp(fr, "_v")) return "LOOK: the caller expects a result";
-    if (strcmp(cr, "_v") && strcmp(cr, fr)) return "LOOK: the result changes type";
-    return nc > nf ? "harmless: spare argument" : "harmless: ignored result";
-}
-
-void w2c_host_relaxed_call(uint32_t index, const void *expected, const void *actual)
-{
-    static uint8_t *seen;
-    static uint32_t seen_n;
-    if (!seen) {
-        seen_n = g_inst.w2c_0x5F_indirect_function_table.size;
-        seen = calloc((seen_n + 7) / 8 + 1, 1);
-    }
-    if (index < seen_n) {
-        if (seen[index / 8] & (1u << (index % 8))) return;
-        seen[index / 8] |= (uint8_t)(1u << (index % 8));
-    }
-    /* who called (the frame above wasm2c's check) and what: both are exported symbols */
-    void *pcs[4] = {0};
-    Dl_info who = {0}, what = {0};
-    if (backtrace(pcs, 4) >= 3) dladdr(pcs[2], &who);
-    if (index < seen_n) dladdr((void *)g_inst.w2c_0x5F_indirect_function_table.data[index].func, &what);
-    const char *c = type_name(expected), *f = type_name(actual);
-    fprintf(stderr, "[host] call_indirect type mismatch at table slot %u: %s (%s), called as %s by %s -- %s\n", index,
-            what.dli_sname ? what.dli_sname : "?", f, c, who.dli_sname ? who.dli_sname : "?", verdict(c, f));
-    if (getenv("SM64_WASM_TRAP_MISMATCH")) host_fatal("call_indirect type mismatch at slot %u", index);
-}
-
-/* build.py arm_division(): a zero divisor in the module gets the cartridge's answer. Each
- * place is named once, like the Windows build's [div0] lines. */
-void w2c_host_div0(void)
-{
-    static void *seen[256];
-    static int n;
-    void *pc = __builtin_return_address(0);
-    for (int i = 0; i < n; ++i)
-        if (seen[i] == pc) return;
-    if (n == (int)(sizeof seen / sizeof seen[0])) return;
-    seen[n++] = pc;
-    Dl_info who = {0};
-    dladdr(pc, &who);
-    fprintf(stderr, "[div0] division by zero in %s+0x%lx -> cartridge answer (first hit at this place)\n",
-            who.dli_sname ? who.dli_sname : "?", who.dli_saddr ? (unsigned long)((char *)pc - (char *)who.dli_saddr) : 0ul);
-}
-
 /* ------------------------------------------------------------------------ fibers
  * port_host.h: fiber 0 is the thread the module started on. Each fiber gets a native
  * stack (the C code wasm2c made runs on it) and keeps its own wasm __stack_pointer
@@ -162,7 +140,7 @@ typedef struct {
 static HostFiber g_fib[MAX_FIBERS];
 static int g_cur;
 
-void fibers_init(void)
+static void fibers_init(void)
 {
     memset(g_fib, 0, sizeof g_fib);
     g_fib[0].used = 1;
@@ -324,7 +302,7 @@ void w2c_port_run_parallel(struct w2c_port *p, u32 fn, u32 ctx, u32 n, u32 stack
 u32 w2c_port_atomic_add(struct w2c_port *p, u32 counter, u32 step)
 {
     (void)p;
-    return __atomic_fetch_add((u32 *)mem_ptr(counter), step, __ATOMIC_SEQ_CST);
+    return __atomic_fetch_add((u32 *)mem_at(counter, 4), step, __ATOMIC_SEQ_CST);
 }
 
 /* -------------------------------------------------------------------------- main */
@@ -341,9 +319,14 @@ int main(int argc, char **argv)
             return 2;
         }
     }
+    char full[PATH_MAX];
     if (!root) root = ".";
     setvbuf(stderr, NULL, _IOLBF, 0);
-    if (!wasi_init(root)) return 1;
+    if (!realpath(root, full)) {
+        fprintf(stderr, "[host] --root %s: %s\n", root, strerror(errno));
+        return 1;
+    }
+    if (!wasi_init(full)) return 1;
     aid_init();
     wasm_rt_init();
     wasm2c_sm64_instantiate(&g_inst, &g_port, &g_wasi);

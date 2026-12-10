@@ -3562,8 +3562,18 @@ extern "C" void *port_scene_live_object(void) { return g_sc_obj; }
 /* THE LIVE SCENE'S ID (run menu1): the actorID u16 at +0x0c of the object the behaviour thunk latched
    (include/fBase_c.h), or -1 when no scene is live or it is being torn down. Read by the menu compose layer's frame
    predicate (hal/sub_screen.cpp hal_menu_hook_h1); a level path that never runs this thunk answers -1. */
+#if defined(PORT_PLATFORM_WASM)
+/* PORT_PLATFORM_WASM (port/wasm): a minigame dispatches its own slot 7 and never comes by the thunk. One picked in the Rec Room answered -1,
+   as if a level were on: no pointer, no menus for the controller, no high-resolution sprites. The ROM keeps the live one here itself, from
+   its constructor to its destructor. */
+extern "C" void *port_scene_live_minigame(void);             /* hal/pad_menus.cpp: the ROM's gMgScene */
+#endif
 extern "C" int port_scene_live_id(void)
 {
+#if defined(PORT_PLATFORM_WASM)
+    if (const void *mg = port_scene_live_minigame())
+        return ((const unsigned char *)mg)[0xf] ? -1 : (int)*(const unsigned short *)((const char *)mg + 0x0c);
+#endif
     if (!g_sc_obj || g_sc_killed)
         return -1;
     return (int)*(const unsigned short *)((const char *)g_sc_obj + 0x0c);
@@ -6380,6 +6390,12 @@ extern "C" int port_scene_is_menu(int scene)
 
 extern "C" int port_scene_layout_two_screen(int scene)
 {
+#if defined(PORT_PLATFORM_WASM)
+    /* PORT_PLATFORM_WASM (port/wasm): the Rec Room is nothing but a touch screen, and on a television its corner
+       picture cannot be read, so it gets both screens at every aspect. */
+    if (scene == 5 && !scene_layout_mg_wide())
+        return 1;
+#endif
     return scene >= 0 &&
            (IsMinigameActorID((unsigned)scene) || scene == 1 ||
             (ntr::widescreen && !scene_layout_mg_wide()));

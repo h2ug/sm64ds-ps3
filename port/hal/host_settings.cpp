@@ -11,6 +11,7 @@
    hand and a half-saved one must not stop the game from starting. */
 
 #include "hal/host_settings.h"
+#include "ntr/ppu.h"   /* ASPECT_MIN */
 
 /* run mg16 lane MP2: the instance suffix on the sibling temp file. */
 
@@ -221,7 +222,7 @@ int json_int(const char *s, const char *key, int dflt)
 double aspect_sanitise(double a)
 {
     if (!(a > 0.0)) return 0.0;
-    if (a < 1.0) return 1.0;
+    if (a < ntr::ASPECT_MIN) return ntr::ASPECT_MIN;
     if (a > 4.0) return 4.0;
     return a;
 }

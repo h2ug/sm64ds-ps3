@@ -47,6 +47,10 @@ bool widescreen = true;
 bool widescreen = false;
 #endif
 
+#if defined(PORT_PLATFORM_WASM)
+bool tall = false;      /* see ntr/ppu.h */
+#endif
+
 /* THE WINDOW'S SIZE, and the scale it was chosen at. Both are written once by
    configure_aspect and read-only afterwards. The defaults are the extent's own
    defaults above, so a program that never calls configure_aspect -- every
@@ -94,7 +98,7 @@ void default_extent(double aspect, int &out_w, int &out_h)
     // Clamp again at the point of use. host_setting_aspect already clamps,
     // but this is the divide that sizes a framebuffer and it does not get to
     // trust its caller.
-    if (aspect < 1.0) aspect = 1.0;
+    if (aspect < ASPECT_MIN) aspect = ASPECT_MIN;
     if (aspect > 4.0) aspect = 4.0;
     // The largest w:h rectangle that fits the default box. Start full width
     // and derive the height; if that is taller than the box, the ratio is
@@ -142,10 +146,24 @@ void scaled_extent(double aspect, int scale, int &out_w, int &out_h)
         // same picture and not merely the same size.
         w = scale * 256;
     } else {
-        if (aspect < 1.0) aspect = 1.0;
+        if (aspect < ASPECT_MIN) aspect = ASPECT_MIN;
         if (aspect > 4.0) aspect = 4.0;
         w = (int)(h * aspect + 0.5);
         w &= ~1;                    // height pinned: round the width down
+#if defined(PORT_PLATFORM_WASM)
+        if (w * 3 < h * 4) {
+            /* A TALL PICTURE (ntr/ppu.h): the width carries the scale. It is a whole
+               multiple of the DS's 256 columns and the height follows from the ratio.
+               When the buffer has too few rows the scale comes down a step. */
+            for (int s = scale; ; --s) {
+                w = s * 256;
+                h = (int)(w / aspect + 0.5);
+                h = (h + 1) & ~1;
+                if (h <= SCREEN_H || s <= 1) break;
+            }
+            if (h > SCREEN_H) h = SCREEN_H;
+        }
+#endif
         if (w > SCREEN_W) {
             // THE BUFFER BINDS. A tall scale at an ultrawide ratio asks for
             // more columns than the allocation has, and the answer is the one
@@ -195,6 +213,9 @@ void configure_aspect(double aspect, int render_scale_key)
     // A SCALED 4:3 run is w = s*256, h = s*192, so w*3 == h*4 at every scale
     // and a sharper picture is still not a wider one.
     widescreen = (active_w * 3 != active_h * 4);
+#if defined(PORT_PLATFORM_WASM)
+    tall = active_w * 3 < active_h * 4;
+#endif
 #else
     // A fixed tier has one aspect and one size; there is nothing to choose.
     // Kept so callers can invoke it unconditionally.
@@ -221,18 +242,34 @@ void set_present_native(bool on) { g_present_native = on; }
 // The uniform native scale, the same integer divide the HUD compositor calls
 // `uni`. At least 1, because a picture shorter than 192 host rows would give
 // a zero-width present rectangle and a divide-by-zero downstream.
+int ds_scale(void)
+{
+    const int uni = tall ? active_w / 256 : active_h / 192;
+    return uni > 0 ? uni : 1;
+}
+
 int present_w(void)
 {
     if (!g_present_native) return active_w;
-    const int uni = active_h / 192 > 0 ? active_h / 192 : 1;
-    return 256 * uni;
+    return 256 * ds_scale();
 }
 
 int present_h(void)
 {
     if (!g_present_native) return active_h;
-    const int uni = active_h / 192 > 0 ? active_h / 192 : 1;
-    return 192 * uni;
+    return 192 * ds_scale();
+}
+
+int ds_rows(void)
+{
+    if (tall && !g_present_native) return active_w * 3 / 4;
+    return present_h();
+}
+
+float ds_view_y(void)
+{
+    if (tall && !g_present_native) return (float)ds_rows() / (float)active_h;
+    return 1.0f;
 }
 
 // Centred horizontally, top-anchored vertically, which is exactly where the

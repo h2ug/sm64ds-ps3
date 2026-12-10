@@ -189,6 +189,9 @@ extern unsigned char data_ov002_0210c3a0[];
 extern unsigned char data_ov002_0210c3a8[];
 }
 
+#if defined(PORT_PLATFORM_WASM)
+extern "C" int port_scene_live_id(void);    /* hal/scene_boot.cpp: -1 in a level */
+#endif
 
 namespace {
 
@@ -203,14 +206,40 @@ namespace {
    hy / sy exactly. The height is present_h(): active_h, or the whole-multiple
    native rectangle of a scene presented natively, which the 3D viewport uses
    too. */
-inline int ds_row_y0(int y) { return (y * ntr::present_h() + 191) / 192; }
-inline int ds_row_of(int hy) { return hy * 192 / ntr::present_h(); }
+inline int ds_row_y0(int y) { return (y * ntr::ds_rows() + 191) / 192; }
+inline int ds_row_of(int hy) { return hy * 192 / ntr::ds_rows(); }
 /* THE SAME RATIO ACROSS: in a widescreen picture a DS pixel is square (the one
    uniform scale is active_h / 192), so DS column x starts at ds_col_x0(x) and
    ds_col_of(d) is the DS column under a host column d past the centring
    margin. At a whole multiple of 192 these are x * sy and d / sy exactly. */
-inline int ds_col_x0(int x) { return (x * ntr::present_h() + 191) / 192; }
-inline int ds_col_of(int d) { return d * 192 / ntr::present_h(); }
+inline int ds_col_x0(int x) { return (x * ntr::ds_rows() + 191) / 192; }
+inline int ds_col_of(int d) { return d * 192 / ntr::ds_rows(); }
+/* THE TALL PICTURE (ntr/ppu.h): a level whose picture is taller than the DS's 4:3. The
+   DS's 192 rows take ds_rows() of its rows and this is how many are left over, the
+   vertical twin of the wide picture's `margin`. Everything sits in the middle
+   (tall_half), where the 3D has the DS's own rows, except a level's counters: an element
+   in the upper third of the DS screen keeps the top edge (tall_down). The lower third
+   has no counters, only the pause page and its prompts, so nothing goes down to the
+   bottom edge. The star select is not a level: its numbers belong right over its 3D
+   stars. 0 in every other picture. */
+inline int tall_margin() {
+    return ntr::tall && !ntr::present_native() ? ntr::active_h - ds_row_y0(192) : 0;
+}
+inline int tall_half() { return tall_margin() / 2; }
+inline bool tall_counters() {
+#if defined(PORT_PLATFORM_WASM)
+    return port_scene_live_id() < 0;
+#else
+    return false;
+#endif
+}
+/* how far down an element whose middle is DS row c goes */
+inline int tall_down(int c) { return c < 64 && tall_counters() ? 0 : tall_half(); }
+/* the DS row under a host row of the windows' picture, -1 above the DS's rows */
+inline int ds_row_under(int hy) {
+    const int d = hy - tall_half();
+    return d < 0 ? -1 : ds_row_of(d);
+}
 
 // Engine A only.
 constexpr uint32_t kRegBase  = 0x04000000u;
@@ -818,7 +847,7 @@ void hide_3d_outside_windows(uint32_t dispcnt, const Windows &w, ntr::Framebuffe
     const int sx = ntr::active_w / 256;
     const int margin = ntr::active_w - ds_col_x0(256);
     for (int hy = 0; hy < ntr::active_h; ++hy) {
-        const int y = ds_row_of(hy);
+        const int y = ds_row_under(hy);
         for (int hx = 0; hx < ntr::active_w; ++hx) {
             int x;
             if (ntr::widescreen) {
@@ -827,7 +856,7 @@ void hide_3d_outside_windows(uint32_t dispcnt, const Windows &w, ntr::Framebuffe
             } else {
                 x = hx / sx;
             }
-            const bool h = (x >= 0 && x < 256 && y < 192) ? hid[y][x] != 0 : out_hidden;
+            const bool h = (x >= 0 && x < 256 && y >= 0 && y < 192) ? hid[y][x] != 0 : out_hidden;
             if (!h) continue;
             fb.px[hy][hx] = bd;
             if (pre) pre[(size_t)hy * ntr::SCREEN_W + hx] = bd;
@@ -1172,6 +1201,7 @@ const int kBridgeX = 16, kBridgeY = 8;
 // centred offset so that a stray read is placed rather than thrown.
 const int kMaxLabels = 4096;
 int g_off[kMaxLabels];
+int g_offy[kMaxLabels];      /* the same, down: 0 except in a tall level (tall_margin) */
 int16_t g_lbl[192][256];
 
 // Union-find over provisional labels, flattened by path halving. The label
@@ -1217,16 +1247,17 @@ void resolve(int band_l, int band_r, int margin)
        call left (nothing else writes them) and the passes are skipped. SM64DS_MSG_FAST=0 never skips. */
     static uint8_t on_mask[192][256];
     static uint8_t last_mask[192][256];
-    static int last_bl, last_br, last_mg;
+    static int last_bl, last_br, last_mg, last_vm;
+    const int vm = tall_margin() ? tall_margin() * 2 + (tall_counters() ? 1 : 0) : 0;     /* what the places down hang on */
     static bool last_ok;
     for (int y = 0; y < 192; ++y)
         for (int x = 0; x < 256; ++x)
             on_mask[y][x] = (g_a[y][x].hit && !msg_layer_px(y, x) && !(g_hud_erase && g_hud_row_live && g_hud_row[y][x])) ? 1 : 0;
-    if (msg_fast() && last_ok && band_l == last_bl && band_r == last_br && margin == last_mg &&
+    if (msg_fast() && last_ok && band_l == last_bl && band_r == last_br && margin == last_mg && vm == last_vm &&
         std::memcmp(on_mask, last_mask, sizeof on_mask) == 0)
         return;
     std::memcpy(last_mask, on_mask, sizeof on_mask);
-    last_bl = band_l; last_br = band_r; last_mg = margin; last_ok = true;
+    last_bl = band_l; last_br = band_r; last_mg = margin; last_vm = vm; last_ok = true;
     HITCH_SCOPE(HK_MSGRESOLVE);
     for (int y = 0; y < 192; ++y) {
         int run = kBridgeX + 1;
@@ -1306,7 +1337,8 @@ void resolve(int band_l, int band_r, int margin)
     // so that a right-band element keeps its native right margin exactly the way
     // the band rule did, instead of a margin shortened by the dilation radius.
     static int x0[kMaxLabels], x1[kMaxLabels];
-    for (int i = 0; i < g_nlab; ++i) { x0[i] = 256; x1[i] = -1; }
+    static int y0[kMaxLabels], y1[kMaxLabels];      /* read in a tall level only */
+    for (int i = 0; i < g_nlab; ++i) { x0[i] = 256; x1[i] = -1; y0[i] = 192; y1[i] = -1; }
     for (int y = 0; y < 192; ++y) {
         for (int x = 0; x < 256; ++x) {
             const int l = g_lbl[y][x];
@@ -1316,6 +1348,8 @@ void resolve(int band_l, int band_r, int margin)
             if (!g_a[y][x].hit || msg_layer_px(y, x) || (g_hud_erase && g_hud_row_live && g_hud_row[y][x])) continue;
             if (x < x0[r]) x0[r] = x;
             if (x > x1[r]) x1[r] = x;
+            if (y < y0[r]) y0[r] = y;
+            if (y > y1[r]) y1[r] = y;
         }
     }
 
@@ -1329,6 +1363,9 @@ void resolve(int band_l, int band_r, int margin)
         const int c = (x0[i] + x1[i]) / 2;
         g_off[i] = (c < band_l) ? 0 : (c >= band_r) ? margin : margin / 2;
     }
+    g_offy[0] = tall_half();
+    for (int i = 1; i < g_nlab; ++i)
+        g_offy[i] = vm && y1[i] >= 0 ? tall_down((y0[i] + y1[i]) / 2) : tall_half();
 }
 
 }  // namespace hudelem
@@ -1971,6 +2008,8 @@ void raster_obj(uint32_t dispcnt, const Blend &bl, const Windows &win,
                              dbl ? 1 : 0, x, y, (unsigned)tile, pa, pb, pc, pd);
         }
 
+        const int down = tall_margin() ? tall_down(y + bh / 2) : 0;    /* where the blit puts a sprite at this height */
+
         for (int sy = 0; sy < bh; ++sy) {
             const int py = y + sy;
             if (py < 0 || py >= 192) continue;
@@ -2174,7 +2213,7 @@ void raster_obj(uint32_t dispcnt, const Blend &bl, const Windows &win,
                            see the setting through it. Null -- the default --
                            is the framebuffer, unchanged. */
                         const uint32_t *pre3d = ntr::gx_aa_preimage();
-                        const int by = ds_row_y0(py);
+                        const int by = down + ds_row_y0(py);
                         const int bx = ntr::widescreen ? wmargin / 2 + ds_col_x0(px)
                                                        : px * xscale;
                         color = blend_alpha(
@@ -2351,7 +2390,7 @@ void bm_fill_default_ref(uint32_t dispcnt, const Windows &w) {
     g_bm_clear_opaque = clear_opaque;
     const unsigned out_mask = w.any ? w.out : 0x3F;
     for (int hy = 0; hy < ntr::active_h; ++hy) {
-        const int y = ds_row_of(hy);
+        const int y = ds_row_under(hy);
         unsigned char *row = g_bm + (size_t)hy * ntr::SCREEN_W;
         for (int hx = 0; hx < ntr::active_w; ++hx) {
             int x;
@@ -2361,7 +2400,7 @@ void bm_fill_default_ref(uint32_t dispcnt, const Windows &w) {
             } else {
                 x = hx / sx;
             }
-            const unsigned wm = (x >= 0 && x < 256 && y < 192)
+            const unsigned wm = (x >= 0 && x < 256 && y >= 0 && y < 192)
                                     ? window_mask(w, x, y) : out_mask;
             if (card) {
                 row[hx] = (unsigned char)(bm_verdict(0u, wm) |
@@ -2406,7 +2445,7 @@ void bm_fill_default(uint32_t dispcnt, const Windows &w) {
     // host column -> DS column, -1 left of the DS panel (the original's x)
     static std::vector<int> xmap;
     xmap.resize((size_t)aw);
-    const int ph = ntr::present_h();
+    const int ph = ntr::ds_rows(), top = tall_half();
     for (int hx = 0; hx < aw; ++hx) {
         if (ntr::widescreen) {
             const int d = hx - margin / 2;
@@ -2420,25 +2459,25 @@ void bm_fill_default(uint32_t dispcnt, const Windows &w) {
     const unsigned char v5 = ((first & (1u << 5)) != 0) ? 1 : 0; // layer 5 (the backdrop)
     /* TEXTSLOW1: the host rows in bands on the raster pool (each band keeps its own DS-row window cache); the same verdict per pixel */
     struct BmJob {
-        const Windows *w; const int *xmap; const uint8_t *cover; int aw, ph; unsigned out_mask;
+        const Windows *w; const int *xmap; const uint8_t *cover; int aw, ph, top; unsigned out_mask;
         unsigned char v0, v5; bool card, shown3d, clear_opaque;
-    } job = { &w, xmap.data(), cover, aw, ph, out_mask, v0, v5, card, shown3d, clear_opaque };
+    } job = { &w, xmap.data(), cover, aw, ph, top, out_mask, v0, v5, card, shown3d, clear_opaque };
     ntr::gx_parallel_rows(ah, 64, [](void *c, int hy0, int hy1) {
         const BmJob &j = *(const BmJob *)c;
         unsigned char wmrow[256];
         int wm_y = -1;
         for (int hy = hy0; hy < hy1; ++hy) {
-            const int y = hy * 192 / j.ph;                      // ds_row_of(hy)
+            const int y = hy < j.top ? -1 : (hy - j.top) * 192 / j.ph;   // ds_row_under(hy)
             unsigned char *row = g_bm + (size_t)hy * ntr::SCREEN_W;
             if (y != wm_y) {
                 wm_y = y;
-                if (y < 192)
+                if (y >= 0 && y < 192)
                     for (int x = 0; x < 256; ++x) wmrow[x] = (unsigned char)(window_mask(*j.w, x, y) & 0xFF);
             }
             const uint8_t *crow = j.cover ? j.cover + (size_t)hy * ntr::SCREEN_W : nullptr;
             for (int hx = 0; hx < j.aw; ++hx) {
                 const int x = j.xmap[(size_t)hx];
-                const unsigned wm = (x >= 0 && x < 256 && y < 192) ? (unsigned)wmrow[x] : j.out_mask;
+                const unsigned wm = (x >= 0 && x < 256 && y >= 0 && y < 192) ? (unsigned)wmrow[x] : j.out_mask;
                 const unsigned char hit = (wm & 0x20) ? 1 : 0;  // bm_verdict's window half
                 if (j.card) {
                     row[hx] = (unsigned char)((hit & j.v0) | ((hit & j.v5) << 1));
@@ -3250,10 +3289,10 @@ extern "C" int port_text_scroll_note(int rect[4], double *step_host)
     static int off = -1;
     if (off < 0) { const char *e = std::getenv("SM64DS_TEXT_GLIDE"); off = (e && e[0] == '0') ? 1 : 0; }
     if (off || !g_ts_live || !g_tw_cur.valid) return 0;
-    const int ph = ntr::present_h();
+    const int ph = ntr::ds_rows(), top = tall_half();
     const int half = (ntr::active_w - ds_col_x0(256)) / 2;
     rect[0] = half + (int)(g_tw_cur.x1 * ph / 192.0 + 0.5); rect[2] = half + (int)(g_tw_cur.x2 * ph / 192.0 + 0.5);
-    rect[1] = (int)(g_tw_cur.y1 * ph / 192.0 + 0.5);        rect[3] = (int)(g_tw_cur.y2 * ph / 192.0 + 0.5);
+    rect[1] = top + (int)(g_tw_cur.y1 * ph / 192.0 + 0.5);  rect[3] = top + (int)(g_tw_cur.y2 * ph / 192.0 + 0.5);
     *step_host = 4.0 * ph / 192.0;
     return 1;
 }
@@ -3273,10 +3312,10 @@ extern "C" int port_tween_win(double alpha, int outer[4], int inner[4])
     if (!growing && !(shrinking && !cl_off)) return 0;
     if (alpha < 0) alpha = 0;
     if (alpha > 1) alpha = 1;
-    const int ph = ntr::present_h();
+    const int ph = ntr::ds_rows(), top = tall_half();
     const int half = (ntr::active_w - ds_col_x0(256)) / 2;
     auto hx = [&](double x) { return half + (int)(x * ph / 192.0 + 0.5); };
-    auto hy = [&](double y) { return (int)(y * ph / 192.0 + 0.5); };
+    auto hy = [&](double y) { return top + (int)(y * ph / 192.0 + 0.5); };
     auto lerp = [&](int a, int b) { return a + (b - a) * alpha; };
     if (growing) {
         outer[0] = hx(c.x1); outer[1] = hy(c.y1); outer[2] = hx(c.x2); outer[3] = hy(c.y2);
@@ -4505,10 +4544,11 @@ extern "C" void port_message_composite_engine_a(void *fbp)
             const int x0 = g_slide_ds[i][0], y0 = g_slide_ds[i][1], x1 = g_slide_ds[i][2], y1 = g_slide_ds[i][3];
             int off = 0;
             if (ntr::widescreen) off = hudelem::g_off[hudelem::g_lbl[y0][x0] > 0 ? hudelem::g_lbl[y0][x0] : 0];
+            const int down = tall_margin() ? hudelem::g_offy[hudelem::g_lbl[y0][x0] > 0 ? hudelem::g_lbl[y0][x0] : 0] : 0;
             HudSlideRect &r = g_note.r[g_note.n++];
             r.x0 = ntr::widescreen ? ds_col_x0(x0) + off : x0 * sxs;
             r.x1 = ntr::widescreen ? ds_col_x0(x1 + 1) + off : (x1 + 1) * sxs;
-            r.y0 = ds_row_y0(y0); r.y1 = ds_row_y0(y1 + 1);
+            r.y0 = down + ds_row_y0(y0); r.y1 = down + ds_row_y0(y1 + 1);
             r.d = (float)g_slide_d[i];
             r.dy = 0.0f;
         }
@@ -4540,10 +4580,11 @@ extern "C" void port_message_composite_engine_a(void *fbp)
             if (bx1 >= 0 && g_note.n < 3) {
                 const int sxs = ntr::active_w / 256;
                 const int off = ntr::widescreen ? hudelem::g_off[hudelem::g_lbl[fy][fx] > 0 ? hudelem::g_lbl[fy][fx] : 0] : 0;
+                const int down = tall_margin() ? hudelem::g_offy[hudelem::g_lbl[fy][fx] > 0 ? hudelem::g_lbl[fy][fx] : 0] : 0;
                 HudSlideRect &r = g_note.r[g_note.n++];
                 r.x0 = ntr::widescreen ? ds_col_x0(bx0) + off : bx0 * sxs;
                 r.x1 = ntr::widescreen ? ds_col_x0(bx1 + 1) + off : (bx1 + 1) * sxs;
-                r.y0 = ds_row_y0(by0); r.y1 = ds_row_y0(by1 + 1);
+                r.y0 = down + ds_row_y0(by0); r.y1 = down + ds_row_y0(by1 + 1);
                 r.d = 0.0f;
                 r.dy = (float)mdy;
 #ifndef PORT_ROM_CLEAN
@@ -4620,6 +4661,8 @@ extern "C" void port_message_composite_engine_a(void *fbp)
        divide for each of them per cell (the same numbers: ds_col_x0 / ds_row_y0) */
     int mc_col_x0[257], mc_row_y0[193];
     const bool mc_native = ntr::present_native();
+    const bool mc_tall = tall_margin() > 0;      /* a tall level: every cell has a place down as well (ntr/ppu.h) */
+    const int mc_half = tall_half();
     for (int i = 0; i <= 256; ++i) mc_col_x0[i] = ds_col_x0(i);
     for (int i = 0; i <= 192; ++i) mc_row_y0[i] = ds_row_y0(i);
     for (int pass = 0; pass < 2; ++pass) {
@@ -4730,7 +4773,13 @@ extern "C" void port_message_composite_engine_a(void *fbp)
                viewport and the window test use (ds_row_y0), so a DS row is
                one screen row in every layer whether or not active_h is a
                whole multiple of 192. */
-            const int hy0 = mc_row_y0[y], hy1 = mc_row_y0[y + 1];
+            /* A TALL LEVEL puts them down by the element's own anchor, by the same
+               precedence as hx0 above: the message layer and a screen with no 3D in
+               the middle, the moved coin block at the top with the counters. */
+            const int down = !mc_tall ? 0
+                           : (msg_layer_px(y, x) || !shown3d || bandsplit) ? mc_half
+                           : pass ? 0 : hudelem::g_offy[hudelem::g_lbl[y][x]];
+            const int hy0 = down + mc_row_y0[y], hy1 = down + mc_row_y0[y + 1];
             const unsigned lcow = gc.owner;
             const int lcv = lc_overlay_verdict(lcow);
             if (lcv == 2) continue;

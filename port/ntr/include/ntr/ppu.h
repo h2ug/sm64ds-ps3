@@ -178,6 +178,39 @@ extern bool widescreen;
 // scale 2 and today's 16:9 picture IS scale 3, which is a fact about the
 // buffer the port already shipped and not a coincidence this arranged.
 void configure_aspect(double aspect, int render_scale = 0);
+/* The narrowest picture a ratio may ask for. 1.0 is square, and as narrow as the
+   Windows build goes. PORT_PLATFORM_WASM (port/wasm): down to one wide, two tall. */
+#if defined(PORT_PLATFORM_WASM)
+constexpr double ASPECT_MIN = 0.5;
+#else
+constexpr double ASPECT_MIN = 1.0;
+#endif
+
+/* THE TALL PICTURE (PORT_PLATFORM_WASM, port/wasm): a ratio under the DS's own 4:3.
+   The wide rule keeps the DS's 192 rows and adds columns. Below 4:3 that rule takes
+   columns away: a text box loses its sides and a level a third of its view. So a
+   tall picture turns the rule round. It keeps the DS's 256 columns and adds rows,
+   and a level shows everything the cartridge showed, with more sky and more floor.
+
+     RenderScale 2, aspect 0.8889  -> 512x576    the DS's 256 columns twice over
+
+   `tall` is latched by configure_aspect. It is a constant false on every other
+   build, where a ratio from 1.0 to 4:3 goes on cutting the sides off as before. */
+#if defined(PORT_PLATFORM_WASM)
+extern bool tall;
+#else
+constexpr bool tall = false;
+#endif
+
+/* Whole host pixels per DS pixel, the same across and down, at least 1:
+   active_h / 192, or active_w / 256 in a tall picture. */
+int ds_scale(void);
+/* The host rows the DS's 192 rows take in this run's picture: present_h(), except in
+   a tall level, where the rows above and below them are extra view. */
+int ds_rows(void);
+/* How much of a full-screen view's height the cartridge's own view takes: 1 except in
+   a tall level. The 3D puts the vertical field back with it (ntr/gx.cpp). */
+float ds_view_y(void);
 
 // THE EXTENT THIS RUN WOULD HAVE HAD AT RenderScale 0, which is the size the
 // WINDOW opens at whatever the scale. A player who asks for a sharper picture

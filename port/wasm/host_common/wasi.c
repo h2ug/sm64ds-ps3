@@ -1,12 +1,17 @@
-/* port/wasm/host_linux/wasi.c -- the WASI preview 1 calls the module imports.
+/* port/wasm/host_common/wasi.c -- the WASI preview 1 calls the module imports.
  *
  * One preopened directory, fd 3, named "/": the module's whole file system, mapped to
- * the host directory given with --root (the folder the Windows build's .exe lives in).
+ * the host directory given to wasi_init (the folder the Windows build's .exe lives in).
  * The port was written for Windows, so path components that are not found as spelled
  * are matched case-insensitively, and '\' is accepted as a separator.
  *
+ * Only plain POSIX calls that the PS3 SDK's C library has as well: a directory is kept as
+ * its path and never opened, and what a file was opened with is remembered here.
+ *
  * Layouts and constants: wasi-sdk's wasi/wasip1.h (snapshot preview 1). */
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -17,12 +22,21 @@
 #include <strings.h>
 #include <sys/stat.h>
 #include <sys/types.h>
-#include <time.h>
 #include <unistd.h>
 
 #include "host.h"
 
 typedef struct w2c_wasi__snapshot__preview1 W;
+
+#ifndef PATH_MAX
+#define PATH_MAX 1024
+#endif
+/* the PS3's file system has no links, and its SDK no calls about them */
+#ifdef HOST_PS3
+#define lstat stat
+#define O_NOFOLLOW 0
+#define O_CLOEXEC 0
+#endif
 
 enum {
     E_SUCCESS = 0, E_2BIG = 1, E_ACCES = 2, E_AGAIN = 6, E_BADF = 8, E_BUSY = 10, E_EXIST = 20,
@@ -92,15 +106,15 @@ static uint8_t ftype(mode_t m)
 /* ------------------------------------------------------------------ descriptors */
 typedef struct {
     char *name;
-    uint64_t ino;
     uint8_t type;
 } DirEnt;
 
 typedef struct {
     int used;
-    int host;             /* host descriptor */
+    int host;             /* host descriptor; -1: a directory */
     int is_dir;
-    char *path;           /* host path, for directories (paths resolve under it) */
+    int append;
+    char *path;           /* host path (paths resolve under a directory's) */
     const char *preopen;  /* guest name of a preopened directory */
     DirEnt *ents;         /* listing for fd_readdir, taken when it starts at cookie 0 */
     size_t nents;
@@ -131,25 +145,23 @@ static void env_add(const char *kv)
     g_env[g_nenv++] = strdup(kv);
 }
 
+/* root: an absolute path with no '/' at its end */
 int wasi_init(const char *root)
 {
     extern char **environ;
-    if (!realpath(root, g_root)) {
-        fprintf(stderr, "[host] --root %s: %s\n", root, strerror(errno));
+    struct stat st;
+    if (strlen(root) >= sizeof g_root || stat(root, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        host_log("[host] no folder %s: %s\n", root, strerror(errno));
         return 0;
     }
+    strcpy(g_root, root);
     g_root_len = strlen(g_root);
     for (int i = 0; i < 3; ++i) {
         g_fd[i].used = 1;
         g_fd[i].host = i;
     }
-    int d = open(g_root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (d < 0) {
-        fprintf(stderr, "[host] --root %s: %s\n", g_root, strerror(errno));
-        return 0;
-    }
     g_fd[3].used = 1;
-    g_fd[3].host = d;
+    g_fd[3].host = -1;
     g_fd[3].is_dir = 1;
     g_fd[3].path = strdup(g_root);
     g_fd[3].preopen = "/";
@@ -157,8 +169,8 @@ int wasi_init(const char *root)
     env_add("PORT_WASM_EXE_PATH=/walk_window.exe");
     /* What the kit's launcher passes walk_window.exe: the asset root (its own folder,
        here "/"), and launch.sh --safe's picture path -- the software renderer, the plain
-       present, no presenter thread -- the only one this host has. Overridable from the
-       host environment (SM64DS_* is passed through). */
+       present, no presenter thread -- the only one the hosts have. Overridable from the
+       host's environment (SM64DS_* is passed through). */
     static const char *defaults[] = {"SM64DS_ASSET_ROOT=/", "SM64DS_RENDERER=0", "SM64DS_PRESENT_BACKEND=0",
                                      "SM64DS_PRESENTER=0"};
     for (size_t i = 0; i < sizeof defaults / sizeof defaults[0]; ++i) {
@@ -168,10 +180,10 @@ int wasi_init(const char *root)
         key[k] = 0;
         if (!getenv(key)) env_add(defaults[i]);
     }
-    for (char **e = environ; *e; ++e)
+    for (char **e = environ; e && *e; ++e)
         if ((!strncmp(*e, "PORT_", 5) || !strncmp(*e, "SM64DS_", 7)) && strncmp(*e, "PORT_WASM_EXE_PATH=", 19))
             env_add(*e);
-    if (g_trace) fprintf(stderr, "[host] / is %s\n", g_root);
+    if (g_trace) host_log("[host] / is %s\n", g_root);
     return 1;
 }
 
@@ -195,7 +207,7 @@ u32 w2c_wasi__snapshot__preview1_environ_get(W *w, u32 ptrs, u32 buf)
     for (int i = 0; i < g_nenv; ++i) {
         u32 n = (u32)strlen(g_env[i]) + 1;
         CHECK(at, n);
-        memcpy(mem_ptr(at), g_env[i], n);
+        mem_out(at, g_env[i], n);
         st32(ptrs + 4u * (u32)i, at);
         at += n;
     }
@@ -203,20 +215,11 @@ u32 w2c_wasi__snapshot__preview1_environ_get(W *w, u32 ptrs, u32 buf)
 }
 
 /* ----------------------------------------------------------------------- clocks */
-static int clock_of(u32 id, clockid_t *c)
-{
-    switch (id) {
-    case 0: *c = CLOCK_REALTIME; return 1;
-    case 1: *c = CLOCK_MONOTONIC; return 1;
-    case 2: *c = CLOCK_PROCESS_CPUTIME_ID; return 1;
-    case 3: *c = CLOCK_THREAD_CPUTIME_ID; return 1;
-    }
-    return 0;
-}
-
 /* SM64_HOST_TURBO=1 (testaid.c): a wait does not sleep, it moves the clock on by that
    much, so an unattended run goes as fast as the machine can and still sees the same
-   passing of time between its pictures. */
+   passing of time between its pictures. 2: the machine's own clock is not used at all,
+   time passes only in waits and by a microsecond at every look at it. Two such runs
+   show the same pictures to the last pixel, on any host. */
 static int g_turbo = -1;
 static uint64_t g_skipped_ns;
 
@@ -224,29 +227,36 @@ int host_turbo(void)
 {
     if (g_turbo < 0) {
         const char *v = getenv("SM64_HOST_TURBO");
-        g_turbo = v && *v && strcmp(v, "0") != 0;
+        g_turbo = v ? atoi(v) : 0;
     }
     return g_turbo;
 }
 
-static uint64_t now_ns(clockid_t c)
+uint64_t host_now_ns(void)
 {
-    struct timespec ts;
-    clock_gettime(c, &ts);
-    uint64_t t = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
-    return c == CLOCK_REALTIME || c == CLOCK_MONOTONIC ? t + g_skipped_ns : t;
+    if (host_turbo() != 2) return host_clock_ns(0) + g_skipped_ns;
+    g_skipped_ns += 1000;
+    return 1000000000ull + g_skipped_ns;
 }
 
-uint64_t host_now_ns(void) { return now_ns(CLOCK_MONOTONIC); }
+/* 0: the time of day; 1: one that only goes forward, which also stands in for the two
+   that count processor time (2, 3) */
+static int clock_now(u32 id, uint64_t *t)
+{
+    if (id > 3) return 0;
+    if (id == 0 && host_turbo() != 2) *t = host_clock_ns(1) + g_skipped_ns;
+    else *t = host_now_ns() + (id == 0 ? 1700000000000000000ull : 0);
+    return 1;
+}
 
 u32 w2c_wasi__snapshot__preview1_clock_time_get(W *w, u32 id, u64 precision, u32 out)
 {
     (void)w;
     (void)precision;
-    clockid_t c;
-    if (!clock_of(id, &c)) return E_INVAL;
+    uint64_t t;
+    if (!clock_now(id, &t)) return E_INVAL;
     CHECK(out, 8);
-    st64(out, now_ns(c));
+    st64(out, t);
     return E_SUCCESS;
 }
 
@@ -264,12 +274,12 @@ u32 w2c_wasi__snapshot__preview1_poll_oneoff(W *w, u32 in, u32 out, u32 nsubs, u
     for (u32 i = 0; i < nsubs; ++i) {
         u32 s = in + 48u * i;
         uint64_t ud = ld64(s);
-        uint8_t tag = *mem_ptr(s + 8);
+        uint8_t tag = ld8(s + 8);
         if (tag == 0) {
-            clockid_t c;
-            if (!clock_of(ld32(s + 16), &c)) c = CLOCK_MONOTONIC;
             int64_t t = (int64_t)ld64(s + 24);
-            if (ld16(s + 40) & 1) t -= (int64_t)now_ns(c);   /* absolute deadline */
+            uint64_t now;
+            if (!clock_now(ld32(s + 16), &now)) now = host_now_ns();
+            if (ld16(s + 40) & 1) t -= (int64_t)now;   /* absolute deadline */
             if (t < 0) t = 0;
             if (!have_clock || t < wait) {
                 wait = t;
@@ -278,21 +288,16 @@ u32 w2c_wasi__snapshot__preview1_poll_oneoff(W *w, u32 in, u32 out, u32 nsubs, u
             }
         } else if (tag == 1 || tag == 2) {
             u32 e = out + 32u * nev++;
-            memset(mem_ptr(e), 0, 32);
+            mem_zero(e, 32);
             st64(e, ud);
             st8(e + 10, tag);   /* files and pipes are always ready */
         }
     }
     if (!nev && have_clock) {
-        if (host_turbo()) {
-            g_skipped_ns += (uint64_t)wait;
-        } else {
-            struct timespec ts = {(time_t)(wait / 1000000000), (long)(wait % 1000000000)};
-            while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {
-            }
-        }
+        if (host_turbo()) g_skipped_ns += (uint64_t)wait;
+        else host_sleep_ns((uint64_t)wait);
         u32 e = out;
-        memset(mem_ptr(e), 0, 32);
+        mem_zero(e, 32);
         st64(e, clock_ud);
         nev = 1;
     }
@@ -303,22 +308,53 @@ u32 w2c_wasi__snapshot__preview1_poll_oneoff(W *w, u32 in, u32 out, u32 nsubs, u
 void w2c_wasi__snapshot__preview1_proc_exit(W *w, u32 code)
 {
     (void)w;
-    if (g_trace) fprintf(stderr, "[host] proc_exit(%u)\n", code);
+    if (g_trace) host_log("[host] proc_exit(%u)\n", code);
     host_exit((int)code);
 }
 
 /* ------------------------------------------------------------------ fd calls */
-static void put_filestat(u32 buf, const struct stat *st)
+/* what stat says of an open file; a descriptor of the host's console is a terminal */
+static int fd_stat(u32 fd, const Fd *f, struct stat *st)
 {
-    memset(mem_ptr(buf), 0, 64);
+    if (f->is_dir) return stat(f->path, st);
+#ifdef HOST_PS3
+    if (fd <= 2) {
+        memset(st, 0, sizeof *st);
+        st->st_mode = S_IFCHR;
+        return 0;
+    }
+#else
+    (void)fd;
+#endif
+    return fstat(f->host, st);
+}
+
+/* A file's number: the host's, or one made from its path where the host has none (PS3). */
+static uint64_t file_number(const struct stat *st, const char *path)
+{
+    uint64_t h = 1469598103934665603ull;
+    if (st->st_ino) return (uint64_t)st->st_ino;
+    for (; path && *path; ++path) h = (h ^ (uint8_t)*path) * 1099511628211ull;
+    return h | 1;
+}
+
+#ifdef HOST_PS3
+#define STAT_NS(st, which) ((uint64_t)(st)->st_##which##time * 1000000000ull)
+#else
+#define STAT_NS(st, which) ((uint64_t)(st)->st_##which##tim.tv_sec * 1000000000ull + (uint64_t)(st)->st_##which##tim.tv_nsec)
+#endif
+
+static void put_filestat(u32 buf, const struct stat *st, const char *path)
+{
+    mem_zero(buf, 64);
     st64(buf + 0, (uint64_t)st->st_dev);
-    st64(buf + 8, (uint64_t)st->st_ino);
+    st64(buf + 8, file_number(st, path));
     st8(buf + 16, ftype(st->st_mode));
-    st64(buf + 24, (uint64_t)st->st_nlink);
+    st64(buf + 24, st->st_nlink ? (uint64_t)st->st_nlink : 1);
     st64(buf + 32, (uint64_t)st->st_size);
-    st64(buf + 40, (uint64_t)st->st_atim.tv_sec * 1000000000ull + (uint64_t)st->st_atim.tv_nsec);
-    st64(buf + 48, (uint64_t)st->st_mtim.tv_sec * 1000000000ull + (uint64_t)st->st_mtim.tv_nsec);
-    st64(buf + 56, (uint64_t)st->st_ctim.tv_sec * 1000000000ull + (uint64_t)st->st_ctim.tv_nsec);
+    st64(buf + 40, STAT_NS(st, a));
+    st64(buf + 48, STAT_NS(st, m));
+    st64(buf + 56, STAT_NS(st, c));
 }
 
 u32 w2c_wasi__snapshot__preview1_fd_close(W *w, u32 fd)
@@ -327,7 +363,7 @@ u32 w2c_wasi__snapshot__preview1_fd_close(W *w, u32 fd)
     Fd *f = fd_get(fd);
     if (!f) return E_BADF;
     if (fd <= 2) return E_SUCCESS;   /* keep the host's stdio */
-    close(f->host);
+    if (f->host >= 0) close(f->host);
     free(f->path);
     free_listing(f);
     memset(f, 0, sizeof *f);
@@ -341,14 +377,12 @@ u32 w2c_wasi__snapshot__preview1_fd_fdstat_get(W *w, u32 fd, u32 buf)
     if (!f) return E_BADF;
     CHECK(buf, 24);
     struct stat st;
-    if (fstat(f->host, &st) != 0) return werr(errno);
-    int fl = fcntl(f->host, F_GETFL);
-    uint16_t flags = (uint16_t)(((fl & O_APPEND) ? 1 : 0) | ((fl & O_NONBLOCK) ? 4 : 0));
+    if (fd_stat(fd, f, &st) != 0) return werr(errno);
     uint64_t rights = ALL_RIGHTS;
     if (S_ISCHR(st.st_mode)) rights &= ~(RIGHT_FD_SEEK | RIGHT_FD_TELL);   /* what isatty() looks for */
-    memset(mem_ptr(buf), 0, 24);
+    mem_zero(buf, 24);
     st8(buf, ftype(st.st_mode));
-    st16(buf + 2, flags);
+    st16(buf + 2, f->append ? 1 : 0);
     st64(buf + 8, rights);
     st64(buf + 16, ALL_RIGHTS);
     return E_SUCCESS;
@@ -359,11 +393,8 @@ u32 w2c_wasi__snapshot__preview1_fd_fdstat_set_flags(W *w, u32 fd, u32 flags)
     (void)w;
     Fd *f = fd_get(fd);
     if (!f) return E_BADF;
-    int fl = fcntl(f->host, F_GETFL);
-    fl &= ~(O_APPEND | O_NONBLOCK);
-    if (flags & 1) fl |= O_APPEND;
-    if (flags & 4) fl |= O_NONBLOCK;
-    return fcntl(f->host, F_SETFL, fl) == 0 ? E_SUCCESS : werr(errno);
+    f->append = (flags & 1) != 0;   /* fd_write goes to the end itself; "do not wait" means nothing for a file */
+    return E_SUCCESS;
 }
 
 u32 w2c_wasi__snapshot__preview1_fd_filestat_get(W *w, u32 fd, u32 buf)
@@ -373,8 +404,8 @@ u32 w2c_wasi__snapshot__preview1_fd_filestat_get(W *w, u32 fd, u32 buf)
     if (!f) return E_BADF;
     CHECK(buf, 64);
     struct stat st;
-    if (fstat(f->host, &st) != 0) return werr(errno);
-    put_filestat(buf, &st);
+    if (fd_stat(fd, f, &st) != 0) return werr(errno);
+    put_filestat(buf, &st, f->path);
     return E_SUCCESS;
 }
 
@@ -384,7 +415,7 @@ u32 w2c_wasi__snapshot__preview1_fd_prestat_get(W *w, u32 fd, u32 buf)
     Fd *f = fd_get(fd);
     if (!f || !f->preopen) return E_BADF;
     CHECK(buf, 8);
-    memset(mem_ptr(buf), 0, 8);
+    mem_zero(buf, 8);
     st32(buf + 4, (u32)strlen(f->preopen));
     return E_SUCCESS;
 }
@@ -397,8 +428,56 @@ u32 w2c_wasi__snapshot__preview1_fd_prestat_dir_name(W *w, u32 fd, u32 path, u32
     u32 n = (u32)strlen(f->preopen);
     if (len < n) return E_NAMETOOLONG;
     CHECK(path, n);
-    memcpy(mem_ptr(path), f->preopen, n);
+    mem_out(path, f->preopen, n);
     return E_SUCCESS;
+}
+
+/* Bytes between a file and the module. Where its memory is turned round they pass through
+   a buffer, a piece at a time; like read() and write(), fewer than asked is an answer. */
+#if HOST_BIG_ENDIAN
+static uint8_t g_piece[65536] __attribute__((aligned(16)));
+#endif
+
+static int64_t file_to_mem(int h, u32 at, u32 len)
+{
+#if HOST_BIG_ENDIAN
+    u32 done = 0;
+    while (done < len) {
+        u32 n = len - done < sizeof g_piece ? len - done : (u32)sizeof g_piece;
+        ssize_t r = read(h, g_piece, n);
+        if (r < 0) return done ? (int64_t)done : -1;
+        mem_out(at + done, g_piece, (size_t)r);
+        done += (u32)r;
+        if ((u32)r < n) break;
+    }
+    return done;
+#else
+    return read(h, mem_at(at, len), len);
+#endif
+}
+
+static int64_t mem_to_fd(u32 fd, int h, u32 at, u32 len)
+{
+#if HOST_BIG_ENDIAN
+    u32 done = 0;
+    while (done < len) {
+        u32 n = len - done < sizeof g_piece ? len - done : (u32)sizeof g_piece;
+        mem_in(g_piece, at + done, n);
+        ssize_t r = n;
+        if (fd <= 2) host_console((int)fd, g_piece, n);
+        else r = write(h, g_piece, n);
+        if (r < 0) return done ? (int64_t)done : -1;
+        done += (u32)r;
+        if ((u32)r < n) break;
+    }
+    return done;
+#else
+    if (fd <= 2) {
+        host_console((int)fd, mem_at(at, len), len);
+        return len;
+    }
+    return write(h, mem_at(at, len), len);
+#endif
 }
 
 u32 w2c_wasi__snapshot__preview1_fd_read(W *w, u32 fd, u32 iovs, u32 n, u32 nread)
@@ -406,6 +485,7 @@ u32 w2c_wasi__snapshot__preview1_fd_read(W *w, u32 fd, u32 iovs, u32 n, u32 nrea
     (void)w;
     Fd *f = fd_get(fd);
     if (!f) return E_BADF;
+    if (f->is_dir) return E_ISDIR;
     CHECK(iovs, 8ull * n);
     CHECK(nread, 4);
     u32 total = 0;
@@ -413,7 +493,7 @@ u32 w2c_wasi__snapshot__preview1_fd_read(W *w, u32 fd, u32 iovs, u32 n, u32 nrea
         u32 buf = ld32(iovs + 8 * i), len = ld32(iovs + 8 * i + 4);
         if (!len) continue;
         CHECK(buf, len);
-        ssize_t r = read(f->host, mem_ptr(buf), len);
+        int64_t r = file_to_mem(f->host, buf, len);
         if (r < 0) {
             if (total) break;
             return werr(errno);
@@ -430,14 +510,16 @@ u32 w2c_wasi__snapshot__preview1_fd_write(W *w, u32 fd, u32 iovs, u32 n, u32 nwr
     (void)w;
     Fd *f = fd_get(fd);
     if (!f) return E_BADF;
+    if (f->is_dir) return E_ISDIR;
     CHECK(iovs, 8ull * n);
     CHECK(nwritten, 4);
+    if (f->append && fd > 2) lseek(f->host, 0, SEEK_END);
     u32 total = 0;
     for (u32 i = 0; i < n; ++i) {
         u32 buf = ld32(iovs + 8 * i), len = ld32(iovs + 8 * i + 4);
         if (!len) continue;
         CHECK(buf, len);
-        ssize_t r = write(f->host, mem_ptr(buf), len);
+        int64_t r = mem_to_fd(fd, f->host, buf, len);
         if (r < 0) {
             if (total) break;
             return werr(errno);
@@ -454,6 +536,8 @@ u32 w2c_wasi__snapshot__preview1_fd_seek(W *w, u32 fd, u64 offset, u32 whence, u
     (void)w;
     Fd *f = fd_get(fd);
     if (!f) return E_BADF;
+    if (f->is_dir) return E_ISDIR;
+    if (fd <= 2) return E_SPIPE;
     CHECK(out, 8);
     int wh = whence == 0 ? SEEK_SET : whence == 1 ? SEEK_CUR : whence == 2 ? SEEK_END : -1;
     if (wh < 0) return E_INVAL;
@@ -468,20 +552,15 @@ u32 w2c_wasi__snapshot__preview1_fd_sync(W *w, u32 fd)
     (void)w;
     Fd *f = fd_get(fd);
     if (!f) return E_BADF;
+    if (f->is_dir || fd <= 2) return E_SUCCESS;
     return fsync(f->host) == 0 ? E_SUCCESS : werr(errno);
 }
 
 static int list_dir(Fd *f)
 {
     free_listing(f);
-    int d = dup(f->host);
-    if (d < 0) return 0;
-    DIR *dir = fdopendir(d);
-    if (!dir) {
-        close(d);
-        return 0;
-    }
-    rewinddir(dir);
+    DIR *dir = opendir(f->path);
+    if (!dir) return 0;
     size_t cap = 0;
     struct dirent *e;
     while ((e = readdir(dir))) {
@@ -491,11 +570,12 @@ static int list_dir(Fd *f)
         }
         DirEnt *de = &f->ents[f->nents++];
         de->name = strdup(e->d_name);
-        de->ino = (uint64_t)e->d_ino;
+        /* follow links: the module sees what the link names */
+        char p[PATH_MAX];
         struct stat st;
-        /* follow links (and fill DT_UNKNOWN): the module sees what the link names */
-        if (fstatat(dirfd(dir), e->d_name, &st, 0) == 0) de->type = ftype(st.st_mode);
-        else de->type = e->d_type == DT_DIR ? FT_DIR : e->d_type == DT_REG ? FT_REG : FT_UNKNOWN;
+        de->type = FT_UNKNOWN;
+        if ((size_t)snprintf(p, sizeof p, "%s/%s", f->path, e->d_name) < sizeof p && stat(p, &st) == 0)
+            de->type = ftype(st.st_mode);
     }
     closedir(dir);
     return 1;
@@ -510,23 +590,26 @@ u32 w2c_wasi__snapshot__preview1_fd_readdir(W *w, u32 fd, u32 buf, u32 buf_len, 
     CHECK(buf, buf_len);
     CHECK(bufused, 4);
     if ((cookie == 0 || !f->ents) && !list_dir(f)) return werr(errno);
+    static const struct stat no_number;
     u32 used = 0;
     for (uint64_t i = cookie; i < f->nents; ++i) {
         DirEnt *e = &f->ents[i];
         u32 nl = (u32)strlen(e->name);
         uint8_t hdr[24];
+        uint64_t ino = file_number(&no_number, e->name);
         memset(hdr, 0, sizeof hdr);
-        uint64_t next = i + 1;
-        memcpy(hdr + 0, &next, 8);
-        memcpy(hdr + 8, &e->ino, 8);
-        memcpy(hdr + 16, &nl, 4);
+        for (int b = 0; b < 8; ++b) {   /* little endian, as the module reads it */
+            hdr[b] = (uint8_t)((i + 1) >> (8 * b));
+            hdr[8 + b] = (uint8_t)(ino >> (8 * b));
+        }
+        for (int b = 0; b < 4; ++b) hdr[16 + b] = (uint8_t)(nl >> (8 * b));
         hdr[20] = e->type;
         u32 take = buf_len - used < 24 ? buf_len - used : 24;
-        memcpy(mem_ptr(buf + used), hdr, take);
+        mem_out(buf + used, hdr, take);
         used += take;
         if (take < 24) break;
         take = buf_len - used < nl ? buf_len - used : nl;
-        memcpy(mem_ptr(buf + used), e->name, take);
+        mem_out(buf + used, e->name, take);
         used += take;
         if (take < nl) break;
     }
@@ -546,7 +629,7 @@ static u32 resolve(u32 dirfd, u32 path, u32 len, char *out)
     CHECK(path, len);
     if (len >= PATH_MAX) return E_NAMETOOLONG;
     char rel[PATH_MAX];
-    memcpy(rel, mem_ptr(path), len);
+    mem_in(rel, path, len);
     rel[len] = 0;
     if (strlen(rel) != len) return E_INVAL;
     for (char *p = rel; *p; ++p)
@@ -558,12 +641,9 @@ static u32 resolve(u32 dirfd, u32 path, u32 len, char *out)
     for (char *tok = strtok_r(rel, "/", &save); tok; tok = strtok_r(NULL, "/", &save)) {
         if (!strcmp(tok, ".")) continue;
         if (!strcmp(tok, "..")) {
-            if (n > g_root_len) {
-                char *s = memrchr(out, '/', n);
-                n = s ? (size_t)(s - out) : g_root_len;
-                if (n < g_root_len) n = g_root_len;
-                out[n] = 0;
+            while (n > g_root_len && out[--n] != '/') {
             }
+            out[n] = 0;
             continue;
         }
         size_t tl = strlen(tok);
@@ -596,6 +676,13 @@ static const char *guest_path(const char *host)
     return strncmp(host, g_root, g_root_len) ? host : host[g_root_len] ? host + g_root_len : "/";
 }
 
+static u32 open_failed(const char *hp, int wr, u32 oflags, int err)
+{
+    if (g_trace) host_log("[host] open %s (%s%s): %s\n", guest_path(hp), wr ? "w" : "r",
+                          (oflags & 1) ? "+create" : "", strerror(err));
+    return werr(err);
+}
+
 u32 w2c_wasi__snapshot__preview1_path_open(W *w, u32 fd, u32 dirflags, u32 path, u32 path_len, u32 oflags,
                                            u64 rights, u64 rights_inh, u32 fdflags, u32 out)
 {
@@ -606,24 +693,20 @@ u32 w2c_wasi__snapshot__preview1_path_open(W *w, u32 fd, u32 dirflags, u32 path,
     if (e) return e;
     CHECK(out, 4);
     int rd = (rights & RIGHT_FD_READ) != 0, wr = (rights & RIGHT_FD_WRITE) != 0;
-    int fl = O_CLOEXEC;
-    if (oflags & 2) fl |= O_DIRECTORY | O_RDONLY;
-    else fl |= wr ? (rd ? O_RDWR : O_WRONLY) : O_RDONLY;
-    if (oflags & 1) fl |= O_CREAT;
-    if (oflags & 4) fl |= O_EXCL;
-    if (oflags & 8) fl |= O_TRUNC;
-    if (fdflags & 1) fl |= O_APPEND;
-    if (fdflags & 4) fl |= O_NONBLOCK;
-    if (fdflags & 2) fl |= O_DSYNC;
-    if (fdflags & (8 | 16)) fl |= O_SYNC;
-    if (!(dirflags & 1)) fl |= O_NOFOLLOW;
-    int h = open(hp, fl, 0666);
-    if (h < 0 && errno == EISDIR && !(oflags & 2)) h = open(hp, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (h < 0) {
-        int err = errno;
-        if (g_trace) fprintf(stderr, "[host] open %s (%s%s): %s\n", guest_path(hp), wr ? "w" : "r",
-                             (oflags & 1) ? "+create" : "", strerror(err));
-        return werr(err);
+    struct stat st;
+    int there = stat(hp, &st) == 0, dir = there && S_ISDIR(st.st_mode);
+    int h = -1;
+    if (!there && errno != ENOENT) return open_failed(hp, wr, oflags, errno);
+    if (!there && !(oflags & 1)) return open_failed(hp, wr, oflags, ENOENT);
+    if (there && (oflags & 5) == 5) return open_failed(hp, wr, oflags, EEXIST);
+    if ((oflags & 2) && there && !dir) return open_failed(hp, wr, oflags, ENOTDIR);
+    if (!dir) {
+        int fl = O_CLOEXEC | (wr ? (rd ? O_RDWR : O_WRONLY) : O_RDONLY);
+        if (oflags & 1) fl |= O_CREAT;
+        if (oflags & 8) fl |= O_TRUNC;
+        if (!(dirflags & 1)) fl |= O_NOFOLLOW;
+        h = open(hp, fl, 0666);
+        if (h < 0) return open_failed(hp, wr, oflags, errno);
     }
     int slot = -1;
     for (int i = 4; i < MAX_FDS; ++i)
@@ -632,20 +715,19 @@ u32 w2c_wasi__snapshot__preview1_path_open(W *w, u32 fd, u32 dirflags, u32 path,
             break;
         }
     if (slot < 0) {
-        close(h);
+        if (h >= 0) close(h);
         return E_MFILE;
     }
-    struct stat st;
-    fstat(h, &st);
     Fd *f = &g_fd[slot];
     memset(f, 0, sizeof *f);
     f->used = 1;
     f->host = h;
-    f->is_dir = S_ISDIR(st.st_mode);
-    f->path = f->is_dir ? strdup(hp) : NULL;
+    f->is_dir = dir;
+    f->append = (fdflags & 1) != 0;
+    f->path = strdup(hp);
     st32(out, (u32)slot);
-    if (g_trace) fprintf(stderr, "[host] open %s (%s%s) -> fd %d\n", guest_path(hp), wr ? "w" : "r",
-                         f->is_dir ? ", dir" : "", slot);
+    if (g_trace) host_log("[host] open %s (%s%s) -> fd %d\n", guest_path(hp), wr ? "w" : "r",
+                          f->is_dir ? ", dir" : "", slot);
     return E_SUCCESS;
 }
 
@@ -658,7 +740,7 @@ u32 w2c_wasi__snapshot__preview1_path_filestat_get(W *w, u32 fd, u32 flags, u32 
     CHECK(buf, 64);
     struct stat st;
     if (((flags & 1) ? stat(hp, &st) : lstat(hp, &st)) != 0) return werr(errno);
-    put_filestat(buf, &st);
+    put_filestat(buf, &st, hp);
     return E_SUCCESS;
 }
 
@@ -698,5 +780,23 @@ u32 w2c_wasi__snapshot__preview1_path_rename(W *w, u32 fd, u32 old_path, u32 old
     if (e) return e;
     e = resolve(new_fd, new_path, new_len, b);
     if (e) return e;
+#ifdef HOST_PS3
+    /* The PS3 does not rename onto a file that is there. The old one is moved out of the way
+       first and put back if the new one cannot take its place. */
+    struct stat st;
+    if (strcmp(a, b) != 0 && stat(a, &st) == 0 && stat(b, &st) == 0 && S_ISREG(st.st_mode)) {
+        char old[PATH_MAX];
+        if ((size_t)snprintf(old, sizeof old, "%s.old", b) >= sizeof old) return E_NAMETOOLONG;
+        unlink(old);
+        if (rename(b, old) != 0) return werr(errno);
+        if (rename(a, b) != 0) {
+            int err = errno;
+            rename(old, b);
+            return werr(err);
+        }
+        unlink(old);
+        return E_SUCCESS;
+    }
+#endif
     return rename(a, b) == 0 ? E_SUCCESS : werr(errno);
 }

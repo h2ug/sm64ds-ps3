@@ -94,6 +94,7 @@
 
 #include "hal/screen_gap.h"
 #include "hal/pad_pointer.h"   /* PADMENUS1: the pad pointer (a virtual stylus) */
+#include "hal/pad_menus.h"     /* every menu with a controller alone */
 #include "hal/host_settings.h"   /* the improved map's two keys */
 
 /* The PNG reader, vendored public-domain and already the one this port uses
@@ -1997,6 +1998,7 @@ void poll_touch(void)
         if (hal_padptr_poll(&pm, &ppx, &ppy)) {
             int pfx = -1, pfy = -1, pok = 0;
             if (pm == 1 && hal_sub_screen_stacked()) { pfx = ppx; pfy = ppy; pok = 1; }
+            else if (pm == 3 && !hal_sub_screen_stacked()) { pfx = ppx; pfy = ppy; pok = 1; }      /* the corner panel: DS pixels too */
             if (pok && pfx >= 0 && pfx < ntr::SUB_W && pfy >= 0 && pfy < ntr::SUB_H) {
                 down = 1;
                 sx = (unsigned char)pfx;
@@ -2066,6 +2068,13 @@ void poll_touch(void)
     int from_queue = 0;     /* PAUSESCALE2: the press below came from the menu layer's queue */
     {
         int qx = 0, qy = 0, qdown = 0;
+#ifdef PORT_PLATFORM_WASM
+        if (hal_padmenu_touch(&qx, &qy) && !down) {      /* hal/pad_menus.h */
+            down = 1;
+            sx = (unsigned char)qx;
+            sy = (unsigned char)qy;
+        }
+#endif
     }
 
     /* run mg16 lane MP3: an injected stylus touch, honoured in the
@@ -3395,6 +3404,10 @@ static void menu_pad_seam_impl(void)
         unsigned short *pr = (unsigned short *)((char *)data_020a0e58 + s0 * 4 + 2);
         unsigned short *sp = (unsigned short *)((char *)data_020a0e5a + s0 * 4);
         uint16_t k0 = *pr, k1 = k0;
+#ifdef PORT_PLATFORM_WASM
+        hal_padmenu_step(s0);             /* every menu with a controller alone, the hook's part included (hal/pad_menus.h) */
+        return;
+#endif
         settings_page_hook_pad(&k1);      /* MENUS093: with the one-screen menus off only the title's MP button guard applies (armed_target is off) */
         if (k1 != k0) { *pr = k1; *sp = k1; }
         return;
@@ -5315,7 +5328,7 @@ static int mghr_policy(void)
 {
     static int hi = -2, up = -2, ch = -2;
     if (hi == -2) { hi = mghr_env("SM64DS_MG_HIRES"); up = mghr_env("SM64DS_MG_UPSCALE"); ch = mghr_env("SM64DS_MG_CAPHR"); }
-    if (!hal_sub_screen_stacked() || ntr::active_h / ntr::SUB_H < 2) return 0;
+    if (!hal_sub_screen_stacked() || ntr::ds_scale() < 2) return 0;
     int sc = port_scene_live_id();
     if (sc < 0) sc = port_scene_env_want();
     if (sc < 0 || !(IsMinigameActorID((unsigned)sc) || sc == 5)) return 0;

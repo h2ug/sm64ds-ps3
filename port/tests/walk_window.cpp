@@ -428,6 +428,7 @@ static bool winapi_load(void)
 #include "hal/pace_lock.h"        /* lane HITCH1: game ticks in step with the display */
 #include "hal/screen_gap.h"       /* run hunt8 lane SCENEINTERP1: the stacked layout, read live */
 #include "hal/pad_pointer.h"      /* run hunt8 lane PADMENUS1: the pad pointer (a controller driven stylus) */
+#include "hal/pad_menus.h"        /* every menu with a controller alone */
 #include "hal/gpu_raster.h"       /* run hd2 lane GPU2: the optional D3D11 renderer */
 #include "hal/gpu_device.h"       /* the shared device, and the card's own clock */
 
@@ -12582,6 +12583,41 @@ static HDC  g_entry_hdc;
 static int stick_script_apply(int frame, int *pad_live, XPad *pad);
 static int rstick_script_apply(int frame, int *pad_live, XPad *pad);
 static void padptr_frame(int frame, int pad_live, XPad *pad);
+
+/* What the menus are steered with, controller and keyboard together (hal/pad_menus.h). The left stick counts as one direction at a time
+   and is let go a little later than it was taken, so a stick held near the edge does not chatter. */
+static void padmenu_feed(int pad_live, const XPad *pad)
+{
+#ifdef PORT_PLATFORM_WASM
+    static unsigned stick;
+    unsigned h = 0;
+    if (key_act(HOST_KEY_UP)    || key_act(HOST_KEY_UP_ALT))    h |= PMB_UP;
+    if (key_act(HOST_KEY_DOWN)  || key_act(HOST_KEY_DOWN_ALT))  h |= PMB_DOWN;
+    if (key_act(HOST_KEY_LEFT)  || key_act(HOST_KEY_LEFT_ALT))  h |= PMB_LEFT;
+    if (key_act(HOST_KEY_RIGHT) || key_act(HOST_KEY_RIGHT_ALT)) h |= PMB_RIGHT;
+    if (key_act(HOST_KEY_JUMP)  || key_act(HOST_KEY_START))     h |= PMB_OK;
+    if (key_act(HOST_KEY_ATTACK) || key_live(VK_BACK))          h |= PMB_BACK;
+    if (pad_live) {
+        const int ax = pad->lx < 0 ? -pad->lx : pad->lx, ay = pad->ly < 0 ? -pad->ly : pad->ly;
+        const int least = stick ? 11000 : 16000;
+        stick = ax < least && ay < least ? 0u : ax > ay ? (pad->lx > 0 ? PMB_RIGHT : PMB_LEFT) : (pad->ly > 0 ? PMB_UP : PMB_DOWN);
+        h |= stick;
+        if (pad->buttons & 0x0001) h |= PMB_UP;
+        if (pad->buttons & 0x0002) h |= PMB_DOWN;
+        if (pad->buttons & 0x0004) h |= PMB_LEFT;
+        if (pad->buttons & 0x0008) h |= PMB_RIGHT;
+        if (pad_act(pad, HOST_PAD_JUMP))   h |= PMB_OK;
+        if (pad_act(pad, HOST_PAD_ATTACK)) h |= PMB_BACK;
+        if (pad_act(pad, HOST_PAD_START))  h |= PMB_START;
+    } else {
+        stick = 0;
+    }
+    hal_padmenu_held(h, pad_live);
+#else
+    (void)pad_live; (void)pad;
+#endif
+}
+
 static int scene_host_input_frame(HWND hwnd, int frame, XPad *pad,
                                   int *focus_was)
 {
@@ -12620,6 +12656,7 @@ static int scene_host_input_frame(HWND hwnd, int frame, XPad *pad,
     setlive_test_apply(frame, &pad_live, pad);
     controls_refresh();
     rebind_capture_frame(&pad_live, pad);
+    padmenu_feed(pad_live, pad);
     padptr_frame(frame, pad_live, pad);           /* PADMENUS1: the pad pointer (a virtual stylus) takes the pen button / the minigame D-pad it owns */
     /* the pad layout learn flow, the same call the level loop makes;
        inert unless the menu's row armed it */
@@ -15160,6 +15197,7 @@ int main(void)
         /* the pad layout learn flow (the menu's "pad layout" row), the same
            shape: it eats the frame's pad while it runs */
         padlearn_frame(&pad_live);
+        padmenu_feed(pad_live, &pad);
         sp_frame(pad_live, &pad);         /* the settings page (Escape); while it is up the game stands still (tick_frozen) */
         menu_b_swallow_spend(pad_live, &pad);
         /* MouseCapture, asked and acted on ONCE A FRAME and deliberately right

@@ -1269,6 +1269,9 @@ extern "C" void settings_page_request(void) { S.pending = 1; S.hold_touch = 1; }
 static int g_request_src;
 extern "C" void settings_page_set_source(int src) { g_request_src = src; }
 extern "C" int settings_page_source(void) { return g_request_src; }
+static_assert(SP_TAB_GENERAL == T_GENERAL && SP_TAB_CONTROLS == T_CONTROLS, "settings_page.h names the tabs by number");
+static int g_open_on = -1;
+extern "C" void settings_page_open_on(int tab) { g_open_on = tab; }
 extern "C" int settings_page_pending(void) { return S.pending; }
 /* HUDMENU2 (H4): the press look of the button that asked, while the page waits out its press hold (src 1 = the pause's Options plate, 2 = the title's wrench).
    A pad confirm is taken from the ROM, so the ROM never plays the plate's press; the recipes draw it from this for the length of the hold. */
@@ -1300,6 +1303,8 @@ extern "C" void settings_page_open_now(int from)
     S.emb_from_pause = eon;
     S.open = 1; S.drag = -1; S.hold_touch = 1;
     S.tab = eon ? T_GENERAL : T_CONTROLS;      /* inside the pause it opens on the first tab; the title wrench's page keeps CONTROLS */
+    if (g_open_on >= 0 && g_open_on < T_COUNT) S.tab = g_open_on;
+    g_open_on = -1;
     S.cursor_shown = 1;          /* the arrow stands on the first row from the start, whoever opened it */
     S.ensure_vis = 1;
     S.held_prev = ~0u;           /* the press that opened it is still down: no edges on the first frame */

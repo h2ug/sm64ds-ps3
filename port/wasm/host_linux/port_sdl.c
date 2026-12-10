@@ -10,6 +10,7 @@
 #include <string.h>
 
 #include "host.h"
+#include "port_sdl.h"
 #include "testaid.h"
 
 typedef struct w2c_port P;
@@ -163,6 +164,10 @@ u32 w2c_port_window_open(P *p, u32 w, u32 h, u32 title)
     if (g_win) return 1;
     /* SM64_HOST_HIDDEN=1 (a test aid): the real driver and renderer, but the window never shows */
     const char *hide = getenv("SM64_HOST_HIDDEN");
+    /* SM64_HOST_WINDOW=1280x720: that size whatever the game asks for, as on the PS3 */
+    const char *size = getenv("SM64_HOST_WINDOW");
+    unsigned fw, fh;
+    if (size && sscanf(size, "%ux%u", &fw, &fh) == 2) { w = fw; h = fh; }
     g_win = SDL_CreateWindow(t[0] ? t : "SM64DS", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
                              (int)w ? (int)w : 1024, (int)h ? (int)h : 768,
                              SDL_WINDOW_RESIZABLE | (hide && hide[0] == '1' ? SDL_WINDOW_HIDDEN : 0));
@@ -219,7 +224,7 @@ u32 w2c_port_present(P *p, u32 src, u32 sw, u32 sh, u32 stride_u, u32 dx, u32 dy
         int64_t row = (int64_t)src + (int64_t)y * stride;   /* stride < 0: bottom-up rows */
         uint8_t *dst = (uint8_t *)pix + (size_t)y * (size_t)pitch;
         if (row < 0 || !mem_ok((u32)row, 4ull * sw)) memset(dst, 0, 4u * sw);
-        else memcpy(dst, mem_ptr((u32)row), 4u * sw);
+        else memcpy(dst, mem_at((u32)row, 4u * sw), 4u * sw);
     }
     uint32_t waited = aid_present(pix, (int)sw, (int)sh, pitch);
     SDL_Rect d = {(int)(int32_t)dx, (int)(int32_t)dy, (int)(int32_t)dw, (int)(int32_t)dh};
@@ -288,18 +293,7 @@ static int vk_of(SDL_Scancode s)
     }
 }
 
-int port_sdl_vk(int scancode) { return vk_of((SDL_Scancode)scancode); }
-
-/* The VK the window procedure sees: Windows reports generic shift/ctrl/alt there. */
-static int vk_msg(int vk)
-{
-    if (vk == 0xA0 || vk == 0xA1) return 0x10;
-    if (vk == 0xA2 || vk == 0xA3) return 0x11;
-    if (vk == 0xA4 || vk == 0xA5) return 0x12;
-    return vk;
-}
-
-int port_sdl_vk_msg(int vk) { return vk_msg(vk); }
+int host_vk_by_name(const char *name) { return vk_of(SDL_GetScancodeFromName(name)); }
 
 u32 w2c_port_key_state(P *p, u32 vk)
 {
@@ -312,7 +306,7 @@ u32 w2c_port_key_state(P *p, u32 vk)
         if (!ks[s]) continue;
         int v = vk_of((SDL_Scancode)s);
         if (!v) continue;
-        if ((u32)v == vk || (u32)vk_msg(v) == vk) return 0x8000;
+        if ((u32)v == vk || (u32)aid_vk_msg(v) == vk) return 0x8000;
     }
     if (vk >= 1 && vk <= 4) {   /* VK_LBUTTON, VK_RBUTTON, VK_CANCEL, VK_MBUTTON */
         Uint32 b = SDL_GetMouseState(NULL, NULL);
@@ -390,7 +384,7 @@ u32 w2c_port_poll_event(P *p, u32 ev)
             int up = e.type == SDL_KEYUP;
             int alt = (e.key.keysym.mod & KMOD_ALT) != 0 || vk == 0xA4 || vk == 0xA5;
             msg = up ? (alt ? WM_SYSKEYUP : WM_KEYUP) : (alt ? WM_SYSKEYDOWN : WM_KEYDOWN);
-            wp = (u32)vk_msg(vk);
+            wp = (u32)aid_vk_msg(vk);
             lp = 1u | ((u32)(e.key.keysym.scancode & 0xFF) << 16) | (alt ? 1u << 29 : 0) |
                  ((up || e.key.repeat) ? 1u << 30 : 0) | (up ? 1u << 31 : 0);
             break;
@@ -445,7 +439,7 @@ u32 w2c_port_pad_read(P *p, u32 index, u32 out)
 {
     (void)p;
     if (!mem_ok(out, 20)) return 0;
-    memset(mem_ptr(out), 0, 20);
+    mem_zero(out, 20);
     uint32_t abuttons;
     int16_t alx, aly;
     if (index == 0 && aid_pad(&abuttons, &alx, &aly)) {
@@ -530,13 +524,13 @@ void w2c_port_audio_write(P *p, u32 pcm, u32 bytes)
 {
     (void)p;
     if ((!g_audio && !g_audio_virtual) || !bytes || !mem_ok(pcm, bytes)) return;
-    if (g_wav) g_wav_bytes += (uint32_t)fwrite(mem_ptr(pcm), 1, bytes, g_wav);
+    if (g_wav) g_wav_bytes += (uint32_t)fwrite(mem_at(pcm, bytes), 1, bytes, g_wav);
     if (g_audio_virtual) {
         virtual_audio_run();
         g_audio_written += bytes;
         return;
     }
-    if (SDL_QueueAudio(g_audio, mem_ptr(pcm), bytes) == 0) g_audio_written += bytes;
+    if (SDL_QueueAudio(g_audio, mem_at(pcm, bytes), bytes) == 0) g_audio_written += bytes;
 }
 
 u64 w2c_port_audio_played(P *p)
