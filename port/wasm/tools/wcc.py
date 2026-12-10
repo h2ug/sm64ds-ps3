@@ -1,0 +1,738 @@
+#!/usr/bin/env python3
+"""Compiler / archiver / linker wrapper: the PC port's MSVC-flavoured build -> wasm32 (wasi-sdk).
+
+Modes (first argument, set by the tiny launchers next to this file):
+  cc  <args>   C compiler driver      (compile or link)
+  cxx <args>   C++ compiler driver    (compile or link)
+  ar  <args>   archiver (llvm-ar), also merges the members' directive sidecars
+
+What it does on top of plain clang:
+  * MSVC flags the port's CMakeLists passes unconditionally are translated or dropped
+    (/FI -> -include, /D -> -D, /I -> -I, /vmg /vmm /Oy- /MAP /OPT /BASE /wd... dropped).
+  * COMPILE: the source is preprocessed once (-E, keeping the depfile), every
+    `#pragma comment(linker, "...")` that survives the preprocessor (so #if guards are
+    honoured) is written to <obj>.directives, then the preprocessed text is compiled.
+  * LINK: /alternatename and /INCLUDE directives from every input (sidecars, archive
+    sidecars, command-line /alternatename:) are resolved by port/wasm/tools/wlink.py,
+    which renames unresolved references inside the wasm objects, then wasm-ld links.
+
+Environment:
+  PORT_WASI_SDK    wasi-sdk prefix (the toolchain file sets it; default ../../../../tools/wasi-sdk)
+  PORT_WCC_VERBOSE 1 = print the final clang command lines
+"""
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+WASM_DIR = os.path.dirname(HERE)
+SDK = os.environ.get("PORT_WASI_SDK") or os.path.abspath(
+    os.path.join(HERE, "..", "..", "..", "..", "tools", "wasi-sdk"))
+CLANG = os.path.join(SDK, "bin", "clang")
+CLANGXX = os.path.join(SDK, "bin", "clang++")
+LLVM_AR = os.path.join(SDK, "bin", "llvm-ar")
+SYSROOT = os.path.join(SDK, "share", "wasi-sysroot")
+PRELUDE = os.path.join(WASM_DIR, "include", "wasm_prelude.h")
+SHIM_INC = os.path.join(WASM_DIR, "include")
+VERBOSE = os.environ.get("PORT_WCC_VERBOSE") == "1"
+
+TARGET_FLAGS = ["--target=wasm32-wasip1", "--sysroot=" + SYSROOT]
+
+# ---- "this is the Windows host build" -----------------------------------------------
+# The decomp spells "the PC port" as _MSC_VER and the port's own code is only kept
+# compiling with _WIN32 (its Win32 calls are served by port/wasm/include/windows.h).
+# libc++ and clang's resource headers must NOT see either (libc++ would switch to a
+# 16-bit wchar_t, the MS C runtime and the MS ABI). So every SDK header is reached
+# through an interposer that hides both around its #include_next (SYSW_DIR, generated
+# from the SDK's own header lists, so a new SDK regenerates it).
+HOST_MACROS = ["_WIN32", "_MSC_VER", "_MSC_FULL_VER"]
+HOST_DEFINES = ["-D_WIN32=1", "-D_MSC_VER=1940", "-D_MSC_FULL_VER=194033811"]
+SYSW_VERSION = "1"
+SYSW_DIR = os.path.join(WASM_DIR, ".gen", "sysw")
+OUR_SHIMS = {"windows.h", "intrin.h", "emmintrin.h", "xmmintrin.h", "immintrin.h", "smmintrin.h",
+             "pmmintrin.h", "tmmintrin.h", "nmmintrin.h", "process.h", "io.h", "direct.h",
+             "mmsystem.h", "psapi.h", "dwmapi.h", "wasm_prelude.h"}
+
+
+def _sdk_header_names():
+    names = set()
+    cxx = os.path.join(SYSROOT, "include", "wasm32-wasip1", "noeh", "c++", "v1")
+    if os.path.isdir(cxx):
+        for n in os.listdir(cxx):
+            if n.startswith("_") or n.endswith((".modulemap", ".json")) or os.path.isdir(os.path.join(cxx, n)):
+                continue
+            names.add(n)
+    for base in (os.path.join(SYSROOT, "include", "wasm32-wasip1"),):
+        for sub in ("", "sys", "arpa", "netinet", "wasi"):
+            d = os.path.join(base, sub)
+            if not os.path.isdir(d):
+                continue
+            for n in os.listdir(d):
+                if n.endswith(".h") and not n.startswith("_"):
+                    names.add((sub + "/" if sub else "") + n)
+    res = os.path.join(SDK, "lib", "clang")
+    if os.path.isdir(res):
+        for ver in os.listdir(res):
+            d = os.path.join(res, ver, "include")
+            for n in ("stddef.h", "stdarg.h", "stdbool.h", "float.h", "limits.h", "stdint.h", "stdatomic.h",
+                      "inttypes.h", "stdalign.h", "stdnoreturn.h", "iso646.h", "tgmath.h", "varargs.h",
+                      "unwind.h", "wasm_simd128.h", "mm_malloc.h", "stdckdint.h", "stdcountof.h"):
+                if os.path.exists(os.path.join(d, n)):
+                    names.add(n)
+    return sorted(n for n in names if n not in OUR_SHIMS)
+
+
+def ensure_sysw():
+    stamp = os.path.join(SYSW_DIR, ".stamp")
+    want = SYSW_VERSION + "\n" + os.path.realpath(SDK) + "\n"
+    try:
+        with open(stamp) as f:
+            if f.read() == want:
+                return
+    except OSError:
+        pass
+    import tempfile
+    os.makedirs(os.path.dirname(SYSW_DIR), exist_ok=True)
+    tmp = tempfile.mkdtemp(prefix="sysw-", dir=os.path.dirname(SYSW_DIR))
+    for n in _sdk_header_names():
+        path = os.path.join(tmp, n)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        lines = ["/* generated by port/wasm/tools/wcc.py: SDK header <%s> without the host macros */" % n]
+        for m in HOST_MACROS:
+            lines.append('#pragma push_macro("%s")' % m)
+            lines.append("#undef %s" % m)
+        lines.append("#include_next <%s>" % n)
+        for m in reversed(HOST_MACROS):
+            lines.append('#pragma pop_macro("%s")' % m)
+        with open(path, "w") as f:
+            f.write("\n".join(lines) + "\n")
+    with open(os.path.join(tmp, ".stamp"), "w") as f:
+        f.write(want)
+    import shutil
+    old = SYSW_DIR + ".old"
+    shutil.rmtree(old, ignore_errors=True)
+    try:
+        if os.path.exists(SYSW_DIR):
+            os.rename(SYSW_DIR, old)
+        os.rename(tmp, SYSW_DIR)
+    except OSError:
+        shutil.rmtree(tmp, ignore_errors=True)   # another compile won the race
+    shutil.rmtree(old, ignore_errors=True)
+
+COMMON_COMPILE = [
+    "-DPORT_WASM=1",
+    "-D_WASI_EMULATED_SIGNAL", "-D_WASI_EMULATED_MMAN",
+    "-D_WASI_EMULATED_PROCESS_CLOCKS", "-D_WASI_EMULATED_GETPID",
+    "-isystem", SYSW_DIR,
+    "-isystem", SHIM_INC,
+    "-include", PRELUDE,
+    # MSVC never optimised on these; decomp code type-puns and relies on wrapping.
+    "-fno-strict-aliasing", "-fwrapv", "-fno-delete-null-pointer-checks",
+    "-fms-extensions",
+    "-w",
+    # clang's default-error diagnostics that MSVC only warns about
+    "-Wno-error=incompatible-function-pointer-types", "-Wno-error=int-conversion",
+    "-Wno-error=implicit-function-declaration", "-Wno-error=implicit-int",
+    "-Wno-error=incompatible-pointer-types", "-Wno-error=return-type",
+    "-Wno-error=c++11-narrowing", "-Wno-error=register", "-Wno-error=address-of-temporary",
+    "-Wno-error=invalid-offsetof", "-Wno-error=undefined-inline",
+    "-Wno-error=reserved-user-defined-literal", "-Wno-error=enum-constexpr-conversion",
+    "-Wno-error=microsoft-cast", "-Wno-error=microsoft-goto",
+    "-Wno-error=int-to-pointer-cast", "-Wno-error=pointer-to-int-cast",
+    "-ferror-limit=40",
+    # The DS's operator new/delete are C functions the port spells by their ARM
+    # (Itanium) names; on wasm those ARE the C++ global operators' names. Rename the
+    # spelled-out ones so the game heap (decomp Heap.cpp) and the C++ heap stay apart.
+    "-D_Znwm=port_game_Znwm", "-D_Znam=port_game_Znam",
+    "-D_ZdlPv=port_game_ZdlPv", "-D_ZdaPv=port_game_ZdaPv",
+]
+
+# Game translation units (CMake force-includes hal/game_code_seg.h into them). On
+# Windows that header moves their code into one section and hal/os_arena.cpp's global
+# operator new tells game callers by return address. wasm has no return addresses, so
+# the decision is made here instead: a game object's operator new / new[] references
+# are renamed to the game-heap entry points (port/wasm/host/game_heap_wasm.cpp).
+GAME_SEG_HEADER = "hal/game_code_seg.h"
+GAME_NEW_RENAMES = {"_Znwm": "port_wasm_game_new", "_Znam": "port_wasm_game_new_array"}
+# -mno-constructor-aliases (cc1: the driver always adds the positive form): clang would otherwise fold a destructor that only calls its
+# base into the base's symbol and never emit the class's own; the port's shadow classes
+# and destructor faces name it (MSVC emits it wherever it is odr-used).
+# -fforce-emit-vtables + default visibility: clang emits a class's vtable only beside its key
+# function, which the port often defines as a flat face (or not at all); MSVC emitted one in
+# every TU that constructs the class. Speculative (available_externally) copies are made
+# real by wir.py. -fno-rtti: nothing uses dynamic_cast/typeid, and the key-function-less
+# classes would otherwise need typeinfo objects no TU emits.
+# -fno-strict-return: the decomp keeps ROM return types its bodies never honour (a u32
+# function that falls off its end, as the ARM code does); MSVC returns whatever EAX holds,
+# clang made the whole body `unreachable` (OAM::EnableSubOAM lost its one store).
+CXX_COMPILE = ["-fno-exceptions", "-fno-strict-return", "-Xclang", "-mno-constructor-aliases",
+               "-fvisibility=default", "-fforce-emit-vtables", "-fno-rtti"]
+
+# MSVC switches that have no meaning here (prefix match after the slash).
+DROP_PREFIXES = (
+    "vmg", "vmm", "vms", "vmv", "Oy", "MAP", "OPT:", "DYNAMICBASE", "BASE:", "FIXED", "Gh",
+    "MT", "MD", "W0", "W1", "W2", "W3", "W4", "Wall", "wd", "we", "wo", "utf-8", "bigobj", "Zi",
+    "Z7", "DEBUG", "SUBSYSTEM", "STACK", "LTCG", "GL", "permissive", "Zc:", "EH", "GR", "O1",
+    "O2", "Od", "Ox", "Ob", "Gy", "GS", "sdl", "nologo", "INCREMENTAL", "MANIFEST", "PDB",
+    "ALIGN:", "FORCE", "IGNORE:", "NODEFAULTLIB", "DELAYLOAD", "LARGEADDRESSAWARE", "SAFESEH",
+    "NXCOMPAT", "ENTRY", "MACHINE", "Gd", "Gr", "Gz", "Gv", "arch:", "fp:", "Qpar", "Zp",
+)
+
+PRAGMA_RE = re.compile(r'#\s*pragma\s+comment\s*\(\s*linker\s*,\s*((?:"(?:[^"\\]|\\.)*"\s*)+)\)')
+
+# ---- exception handling ---------------------------------------------------------------
+# The module is built with -fno-exceptions (wasm EH would have to be carried through
+# wasm2c onto the PPU). The port's few C++ try/catch(...) and MSVC __try/__except sites
+# are fault guards; on wasm the guarded code simply runs:
+#   try {A} catch (...) {B}        -> if (1) {A} else {B}
+#   __try {A} __except (f) {B}     -> if (1) {A} else {B}
+#   __try {A} __finally {B}        -> if (1) {A} if (1) {B}
+#   throw; / throw x;              -> __builtin_trap();
+# Applied only to text that came from the port's own files (line markers say which),
+# never to SDK headers.
+LINE_MARK = re.compile(r'^#\s+\d+\s+"((?:[^"\\]|\\.)*)"[^\n]*$', re.M)
+EH_HINT = re.compile(r'\b(?:try|__try|__except|__finally|throw|catch)\b')
+
+
+def _balanced_paren_end(s, i, open_c='(', close_c=')'):
+    """s[i] == open_c -> index just past the matching close_c, or -1."""
+    depth = 0
+    n = len(s)
+    while i < n:
+        c = s[i]
+        if c == open_c:
+            depth += 1
+        elif c == close_c:
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        elif c == '"' or c == "'":
+            q = c
+            i += 1
+            while i < n and s[i] != q:
+                if s[i] == '\\':
+                    i += 1
+                i += 1
+        i += 1
+    return -1
+
+
+THREAD_START = re.compile(r'\bstd\s*::\s*thread\s*(?:\(|\{|[A-Za-z_]\w*\s*[({])|\bstd\s*::\s*(?:jthread|async)\b')
+
+
+def _eh_segment(seg, notes):
+    if not EH_HINT.search(seg):
+        return seg
+    out = []
+    i = 0
+    tok = re.compile(r'\b(__try|__except|__finally|__leave|try|catch|throw)\b')
+    while True:
+        m = tok.search(seg, i)
+        if not m:
+            out.append(seg[i:])
+            break
+        out.append(seg[i:m.start()])
+        w = m.group(1)
+        j = m.end()
+        rest = seg[j:]
+        if w in ("__try", "try"):
+            if re.match(r'\s*\{', rest):
+                # A try block that starts a thread: wasm32-wasip1 cannot, and without
+                # exceptions libc++ aborts where Windows would throw, so take the
+                # handler -- what the port's own fallback is for (the audio device
+                # open in hal/sdat/out_win.cpp, the settings page's decoder).
+                k = j + (len(rest) - len(rest.lstrip()))
+                e = _balanced_paren_end(seg, k, "{", "}")
+                starts_thread = w == "try" and e > 0 and THREAD_START.search(seg, k, e)
+                out.append("if (0)" if starts_thread else "if (1)")
+                notes.append("try-thread" if starts_thread else w)
+            else:
+                out.append(w)
+            i = j
+        elif w in ("__except", "catch"):
+            k = j + (len(rest) - len(rest.lstrip()))
+            if k < len(seg) and seg[k] == '(':
+                e = _balanced_paren_end(seg, k)
+                if e < 0:
+                    out.append(w)
+                    i = j
+                    continue
+                out.append("else")
+                notes.append(w)
+                i = e
+            else:
+                out.append(w)
+                i = j
+        elif w == "__finally":
+            out.append("if (1)")
+            notes.append(w)
+            i = j
+        elif w == "__leave":
+            out.append("__builtin_trap()")
+            notes.append(w)
+            i = j
+        else:  # throw
+            if re.match(r'\s*\(\s*\)', rest):      # dynamic exception specification throw()
+                out.append(w)
+                i = j
+                continue
+            semi = seg.find(";", j)
+            if semi < 0:
+                out.append(w)
+                i = j
+                continue
+            out.append("__builtin_trap()")
+            notes.append("throw")
+            i = semi
+    return "".join(out)
+
+
+def rewrite_eh(text, notes):
+    if not EH_HINT.search(text):
+        return text
+    sdk_real = os.path.realpath(SDK)
+    out = []
+    pos = 0
+    ours = True
+    for m in LINE_MARK.finditer(text):
+        seg = text[pos:m.start()]
+        out.append(_eh_segment(seg, notes) if ours else seg)
+        out.append(m.group(0))
+        fname = m.group(1)
+        ours = not (fname.startswith("<") or os.path.realpath(fname).startswith(sdk_real))
+        pos = m.end()
+    seg = text[pos:]
+    out.append(_eh_segment(seg, notes) if ours else seg)
+    return "".join(out)
+
+
+# ---- flat Itanium-spelled names --------------------------------------------------------
+# The port names many DS symbols by their ARM (Itanium) mangled names as extern "C"
+# functions and data: faces that forward to the C++ member they name, ROM-layout vtable
+# arrays, host copies of ROM functions. On Windows those flat names never meet the C++
+# entities (MSVC mangles C++ differently). With clang the C++ entity's symbol IS that
+# name, so the two collide, and a face would forward to itself. Every identifier the
+# SOURCE spells `_Z...` therefore moves to a namespace of its own, `__flat_Z...` (asm
+# labels too), while clang's own C++ symbols keep their names. wlink.py bridges the
+# two spaces where the Windows build's faces and /alternatename directives did.
+FLAT_PREFIX = "__flat"
+FLAT_TOKEN = re.compile(r'"(?:[^"\\\n]|\\.)*"|\'(?:[^\'\\\n]|\\.)*\'|(?<![A-Za-z0-9_$])(_Z[A-Za-z0-9_$]*)')
+FLAT_ASM_LABEL = re.compile(r'\b(__asm__|__asm|asm)(\s*\(\s*")(_Z[^"\\]*)(")')
+_OWN_CACHE = {}
+
+
+def _own_file(fname, sdk_real):
+    r = _OWN_CACHE.get(fname)
+    if r is None:
+        r = not (fname.startswith("<") or os.path.realpath(fname).startswith(sdk_real))
+        _OWN_CACHE[fname] = r
+    return r
+
+
+def _flat_segment(seg, count):
+    seg = FLAT_ASM_LABEL.sub(lambda m: (count.append(1), m.group(1) + m.group(2) + FLAT_PREFIX + m.group(3) + m.group(4))[1], seg)
+
+    def tok(m):
+        if m.group(1):
+            count.append(1)
+            return FLAT_PREFIX + m.group(1)
+        return m.group(0)
+    return FLAT_TOKEN.sub(tok, seg)
+
+
+ALLOCATE = re.compile(r'__declspec\s*\(\s*allocate\s*\(\s*"[^"]*"\s*\)\s*\)')
+
+
+def retain_allocated(text):
+    """__declspec(allocate("sec")) X -> ... __attribute__((used)) X. MSVC keeps every
+    variable placed in a named section, referenced or not (the port's .dsstate$ packs
+    include unreferenced gap arrays that hold the ROM's offsets); clang drops an
+    unreferenced static and wasm-ld an unreferenced segment unless it is `used`."""
+    n = 0
+
+    def sub(m):
+        nonlocal n
+        n += 1
+        return m.group(0) + " __attribute__((used))"
+    return ALLOCATE.sub(sub, text), n
+
+
+def flat_rename(text):
+    """`_Z...` identifiers in the port's own text -> `__flat_Z...`. Returns (text, count)."""
+    if "_Z" not in text:
+        return text, 0
+    sdk_real = os.path.realpath(SDK)
+    count = []
+    out = []
+    pos = 0
+    ours = True
+    for m in LINE_MARK.finditer(text):
+        seg = text[pos:m.start()]
+        out.append(_flat_segment(seg, count) if ours and "_Z" in seg else seg)
+        out.append(m.group(0))
+        ours = _own_file(m.group(1), sdk_real)
+        pos = m.end()
+    seg = text[pos:]
+    out.append(_flat_segment(seg, count) if ours and "_Z" in seg else seg)
+    return "".join(out), len(count)
+
+
+# ---- IR stage ------------------------------------------------------------------------
+# The port declares one symbol under several C/C++ types (an Itanium-named extern "C"
+# prototype next to the class member it names, a `void f(void)` called through casts).
+# clang then emits direct calls whose type differs from the callee's, and copies the
+# callee's attributes onto them: a `noundef` return on a void call (invalid IR: the
+# inliner crashes on it) and a `returned` argument whose "result" a void call does not
+# have (instruction selection crashes). So pass 2 stops at unoptimised IR, these two
+# are removed, and the optimiser and code generator run on the cleaned module.
+IR_VOID_RETATTR = re.compile(
+    r'\b(call|invoke)((?:\s+(?:fastcc|coldcc|ccc|cc\s*\d+))?)\s+'
+    r'((?:(?:noundef|nonnull|noalias|signext|zeroext|inreg|align\s+\d+|'
+    r'dereferenceable(?:_or_null)?\(\d+\))\s+)+)void\b')
+IR_RETURNED = re.compile(r' returned(?=[ ,)])')
+IR_DECL_OR_CALL = re.compile(r'^\s*(?:declare|define)\b|\b(?:call|invoke)\b')
+
+
+INIT_SEG = re.compile(r'^\s*#\s*pragma\s+init_seg\s*\(\s*(?:"([^"]*)"|([A-Za-z_]+))', re.M)
+
+
+def find_init_seg(text):
+    """The `#pragma init_seg` argument of a preprocessed file (clang drops the pragma
+    on non-Microsoft targets; wir.apply_init_seg does what MSVC does with it)."""
+    found = [a or b for a, b in INIT_SEG.findall(text)]
+    if len(set(found)) > 1:
+        sys.stderr.write("wcc: warning: several #pragma init_seg (%s); the last one wins\n" % ", ".join(sorted(set(found))))
+    return found[-1] if found else None
+
+
+def fix_ir(text, init_seg=None):
+    """Returns (text, number of changes). See also wir.py (inline functions kept, call adapters)."""
+    sys.path.insert(0, HERE)
+    import wir  # noqa: E402
+    out = []
+    n = 0
+    for ln in text.split("\n"):
+        if IR_DECL_OR_CALL.search(ln) and ('returned' in ln or 'void' in ln):
+            q = ln.find('"')
+            head, tail = (ln, "") if q < 0 else (ln[:q], ln[q:])
+            new = IR_RETURNED.sub("", head)
+            new = IR_VOID_RETATTR.sub(lambda m: m.group(1) + m.group(2) + " void", new)
+            if new != head:
+                n += 1
+                ln = new + tail
+        out.append(ln)
+    text, n_weak, n_calls, _n_adapters = wir.fix_module("\n".join(out), init_seg)
+    return text, n + n_weak + n_calls
+
+
+def die(msg):
+    sys.stderr.write("wcc: " + msg + "\n")
+    sys.exit(1)
+
+
+def expand_rsp(args):
+    out = []
+    for a in args:
+        if a.startswith("@") and os.path.isfile(a[1:]):
+            with open(a[1:], "r", encoding="utf-8", errors="replace") as f:
+                out.extend(shlex.split(f.read()))
+        else:
+            out.append(a)
+    return out
+
+
+def looks_like_path(a):
+    if os.path.exists(a):
+        return True
+    return a.startswith(("/home/", "/usr/", "/tmp/", "/opt/", "/etc/", "/var/", "/proc/", "/dev/"))
+
+
+def translate(args, link_directives):
+    """MSVC -> clang flag translation. Collects /alternatename and /INCLUDE into link_directives."""
+    out = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        i += 1
+        if a.startswith("/") and not looks_like_path(a):
+            body = a[1:]
+            low = body.lower()
+            if low.startswith("alternatename:"):
+                link_directives.append("/alternatename:" + body.split(":", 1)[1])
+                continue
+            if low.startswith("include:"):
+                link_directives.append("/INCLUDE:" + body.split(":", 1)[1])
+                continue
+            if body.startswith("FI"):
+                path = body[2:]
+                if not path and i < len(args):
+                    path = args[i]
+                    i += 1
+                out += ["-include", path]
+                continue
+            if body.startswith("D") and len(body) > 1 and not body.startswith(("DEBUG", "DYNAMICBASE", "DELAYLOAD")):
+                out.append("-D" + body[1:])
+                continue
+            if body.startswith("U") and len(body) > 1:
+                out.append("-U" + body[1:])
+                continue
+            if body.startswith("I") and not body.startswith(("INCREMENTAL", "IGNORE", "INCLUDE")):
+                path = body[1:]
+                if not path and i < len(args):
+                    path = args[i]
+                    i += 1
+                out.append("-I" + path)
+                continue
+            if body.startswith(DROP_PREFIXES):
+                continue
+            sys.stderr.write("wcc: dropping unknown MSVC switch %s\n" % a)
+            continue
+        out.append(a)
+    return out
+
+
+def run(cmd):
+    if VERBOSE:
+        sys.stderr.write("+ " + " ".join(shlex.quote(c) for c in cmd) + "\n")
+    return subprocess.call(cmd)
+
+
+def run_capture(cmd):
+    """Run, returning (rc, stderr text); stdout passes through."""
+    if VERBOSE:
+        sys.stderr.write("+ " + " ".join(shlex.quote(c) for c in cmd) + "\n")
+    p = subprocess.run(cmd, stderr=subprocess.PIPE)
+    return p.returncode, p.stderr.decode("utf-8", "replace")
+
+
+def compile_mode(lang, args):
+    drv = CLANGXX if lang == "cxx" else CLANG
+    directives = []
+    args = translate(args, directives)
+    is_game = False
+    stripped = []
+    k = 0
+    while k < len(args):
+        if args[k] == "-include" and k + 1 < len(args) and args[k + 1].replace("\\", "/").endswith(GAME_SEG_HEADER):
+            is_game = True
+            k += 2
+            continue
+        stripped.append(args[k])
+        k += 1
+    args = stripped
+    # Locate -o <obj> and the single source file.
+    obj = None
+    src = None
+    for idx, a in enumerate(args):
+        if a == "-o" and idx + 1 < len(args):
+            obj = args[idx + 1]
+    exts = (".c", ".cpp", ".cc", ".cxx", ".C")
+    srcs = [a for a in args if a.endswith(exts) and not a.startswith("-") and os.path.isfile(a)]
+    extra = list(CXX_COMPILE) if lang == "cxx" else []
+    if lang == "cc":
+        # a .cpp handed to the C driver (CMake does not, but be safe)
+        pass
+    base = TARGET_FLAGS + COMMON_COMPILE + extra
+    if obj is None or len(srcs) != 1 or "-E" in args or "-S" in args:
+        # Not a plain single-source compile (CMake's probes, -E requests): pass through.
+        return run([drv] + base + args)
+    src = srcs[0]
+    if "/CMakeFiles/" not in os.path.abspath(src).replace("\\", "/"):
+        ensure_sysw()
+        base = base + HOST_DEFINES
+    is_cxx = (lang == "cxx") or src.endswith((".cpp", ".cc", ".cxx", ".C"))
+    pp = obj + (".ii" if is_cxx else ".i")
+    # Pass 1: preprocess (keeps -MD/-MF/-MT so the depfile is written here).
+    pass1 = [drv] + base + [a for a in args]
+    # replace "-c ... -o obj" with "-E ... -o pp"
+    p1 = []
+    skip = False
+    for idx, a in enumerate(pass1):
+        if skip:
+            skip = False
+            continue
+        if a == "-c":
+            continue
+        if a == "-o":
+            p1 += ["-o", pp]
+            skip = True
+            continue
+        p1.append(a)
+    p1.insert(1, "-E")
+    rc = run(p1)
+    if rc != 0:
+        return rc
+    # Harvest linker directives.
+    try:
+        with open(pp, "r", encoding="latin-1") as f:   # byte-transparent: sources carry SJIS literals
+            text = f.read()
+    except OSError as e:
+        die("cannot read %s: %s" % (pp, e))
+    for m in PRAGMA_RE.finditer(text):
+        lits = re.findall(r'"((?:[^"\\]|\\.)*)"', m.group(1))
+        directives.append(bytes("".join(lits), "latin-1").decode("unicode_escape"))
+    side = obj + ".directives"
+    if directives:
+        with open(side, "w", encoding="utf-8") as f:
+            for d in directives:
+                f.write(d.strip() + "\n")
+    elif os.path.exists(side):
+        os.remove(side)
+    # Exception-handling sites -> plain control flow (see rewrite_eh); flat `_Z` names
+    # -> their own namespace (see flat_rename).
+    notes = []
+    new_text = rewrite_eh(text, notes)
+    new_text, nflat = flat_rename(new_text)
+    new_text, nused = retain_allocated(new_text)
+    init_seg = find_init_seg(new_text) if is_cxx else None
+    if notes or nflat or nused:
+        with open(pp, "w", encoding="latin-1") as f:
+            f.write(new_text)
+        if VERBOSE and notes:
+            sys.stderr.write("wcc: %s: rewrote EH sites %s\n" % (src, sorted(set(notes))))
+    if nflat:
+        notes.append("flat")
+    if nused:
+        notes.append("used")
+    # Pass 2: compile the preprocessed text. Drop preprocessor-only and dep flags.
+    p2 = [drv] + TARGET_FLAGS
+    skip_next = 0
+    PP_WITH_ARG = {"-include", "-isystem", "-I", "-D", "-U", "-MF", "-MT", "-MQ", "-iquote", "-idirafter", "-imacros"}
+    for a in base[len(TARGET_FLAGS):] + args:
+        if skip_next:
+            skip_next -= 1
+            continue
+        if a in PP_WITH_ARG:
+            skip_next = 1
+            continue
+        if a.startswith(("-D", "-U", "-I", "-MF", "-MT", "-MQ", "-isystem", "-iquote")) or a in ("-MD", "-MMD", "-MP", "-M", "-MM"):
+            continue
+        if a == src:
+            continue
+        p2.append(a)
+    p2 += ["-x", "c++-cpp-output" if is_cxx else "cpp-output", pp]
+    ll = obj + ".ll"
+
+    def to_ir(cmd):
+        """the pass-2 command, stopped at unoptimised IR in `ll`"""
+        out, k = [], 0
+        while k < len(cmd):
+            a = cmd[k]
+            if a == "-c":
+                out += ["-S", "-emit-llvm", "-Xclang", "-disable-llvm-passes"]
+            elif a == "-o" and k + 1 < len(cmd):
+                out += ["-o", ll]
+                k += 1
+            else:
+                out.append(a)
+            k += 1
+        return out
+
+    def ir_to_obj():
+        try:
+            with open(ll, "r", encoding="latin-1") as f:
+                fixed, nfix = fix_ir(f.read(), init_seg)
+        except OSError as e:
+            return 1, "wcc: cannot read %s: %s\n" % (ll, e)
+        if nfix:
+            with open(ll, "w", encoding="latin-1") as f:
+                f.write(fixed)
+        cg = [CLANG] + TARGET_FLAGS + [a for a in p2 if a.startswith(("-O", "-g", "-m"))] + ["-w", "-c", ll, "-o", obj]
+        return run_capture(cg)
+
+    rc, err = run_capture(to_ir(p2))
+    if rc != 0:
+        sys.path.insert(0, HERE)
+        import wfix  # noqa: E402
+        if wfix.has_fixable(err):
+            # cl-accepted constructs clang rejects: fix the .ii the way cl reads it (wfix.py)
+            new_text, extra, fnotes = wfix.fix_loop(p2[:-1], new_text if notes else text, obj + ".fix.ii", is_cxx,
+                                                    log=(lambda m: sys.stderr.write(m + "\n")) if VERBOSE else None)
+            try:
+                os.remove(obj + ".fix.ii")
+            except OSError:
+                pass
+            if fnotes:
+                with open(pp, "w", encoding="latin-1") as f:
+                    f.write(new_text)
+                with open(obj + ".wfix", "w") as f:
+                    f.write("\n".join(fnotes) + "\n")
+                rc, err = run_capture(to_ir(p2[:-3] + extra + p2[-3:]))
+    if rc == 0:
+        rc, err2 = ir_to_obj()
+        err += err2
+    sys.stderr.write(err)
+    if rc == 0 and is_game:
+        sys.path.insert(0, HERE)
+        import wobj  # noqa: E402
+        with open(obj, "rb") as f:
+            o = wobj.WasmObject(f.read())
+        if o.rename_undefined(GAME_NEW_RENAMES):
+            with open(obj, "wb") as f:
+                f.write(o.to_bytes())
+    if rc == 0 and not os.environ.get("PORT_WCC_KEEP_PP"):
+        for f in (pp, ll):
+            try:
+                os.remove(f)
+            except OSError:
+                pass
+    return rc
+
+
+def ar_mode(args):
+    rc = run([LLVM_AR] + args)
+    if rc != 0:
+        return rc
+    # llvm-ar <ops> <archive> <members...>
+    archive = None
+    members = []
+    for a in args[1:]:
+        if archive is None and a.endswith((".a", ".lib")):
+            archive = a
+        elif archive is not None:
+            members.append(a)
+    if archive:
+        lines = []
+        for m in members:
+            side = m + ".directives"
+            if os.path.isfile(side):
+                with open(side, "r", encoding="utf-8") as f:
+                    lines.extend(l.rstrip("\n") for l in f if l.strip())
+        side = archive + ".directives"
+        if lines:
+            with open(side, "w", encoding="utf-8") as f:
+                f.write("\n".join(lines) + "\n")
+        elif os.path.exists(side):
+            os.remove(side)
+    return 0
+
+
+def link_mode(lang, args):
+    directives = []
+    args = translate(args, directives)
+    sys.path.insert(0, HERE)
+    import wlink  # noqa: E402
+    drv = CLANGXX if lang == "cxx" else CLANG
+    return wlink.link(drv, TARGET_FLAGS, args, directives, verbose=VERBOSE)
+
+
+def main():
+    if len(sys.argv) < 2 or sys.argv[1] not in ("cc", "cxx", "ar"):
+        die("usage: wcc.py cc|cxx|ar <args>")
+    mode = sys.argv[1]
+    args = expand_rsp(sys.argv[2:])
+    if mode == "ar":
+        return ar_mode(args)
+    if "-c" in args or "-E" in args or "-S" in args or "-fsyntax-only" in args:
+        return compile_mode(mode, args)
+    if any(a in ("--version", "-v", "-dumpversion", "-dumpmachine", "-print-search-dirs") for a in args) and not any(
+            a.endswith((".o", ".obj", ".a")) for a in args):
+        return run([CLANGXX if mode == "cxx" else CLANG] + TARGET_FLAGS + args)
+    return link_mode(mode, args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

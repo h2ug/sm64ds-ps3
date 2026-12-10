@@ -1,0 +1,79 @@
+#!/usr/bin/env python3
+"""undname.exe stand-in for Linux builds: same command-line contract, LLVM's demangler.
+
+The port's generators (facegen.py, msvc_undname.py) call MSVC's undname.exe two ways:
+  undname NAME [NAME...]   -> for each:  Undecoration of :- "NAME"\nis :- "DEMANGLED"\n\n
+  undname FILE             -> one demangled line per input line, nothing else
+llvm-undname (LLVM's MicrosoftDemangle, written against undname's output) does the
+work; a name it cannot undecorate is echoed unchanged, as undname.exe does.
+"""
+import glob
+import os
+import shutil
+import subprocess
+import sys
+
+
+def find_llvm_undname():
+    env = os.environ.get("PORT_LLVM_UNDNAME")
+    if env and os.path.exists(env):
+        return env
+    w = shutil.which("llvm-undname")
+    if w:
+        return w
+    hits = sorted(glob.glob("/usr/lib/llvm-*/bin/llvm-undname"),
+                  key=lambda p: int(p.split("llvm-")[1].split("/")[0]))
+    return hits[-1] if hits else None
+
+
+def demangle(names):
+    exe = find_llvm_undname()
+    if not exe:
+        sys.stderr.write("undname shim: llvm-undname not found (apt install llvm, or set PORT_LLVM_UNDNAME)\n")
+        sys.exit(2)
+    out = {}
+    todo = [n for n in names if n.startswith("?")]
+    for n in names:
+        if not n.startswith("?"):
+            out[n] = n
+    # llvm-undname reads one name per stdin line and prints: name, result, blank
+    if todo:
+        p = subprocess.run([exe], input="\n".join(todo) + "\n", capture_output=True, text=True)
+        lines = p.stdout.split("\n")
+        i = 0
+        for n in todo:
+            while i < len(lines) and lines[i] != n:
+                i += 1
+            res = lines[i + 1] if i + 1 < len(lines) else ""
+            i += 2
+            out[n] = n if (not res or res.startswith("error:")) else ms_spelling(res)
+    return out
+
+
+def ms_spelling(s):
+    """LLVM writes a member function's cv-qualifier as `(void) const`; undname.exe
+    writes `(void)const ` (no space before, one after). The port's parsers match the
+    latter, so print that."""
+    import re
+    return re.sub(r"\)\s+(const volatile|const|volatile)$", r")\1 ", s)
+
+
+def main(argv):
+    args = [a for a in argv if not (a.startswith("0x") or a.startswith("-"))]
+    if not args:
+        sys.stderr.write("Usage: undname [flags] fname [fname...]\n   or: undname [flags] file\n")
+        return 1
+    if len(args) == 1 and os.path.isfile(args[0]):
+        with open(args[0], "r", encoding="utf-8", errors="replace") as f:
+            names = [l.rstrip("\r\n") for l in f if l.strip()]
+        d = demangle(names)
+        sys.stdout.write("".join(d[n] + "\n" for n in names))
+        return 0
+    d = demangle(args)
+    for n in args:
+        sys.stdout.write('Undecoration of :- "%s"\nis :- "%s"\n\n' % (n, d[n]))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

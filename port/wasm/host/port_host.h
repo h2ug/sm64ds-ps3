@@ -1,0 +1,88 @@
+/* port/wasm/host/port_host.h -- what the wasm module imports from its native host.
+ *
+ * The module (the PC port compiled to wasm32) talks to the outside world through
+ * WASI preview 1 (files, clocks, environment, args) and through these imports, all in
+ * import module "port". Each native host implements them: port/wasm/host_linux (SDL2,
+ * the test host) and port/wasm/host_ps3 (PSL1GHT). Keep this file free of game data
+ * and of anything Windows: it is the whole contract.
+ *
+ * Pointers are wasm linear-memory addresses (32-bit); every struct here is little
+ * endian in memory, as wasm memory always is, and the hosts read it accordingly. */
+#ifndef PORT_WASM_PORT_HOST_H
+#define PORT_WASM_PORT_HOST_H
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#if defined(__wasm__)
+#define PORT_HOST_IMPORT(n) __attribute__((import_module("port"), import_name(#n)))
+#else
+#define PORT_HOST_IMPORT(n)
+#endif
+
+/* ---- window and picture ------------------------------------------------------- */
+/* One window. Its client area is the host's output (a desktop window, the TV). */
+PORT_HOST_IMPORT(window_open) int32_t port_host_window_open(int32_t w, int32_t h, const char *title);
+PORT_HOST_IMPORT(window_size) void port_host_window_size(int32_t *w, int32_t *h);
+/* Show one picture: src is 32-bit B,G,R,X rows (a top-down DIB), stride in bytes,
+   stretched into dst (client coordinates). The host may scale again to its output. */
+PORT_HOST_IMPORT(present) void port_host_present(const void *src, int32_t src_w, int32_t src_h,
+                                                 int32_t stride, int32_t dst_x, int32_t dst_y,
+                                                 int32_t dst_w, int32_t dst_h);
+
+/* Window events, already in Win32 message terms (msg = WM_*, wparam / lparam as
+   Windows would send them; keys as VK_* codes). Returns 1 and fills ev, or 0. */
+typedef struct PortHostEvent {
+    uint32_t msg;
+    uint32_t wparam;
+    int32_t lparam;
+} PortHostEvent;
+PORT_HOST_IMPORT(poll_event) int32_t port_host_poll_event(PortHostEvent *ev);
+/* Win32 GetAsyncKeyState semantics for one VK code: bit 15 = down now. */
+PORT_HOST_IMPORT(key_state) int32_t port_host_key_state(int32_t vk);
+
+/* ---- controller ---------------------------------------------------------------- */
+/* XInput's shape: XINPUT_GAMEPAD_* button mask, triggers 0..255, sticks -32768..32767
+   with +y up. The PS3 host maps the DUALSHOCK 3 onto it (analog sticks included). */
+typedef struct PortHostPad {
+    int32_t connected;
+    uint32_t buttons;
+    uint8_t lt, rt, reserved0, reserved1;
+    int16_t lx, ly, rx, ry;
+} PortHostPad;
+PORT_HOST_IMPORT(pad_read) int32_t port_host_pad_read(int32_t index, PortHostPad *out);
+PORT_HOST_IMPORT(pad_name) int32_t port_host_pad_name(int32_t index, char *buf, int32_t cap);
+
+/* ---- sound --------------------------------------------------------------------- */
+/* Interleaved signed 16-bit PCM at the rate asked for (the DS mixes at 32768 Hz; the
+   host resamples to its device). played() counts bytes the device has consumed, so the
+   module can retire waveOut headers the way winmm would. */
+PORT_HOST_IMPORT(audio_open) int32_t port_host_audio_open(int32_t rate, int32_t channels);
+PORT_HOST_IMPORT(audio_write) void port_host_audio_write(const void *pcm, int32_t bytes);
+PORT_HOST_IMPORT(audio_played) uint64_t port_host_audio_played(void);
+PORT_HOST_IMPORT(audio_close) void port_host_audio_close(void);
+
+/* ---- coroutines (the port's fibers) ------------------------------------------- */
+/* Fiber 0 is the thread the module started on. create() makes a native coroutine that,
+   on its first switch, sets the module's __stack_pointer to stack_top (a shadow stack
+   the module allocated) and calls entry(arg) through the function table; switch()
+   saves the running fiber's __stack_pointer and restores the target's. A fiber whose
+   entry returns ends the program (as a Windows fiber's return ends its thread). */
+PORT_HOST_IMPORT(fiber_create) int32_t port_host_fiber_create(void (*entry)(void *), void *arg,
+                                                              uint32_t stack_top);
+PORT_HOST_IMPORT(fiber_switch) void port_host_fiber_switch(int32_t id);
+PORT_HOST_IMPORT(fiber_delete) void port_host_fiber_delete(int32_t id);
+
+/* ---- odds and ends --------------------------------------------------------------- */
+PORT_HOST_IMPORT(log) void port_host_log(const char *line);
+/* Stop: shows `why` where the host can (a dialog on PS3) and exits. */
+PORT_HOST_IMPORT(fatal) void port_host_fatal(const char *why);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

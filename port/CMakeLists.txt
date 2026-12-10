@@ -1,5 +1,13 @@
 ﻿cmake_minimum_required(VERSION 3.16)
 project(sm64ds-port C CXX)
+if(PORT_WASM)
+    # port/wasm (the wasm32 / PS3 route) compiles THIS Windows build through
+    # MSVC-flag wrappers: port/wasm/tools/wcc.py translates /FI, /D, /I and the
+    # linker directives and drops the rest. So the MSVC-only blocks below (the
+    # per-TU force-includes, the held-back initialiser segments, the game code
+    # segment) must apply exactly as they do under cl.
+    set(MSVC TRUE)
+endif()
 
 # ---- WHERE THE DECOMP IS (run catchup1, Task 2.1) -----------------------------
 #
@@ -18269,11 +18277,15 @@ endif()
 # back on a restore, which is exactly the class of bug that shipped in 0.2.0
 # (the ANIM_PTRS table crashing Player::SetAnim on a null BCA_File*). The map
 # the guard reads is the one /MAP already writes next to the exe.
+# (PORT_WASM: this guard and facecycle_guard below read the MSVC map and image; the
+# wasm32 link writes neither, so they run on the Windows build only.)
+if(NOT PORT_WASM)
 add_custom_command(TARGET walk_window POST_BUILD
     COMMAND ${PORT_DECOMP_ENV} python "${CMAKE_CURRENT_SOURCE_DIR}/tools/dsstate_guard.py"
             "$<TARGET_FILE_DIR:walk_window>/walk_window.map"
     VERBATIM
     COMMENT "dsstate_guard: hosted DS globals all inside .dsstate")
+endif()
 
 # A FACE MUST NEVER FORWARD TO ANOTHER FACE. The port reaches the ROM's code
 # through one-line forwarders, and each shape rests on a premise about the other
@@ -18289,12 +18301,14 @@ add_custom_command(TARGET walk_window POST_BUILD
 # frame. This guard reads the map and the image the link just wrote and fails on
 # any cycle of trivial forwarders, which makes the class self-announcing at build
 # time instead of as a crash in front of a player. Lane FACEFIX, run link100.
+if(NOT PORT_WASM)
 add_custom_command(TARGET walk_window POST_BUILD
     COMMAND ${PORT_DECOMP_ENV} python "${CMAKE_CURRENT_SOURCE_DIR}/tools/facecycle_guard.py"
             "$<TARGET_FILE_DIR:walk_window>/walk_window.map"
             --allow "${CMAKE_CURRENT_SOURCE_DIR}/facecycle_allow.txt"
     VERBATIM
     COMMENT "facecycle_guard: no face forwards to another face")
+endif()
 
 # A HOSTED DS GLOBAL MUST BE AT LEAST AS BIG AS WHAT THE ROM WRITES THROUGH
 # IT. This class has shipped five times (the
@@ -25869,4 +25883,8 @@ endif()
 # Checks no target compiles a raw decomp file that has an overlay copy, carries
 # the per-source properties onto the copies and puts the overlay include dir
 # before the decomp include dir on every target. Keep this the last line.
+# (PORT_WASM: the wasm32 build's source swaps go in first, so the overlay pass sees them.)
+if(PORT_WASM)
+    include("${CMAKE_CURRENT_SOURCE_DIR}/wasm/port_wasm.cmake")
+endif()
 port_overlay_finish()

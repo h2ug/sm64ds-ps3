@@ -778,6 +778,13 @@ extern "C" int __cdecl port_hal_wipe_s10(void *s, int frames, int)
     w->speed = hal_fade_speed((unsigned)frames, 0);
     return w->HalFaderWipe::IsAtEnd();
 }
+#if defined(PORT_PLATFORM_WASM)
+/* PORT_PLATFORM_WASM (port/wasm): one calling convention, receiver first, nothing
+   for the callee to pop, so every caller shape this thunk sorts out on x86 is
+   already the body's own argument list. */
+int HalFaderWipe::SetBackwardTime(int frames, int c) { return port_hal_wipe_s0c(this, frames, c); }
+int HalFaderWipe::SetForwardTime(int frames, int c) { return port_hal_wipe_s10(this, frames, c); }
+#else
 __declspec(naked) int HalFaderWipe::SetBackwardTime(int, int)
 {
     __asm {
@@ -819,6 +826,7 @@ __declspec(naked) int HalFaderWipe::SetForwardTime(int, int)
         jmp  port_hal_wipe_s10
     }
 }
+#endif
 
 namespace {
 struct HalColorFaderInit {

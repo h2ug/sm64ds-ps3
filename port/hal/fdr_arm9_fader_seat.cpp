@@ -689,6 +689,12 @@ extern "C" void __cdecl fdr_s08_body(void *s)
    the title screen. This slot gets the same dual-shape trampoline as
    hal/scene_boot.cpp's l2_ea6c_s08 / l2_eb2c_s08: an object in ECX whose first
    word is this table is __thiscall, anything else is the cdecl frame. */
+#if defined(PORT_PLATFORM_WASM)
+/* PORT_PLATFORM_WASM (port/wasm): one calling convention, receiver first, nothing
+   for the callee to pop, so every caller shape this thunk sorts out on x86 is
+   already the body's own argument list. */
+void fdr_s08(void *s) { fdr_s08_body(s); }
+#else
 __declspec(naked) void fdr_s08(void)
 {
     __asm {
@@ -709,6 +715,7 @@ __declspec(naked) void fdr_s08(void)
         jmp  fdr_s08_body
     }
 }
+#endif
 /* 0x0c AND 0x10 ARE SHAPE C NOW, NOT SHAPE B. Run link100, lane LEVELBOOT.
  *
  * port/fader_boot_map.txt section 9c records one site each, both shape B:
@@ -819,6 +826,13 @@ extern "C" int __cdecl port_fdr_s10_body(void *s, int frames, int)
 
 namespace {
 
+#if defined(PORT_PLATFORM_WASM)
+/* PORT_PLATFORM_WASM (port/wasm): one calling convention, receiver first, nothing
+   for the callee to pop, so every caller shape this thunk sorts out on x86 is
+   already the body's own argument list. */
+int fdr_s0c(void *s, int frames, int c) { return port_fdr_s0c_body(s, frames, c); }
+int fdr_s10(void *s, int frames, int c) { return port_fdr_s10_body(s, frames, c); }
+#else
 __declspec(naked) void fdr_s0c(void)
 {
     __asm {
@@ -853,6 +867,7 @@ __declspec(naked) void fdr_s10(void)
         jmp  port_fdr_s10_body
     }
 }
+#endif
 int __fastcall fdr_s28(void *, void *)
 { fdr_trap("overhang slot 0x28", "nothing, this slot is not the ROM's"); return 0; }
 int __fastcall fdr_s2c(void *, void *)

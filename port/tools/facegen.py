@@ -2748,7 +2748,7 @@ def emit_sync(rows, out, header_note=""):
             "// receiver in ecx, which is exactly what the ROM's C1/C2 is. No",
             "// vptr is stored at the call site; the ROM's own constructor body",
             "// does that, the way it does on the DS.",
-            "inline void *operator new(unsigned int, void *p) { return p; }",
+            "inline void *operator new(decltype(sizeof(0)), void *p) { return p; }",
             "",
         ]
 

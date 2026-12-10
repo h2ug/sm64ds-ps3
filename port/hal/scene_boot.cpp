@@ -1650,6 +1650,12 @@ extern "C" void __cdecl l2_ea6c_s08_body(void *s)
    the real dFdDummy_c). l2_eb2c_s08's dual-shape trampoline, for the same
    reason: an object in ECX whose first word is this table is the __thiscall
    shape, anything else is a cdecl frame and is handed through untouched. */
+#if defined(PORT_PLATFORM_WASM)
+/* PORT_PLATFORM_WASM (port/wasm): one calling convention, receiver first, nothing
+   for the callee to pop: every caller shape this trampoline sorts out on x86 is
+   already the body's own argument list. */
+static void l2_ea6c_s08(void *s) { l2_ea6c_s08_body(s); }
+#else
 __declspec(naked) static void l2_ea6c_s08(void)
 {
     __asm {
@@ -1670,6 +1676,7 @@ __declspec(naked) static void l2_ea6c_s08(void)
         jmp  l2_ea6c_s08_body           /* the stack already is the body's cdecl frame */
     }
 }
+#endif
 
 /* The ROM-ordered dispatch the two setters end in. Byte offsets, because that
    is what the ARM encodes; the same helper shape hal/fdr_arm9_fader_seat.cpp's
@@ -1779,6 +1786,12 @@ extern "C" int __cdecl l2_ea6c_s0c_body(void *s, int, int)
    now (gSceneFader->SetForwardTime(0x1e, 0)): __thiscall, object in ECX, two
    words pushed, the CALLEE cleans eight. l2_eb2c_s0c's trampoline shape, with
    the object test of l2_ea6c_s08 as the discriminator. */
+#if defined(PORT_PLATFORM_WASM)
+/* PORT_PLATFORM_WASM (port/wasm): one calling convention, receiver first, nothing
+   for the callee to pop: every caller shape this trampoline sorts out on x86 is
+   already the body's own argument list. */
+static int l2_ea6c_s0c(void *s, int frames, int c) { return l2_ea6c_s0c_body(s, frames, c); }
+#else
 __declspec(naked) static void l2_ea6c_s0c(void)
 {
     __asm {
@@ -1801,6 +1814,7 @@ __declspec(naked) static void l2_ea6c_s0c(void)
         jmp  l2_ea6c_s0c_body
     }
 }
+#endif
 extern "C" int __cdecl l2_ea6c_s10_body(void *s, int, int)
 {
     if (!l2_ea6c_receiver_ok(s)) {
@@ -1815,6 +1829,12 @@ extern "C" int __cdecl l2_ea6c_s10_body(void *s, int, int)
    now (gSceneFader->SetForwardTime(0x1e, 0)): __thiscall, object in ECX, two
    words pushed, the CALLEE cleans eight. l2_eb2c_s0c's trampoline shape, with
    the object test of l2_ea6c_s08 as the discriminator. */
+#if defined(PORT_PLATFORM_WASM)
+/* PORT_PLATFORM_WASM (port/wasm): one calling convention, receiver first, nothing
+   for the callee to pop: every caller shape this trampoline sorts out on x86 is
+   already the body's own argument list. */
+static int l2_ea6c_s10(void *s, int frames, int c) { return l2_ea6c_s10_body(s, frames, c); }
+#else
 __declspec(naked) static void l2_ea6c_s10(void)
 {
     __asm {
@@ -1837,6 +1857,7 @@ __declspec(naked) static void l2_ea6c_s10(void)
         jmp  l2_ea6c_s10_body
     }
 }
+#endif
 
 /* +0x14 and +0x18. The matched predicates, through the flat faces two other
    hal files already own, each of which makes a QUALIFIED call so nothing
@@ -2033,6 +2054,12 @@ extern "C" void __cdecl l2_eb2c_s08_body(void *s)
    main's _ZN11KuppaScript7ProcessEv calls it as a virtual of its local fader view (thiscall, the
    receiver in ECX, nothing on the stack). A thiscall caller leaves a FADER in ECX (its first
    word is this table); a cdecl caller leaves the vtable or an unrelated word there. */
+#if defined(PORT_PLATFORM_WASM)
+/* PORT_PLATFORM_WASM (port/wasm): one calling convention, receiver first, nothing
+   for the callee to pop: every caller shape this trampoline sorts out on x86 is
+   already the body's own argument list. */
+static void l2_eb2c_s08(void *s) { l2_eb2c_s08_body(s); }
+#else
 __declspec(naked) static void l2_eb2c_s08(void)
 {
     __asm {
@@ -2051,6 +2078,7 @@ __declspec(naked) static void l2_eb2c_s08(void)
         jmp  l2_eb2c_s08_body           /* the stack already is the body's cdecl frame */
     }
 }
+#endif
 
 /* +0x0c and +0x10. THE TWO THAT CLEAN NOTHING, and the paragraph this replaces
    is the one l2_ea6c_s0c twelve hundred lines up already had to retire on the
@@ -2140,6 +2168,12 @@ extern "C" int __cdecl l2_eb2c_s10_body(void *s, int frames, int)
     return l2_eb2c_run_setter(s, (unsigned)frames, 0);
 }
 
+#if defined(PORT_PLATFORM_WASM)
+/* PORT_PLATFORM_WASM (port/wasm): one calling convention, receiver first, nothing
+   for the callee to pop: every caller shape this trampoline sorts out on x86 is
+   already the body's own argument list. */
+static int l2_eb2c_s0c(void *s, int frames, int c) { return l2_eb2c_s0c_body(s, frames, c); }
+#else
 __declspec(naked) static void l2_eb2c_s0c(void)
 {
     __asm {
@@ -2159,7 +2193,14 @@ __declspec(naked) static void l2_eb2c_s0c(void)
         jmp  l2_eb2c_s0c_body
     }
 }
+#endif
 
+#if defined(PORT_PLATFORM_WASM)
+/* PORT_PLATFORM_WASM (port/wasm): one calling convention, receiver first, nothing
+   for the callee to pop: every caller shape this trampoline sorts out on x86 is
+   already the body's own argument list. */
+static int l2_eb2c_s10(void *s, int frames, int c) { return l2_eb2c_s10_body(s, frames, c); }
+#else
 __declspec(naked) static void l2_eb2c_s10(void)
 {
     __asm {
@@ -2179,6 +2220,7 @@ __declspec(naked) static void l2_eb2c_s10(void)
         jmp  l2_eb2c_s10_body
     }
 }
+#endif
 
 /* +0x14, +0x18 and +0x1c. The three predicates, through the flat faces two
    other hal files already own. +0x1c is the one that must NOT be a qualified
@@ -4340,6 +4382,14 @@ extern "C" void port_graph_block_pin(void *obj, void *vt)
    through the leftovers once the title reached the opening. Its host patch
    calls through here: receiver in ECX, the three words pushed, and ESP put
    back from EBP afterwards whatever the callee popped. */
+#if defined(PORT_PLATFORM_WASM)
+/* PORT_PLATFORM_WASM (port/wasm): one calling convention, receiver first, nothing
+   for the callee to pop: every caller shape this trampoline sorts out on x86 is
+   already the body's own argument list. */
+/* the callee takes the receiver first and ignores what it does not name */
+extern "C" void port_thiscall3_keep_esp(void *self, void *fn, void *a, int b, int c)
+{ ((void (*)(void *, void *, int, int))fn)(self, a, b, c); }
+#else
 extern "C" __declspec(naked) void port_thiscall3_keep_esp(void *, void *, void *, int, int)
 {
     __asm {
@@ -4355,6 +4405,7 @@ extern "C" __declspec(naked) void port_thiscall3_keep_esp(void *, void *, void *
         ret
     }
 }
+#endif
 
 /* AND THE BEAT'S OWN CALL, IN BOTH SHAPES. The seated words are not all one
    convention: the title's ti_gc* and the stage's C faces read the block off the
@@ -4363,6 +4414,12 @@ extern "C" __declspec(naked) void port_thiscall3_keep_esp(void *, void *, void *
    while the compiler happened to leave the block in ECX; GCALIAS1's lookup
    moved that register and scenes 372/373 entered mg_gc2 with ECX = 3. Hand
    the block over both ways and put ESP back afterwards. */
+#if defined(PORT_PLATFORM_WASM)
+/* PORT_PLATFORM_WASM (port/wasm): one calling convention, receiver first, nothing
+   for the callee to pop: every caller shape this trampoline sorts out on x86 is
+   already the body's own argument list. */
+static int graph_block_call(void *fn, void *block) { return ((int (*)(void *))fn)(block); }
+#else
 static __declspec(naked) int __cdecl graph_block_call(void *, void *)
 {
     __asm {
@@ -4376,6 +4433,7 @@ static __declspec(naked) int __cdecl graph_block_call(void *, void *)
         ret
     }
 }
+#endif
 
 struct GcAlias { void *compiled; void *seated; };
 static GcAlias g_gc_alias[8];
