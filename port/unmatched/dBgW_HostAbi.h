@@ -42,6 +42,14 @@
  * same declaration, so they move to slots 3, 4 and 12, which is exactly where
  * the cartridge's table carries them.
  */
+#if defined(PORT_PLATFORM_WASM)
+/* PORT_PLATFORM_WASM (port/wasm): clang lays this class out as the ROM does, two
+   destructor slots and overloads in declaration order, so neither change above is
+   wanted there and the decomp's own header is read instead. Checked by
+   port/wasm/debug/vtable_abi.py. */
+#include "dBgW.h"
+#endif
+
 #ifndef DBGW_H
 #define DBGW_H
 #define DBGW_H_HOST_ABI_SHADOW 1

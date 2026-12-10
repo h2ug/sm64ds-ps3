@@ -63,6 +63,7 @@ enum SlId {
     SL_RENDER_SCALE,            /* int: RenderScale 0..8, host rows per DS row (0 the default); not live, read at boot (RESSCALE1) */
     SL_CAMERA_STICK_ACCEL,      /* int 0..10: CameraStickAccel, tenths of a second for the right stick's camera turn to reach full speed (SKYCAM1); 0 */
     SL_CAMERA_STICK_DECEL,      /* int 0..10: CameraStickDecel, tenths of a second for it to stop after the stick is let go (SKYCAM1); 0 */
+    SL_SHOW_FPS,                /* bool: ShowFps, the small fps counter (also F3); off by default */
     SL_COUNT
 };
 

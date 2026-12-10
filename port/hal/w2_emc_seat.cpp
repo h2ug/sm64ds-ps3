@@ -178,6 +178,11 @@ static void __fastcall emc_beforeclsn(void *s, void *, dBgPi *res,
                                       Vector3_16 *motionAng, Vector3_16 *ang)
 {
     dBgW *base = (dBgW *)s;
+#if defined(PORT_PLATFORM_WASM)
+    /* PORT_PLATFORM_WASM (port/wasm): nothing to park, see hal/mmc_vtable.cpp */
+    base->beforeClsnCallback(*base, actor, *res, *pos, motionAng, ang);
+    return;
+#endif
     void *saved9 = _ZTV14dBgW_KcMbgSclY[9];
     _ZTV14dBgW_KcMbgSclY[9] = (void *)emc_tpos;
     base->beforeClsnCallback(*base, actor, *res, *pos, motionAng, ang);
@@ -188,6 +193,12 @@ static void __fastcall emc_beforeclsn(void *s, void *, dBgPi *res,
    so an unwritten slot is a call through null rather than a base-class body --
    the one real difference from hal/mmc_vtable.cpp's fill, which only writes what
    it changes. */
+#if defined(PORT_PLATFORM_WASM)
+static void *emc_d1(void *s) { return _ZN14dBgW_KcMbgSclYD1Ev(s); }
+static void emc_surf(void *s, s16 tri, SurfaceInfo *res)
+{ ((dBgW_Kc *)s)->dBgW_Kc::GetSurfaceInfo(tri, *res); }
+#endif
+
 extern "C" void hal_seat_extending_mesh_collider_vtable(void)
 {
     static int done;
@@ -195,6 +206,24 @@ extern "C" void hal_seat_extending_mesh_collider_vtable(void)
         return;
     done = 1;
     void **vt = _ZTV14dBgW_KcMbgSclY;
+#if defined(PORT_PLATFORM_WASM)
+    /* PORT_PLATFORM_WASM (port/wasm): the ROM's table, slot for slot; see
+       hal/clsn_vtable.cpp. */
+    vt[0]  = (void *)emc_d1;
+    vt[1]  = (void *)emc_dtor;
+    vt[2]  = (void *)emc_v08;
+    vt[3]  = (void *)emc_surf;
+    vt[4]  = (void *)emc_norm;
+    vt[5]  = (void *)emc_orig;
+    vt[6]  = (void *)emc_ground;
+    vt[7]  = (void *)emc_line;
+    vt[8]  = (void *)emc_sphere;
+    vt[9]  = (void *)emc_beforeclsn;
+    vt[10] = (void *)emc_tpos;
+    vt[11] = (void *)emc_angvel;
+    vt[12] = (void *)emc_vel;
+    return;
+#endif
     vt[0]  = (void *)emc_dtor;
     vt[1]  = (void *)emc_v08;      /* MSVC index for Virtual08 */
     vt[2]  = (void *)emc_v08;      /* ROM index for Virtual08 */

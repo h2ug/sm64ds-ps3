@@ -246,7 +246,13 @@ static int __fastcall whomp_aimed(void *s, void *)
    void(void) and so drops both, which is why this dispatches the veneer's
    one target directly. Written with two parameters the thunk popped nothing
    and wrote through whatever the stale stack word pointed at. */
+#if defined(PORT_PLATFORM_WASM)
+/* PORT_PLATFORM_WASM (port/wasm): clang passes the hidden result pointer first, as the
+   ROM does. See hal/actor_slot30_seat.cpp. */
+static void *whomp_s30(void *out, void *s)
+#else
 static void *__fastcall whomp_s30(void *s, void *, void *out)
+#endif
 { func_ov079_02123d4c((int *)out, (char *)s); return out; }
 
 extern "C" void port_whomp_states_seat(void);   /* port/unmatched/Whomp_Behavior */

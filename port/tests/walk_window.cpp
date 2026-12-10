@@ -416,6 +416,7 @@ static bool winapi_load(void)
 #include "hal/pcore.h"            /* PCORE1: P-core / throttling opt-out */
 #include "hal/settings_live.h"   /* run menu1 SETLIVE1: live, saved settings */
 #include "hal/settings_page.h"   /* run menu1 SETMENU1: the in-game settings page */
+#include "hal/ui_text.h"         /* the fps counter's text */
 #include "hal/perf_log.h"        /* run perf1: the player performance report */
 #include "hal/comms_seam.h"       /* run mg15 lane MP1: the radio seam */
 /* run mg16 lane MP3: the old host transcription header is RETIRED. Its copy of
@@ -2321,6 +2322,19 @@ static int ip_owns_picture(void);
 static void ip_flush_deferred(void);
 static void ip_pend_flush_end(void);
 
+/* PS3 port: THE HOST WAITS FOR THE DISPLAY INSIDE present(). There is no presenter
+   thread here; a picture goes to the host, which shows it at the next refresh and, when
+   the one before it still waits for its own, holds the call until there is room. That
+   wait is not work: counted in, it made a blend look four times as dear as it is and the
+   fit rule dropped pictures that had plenty of time. Milliseconds waited since the start. */
+#ifdef PORT_PLATFORM_WASM
+extern "C" double port_wasm_present_waited_ms(void);
+static double host_waited_ms(void) { return port_wasm_present_waited_ms(); }
+#else
+static double host_waited_ms(void) { return 0.0; }
+#endif
+static int g_host_slow;            /* the display cannot show the rate asked for (host_follow) */
+
 /* run hunt8, lane MENUPACE1: SM64DS_SLOT_TRACE=1, a per-slot log of the scene/level pacer (inert unless asked for). One "[slot]" line per
    decision, in tick time (ms after the tick's start): what the slot was due at, the clock's own time, the time left to the tick's end,
    the cost the fit rule used and what became of the slot. Collected in memory and written at exit so it costs no pacing time. */
@@ -2372,6 +2386,7 @@ static int port_frame_rate_target(void)
        cached int compare it was. Every reader sits at a tick boundary or at the
        pacer's turn, so a change takes effect there. */
     static int rate = -1, gen = -1;
+    if (g_host_slow) return 0;
     const int g = host_setting_frame_rate_gen();
     if (rate >= 0 && g != gen) {
         const int old = rate;
@@ -2485,6 +2500,82 @@ static void port_pic_note(long long at, long long qpf, int trace, int rate)
     g_pic_late = 0;
 }
 
+/* PS3 port: EVEN SLOTS. The clock's grid may have any phase against the tick. With the
+   presenter that does not matter (it shows each picture at the refresh it was made for);
+   here a picture goes to the screen when it is handed over. A tick's first slot was due
+   while the tick's own work still ran, so that picture went out late and the second on
+   time: 20 ms and 13 ms apart instead of 16.7, two in one refresh and none in the next
+   for part of every beat against the display. So the grid hangs on the tick: its first
+   slot is due where the work of the recent ticks has ended (19 of 20 of them), the rest
+   follow a slot apart.
+
+   WHICH MOMENT EACH SHOWS. With n slots in a tick, slot k shows the world k/n of the way
+   from the tick before to this one: at 60 a second the halfway picture, then the tick's
+   own, which is finished already and costs no raster. (Taking the moment from the clock
+   gave 0.17 and 0.67: a second blend for every tick, and the tick's own picture 11 ms
+   later on the screen than it has to be.) SM64DS_EVEN_SLOTS=0: the clock as it was. */
+#ifdef PORT_PLATFORM_WASM
+static int g_even_n, g_even_k;     /* this tick's slots, and the one the clock is at (1..n) */
+static int even_slots_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("SM64DS_EVEN_SLOTS"); on = (e && e[0] == '0') ? 0 : 1; }
+    return on;
+}
+static long long even_first_slot(long long now, long long qpf, long long step)
+{
+    static double off = -1.0;   /* ms from the tick's start to its first slot */
+    const double k = 1000.0 / (double)qpf;
+    const double w = (now - g_ip_tick_t0) * k, len = g_ip_tick_len * k, st = step * k;
+    if (off < 0.0) off = w;
+    off += w > off ? 0.19 : -0.01;
+    g_even_n = (int)(len / st + 0.5);
+    if (g_even_n < 1) g_even_n = 1;
+    g_even_k = 0;
+    /* the tick's last picture is up before the next tick starts */
+    const double most = len - (g_even_n - 1) * st - (g_ip_cost_ms + 1.0);
+    if (off > most) off = most;
+    if (off < 0.0) off = 0.0;
+    return g_ip_tick_t0 + (long long)(off / k);
+}
+/* THE PACER FOLLOWS THE DISPLAY. A tick is 33.30 ms here and two refreshes are 33.33, so
+   the pictures come a little earlier against the refresh every tick, until one is handed
+   over while the one before it still waits for its own: the host holds the call (see
+   host_waited_ms). Left alone the holds grow tick by tick and eat the tick's slack. So the
+   tick grid moves later by what the last tick waited, and by half a refresh more, a
+   quarter millisecond a tick: then nothing waits for the next ten seconds and a picture
+   is not a whole refresh old when it is shown. Returns what to add to the grid (QPC).
+
+   A DISPLAY SLOWER THAN THE PICTURES (50 refreshes a second, 30 on an old 4K link) holds
+   one every tick, and following it would slow the game down. Two seconds of that and the
+   tick's own pictures are all it gets, 30 a second in a level, with the game at its pace. */
+static long long host_follow(long long qpf)
+{
+    static double seen, push;
+    static int held;
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("SM64DS_HOST_FOLLOW"); on = (e && e[0] == '0') ? 0 : 1; }
+    const double w = host_waited_ms() - seen;
+    seen += w;
+    if (!on) return 0;
+    held = w > 0.2 ? held + 1 : 0;
+    if (held == 60 && !g_host_slow && port_frame_rate_target() > 0) {
+        fprintf(stderr, "[frame-pace] the display is slower than %d pictures a second (%.1f ms held this tick): "
+                "the tick's own pictures only from here\n", port_frame_rate_target(), w);
+        g_host_slow = 1;
+    }
+    double add = 0.0;
+    if (w > 0.2) {
+        add = w < 4.0 ? w : 4.0;
+        push = 8.0;
+    } else if (push > 0.0) {
+        add = 0.25;
+        push -= add;
+    }
+    return (long long)(add * (double)qpf / 1000.0);
+}
+#endif
+
 /* NOT static, so the linker map carries it and mapdiff shows this lane's whole
    footprint in walk_window as one added name. Returns the milliseconds from
    `now` to the moment it stopped waiting, which is exactly what frame_pace's
@@ -2527,6 +2618,14 @@ extern "C" double port_present_clock(long long now, long long deadline,
             /* SmoothMotion: the tick drew no picture of its own and consumed
                no slot; the loop below presents from the next slot on. */
             g_ip_deferred = 0;
+#ifdef PORT_PLATFORM_WASM
+            if (even_slots_on() && ip_owns_picture()) {
+                g_pic_due = even_first_slot(now, qpf, step);
+                while (g_pic_due + step <= now) { g_pic_due += step; ++g_even_k; }   /* a long tick: the slots it ran over are gone */
+            } else {
+                g_even_n = 0;
+            }
+#endif
         } else {
             ++g_pic_tick;
             port_pic_note(now, qpf, trace, rate);
@@ -2774,6 +2873,9 @@ static void frame_pace(void)
             lock_work = (now.QuadPart - next.QuadPart) * 1000.0 / (double)qpf.QuadPart;
         next.QuadPart += step;
         next.QuadPart -= pace_lock_slew(next.QuadPart, qpf.QuadPart, lock_work);
+#ifdef PORT_PLATFORM_WASM
+        if (turn == 1) next.QuadPart += host_follow(qpf.QuadPart);
+#endif
         if (next.QuadPart <= now.QuadPart) {
             lock_over = 1;
             /* THE OVERRUN, AND WHICH TURN SEES IT (run hunt5, lane PACE1).
@@ -6357,9 +6459,80 @@ static int g_hf_show;                   /* JOINWIN1 child: the show it gets then
 static void port_handoff_signal(void);
 static void port_handoff_show(void);    /* JOINWIN1 */
 
+/* ---- THE FPS COUNTER (ShowFps in settings.json; F3, or the DISPLAY tab of the settings page) ------------------------------------
+   The F3 stats overlay itself is not in the public source, only the rates it read. This is a small stand-in for it: how many different
+   pictures a second reach the window (a repeat of the picture already up does not count), and the game's speed while it is below the full
+   one, because this game takes one fixed step per tick and slows down when a tick runs long.
+   It is drawn at the foot of present_body, the one door every picture leaves by, so every loop, layout and in-between picture has it; what
+   was under it is put back right after, so nothing that reads the framebuffer later ever sees it. */
+static unsigned long long g_pic_new_n;
+static std::vector<uint32_t> g_fps_under;
+static int g_fps_box[4];                   /* x0, y0, x1, y1 of what g_fps_under holds */
+static void fps_toggle(void)
+{
+    host_setting_set_show_fps(!host_setting_show_fps());
+    host_settings_save_flush();
+}
+static void fps_text(char *buf, size_t cap)
+{
+    static LARGE_INTEGER qpf, t0;
+    static unsigned long long p0;
+    static int f0, slow_for;
+    static double fps = -1.0, speed = 1.0;
+    LARGE_INTEGER now;
+    if (!qpf.QuadPart) QueryPerformanceFrequency(&qpf);
+    QueryPerformanceCounter(&now);
+    const double dt = t0.QuadPart ? (now.QuadPart - t0.QuadPart) / (double)qpf.QuadPart : -1.0;
+    if (dt < 0.0 || dt > 2.0) {            /* the first picture, or the first one after it was off or the window was busy */
+        fps = -1.0; slow_for = 0;
+        t0 = now; p0 = g_pic_new_n; f0 = port_rom_frame();
+    } else if (dt >= 0.5) {
+        const int d = port_frame_divider();
+        const double want = d > 0 ? 60.0 / d : 30.0;
+        fps = (double)(g_pic_new_n - p0) / dt;
+        speed = (double)(port_rom_frame() - f0) / dt / want;
+        slow_for = speed > 0.0 && speed < 0.95 ? slow_for + 1 : 0;      /* one slow half second is a load, not a speed */
+        t0 = now; p0 = g_pic_new_n; f0 = port_rom_frame();
+    }
+    if (fps < 0.0) snprintf(buf, cap, "-- fps");
+    else if (slow_for > 1) snprintf(buf, cap, "%.0f fps, speed %.0f%%", fps, speed * 100.0);
+    else snprintf(buf, cap, "%.0f fps", fps);
+}
+static void fps_draw(uint32_t *px, int stride, int w, int h)
+{
+    g_fps_box[2] = g_fps_box[0] = 0;
+    if (!host_setting_show_fps()) return;
+    char s[48];
+    fps_text(s, sizeof s);
+    const int screen = w * 3 / 4 < h ? w * 3 / 4 : h;                   /* one screen's height, in the stacked picture too */
+    const float em = screen / 22.0f < 12.0f ? 12.0f : screen / 22.0f;
+    const int pad = (int)(em * 0.35f) + 1, shade = (int)(em / 14.0f) + 1;
+    int x1 = (int)ui_text_width(s, em) + 3 * pad + shade, y0 = h - (int)(em * 1.25f) - 2 * pad;
+    if (x1 > w) x1 = w;
+    if (y0 < 0) y0 = 0;
+    const int box[4] = { 0, y0, x1, h };
+    g_fps_under.resize((size_t)x1 * (size_t)(h - y0));
+    for (int y = y0; y < h; ++y)
+        memcpy(&g_fps_under[(size_t)(y - y0) * x1], px + (size_t)y * stride, (size_t)x1 * 4);
+    memcpy(g_fps_box, box, sizeof box);
+    const UiSurface dst = { px, stride, w, h };
+    const float base = h - pad - em * 0.3f;
+    ui_text_draw(&dst, (float)(2 * pad + shade), base + shade, s, em, 0x000000, 200, box);
+    ui_text_draw(&dst, (float)(2 * pad), base, s, em, 0xffffff, 255, box);
+}
+static void fps_undraw(uint32_t *px, int stride)
+{
+    const int x1 = g_fps_box[2], y0 = g_fps_box[1];
+    if (!x1) return;
+    for (int y = y0; y < g_fps_box[3]; ++y)
+        memcpy(px + (size_t)y * stride, &g_fps_under[(size_t)(y - y0) * x1], (size_t)x1 * 4);
+    g_fps_box[2] = 0;
+}
+
 static void win_rect_log_tick(HWND hwnd);
 static void present(void)
 {
+    if (!g_present_repeat) ++g_pic_new_n;
     win_rect_log_tick(g_present_hwnd);   /* MGINTERP1 proof instrument, inert unless SM64DS_WINRECT_LOG is set */
     port_gpu_present_set_repeat(g_present_repeat);
     /* run perf2: charge the blit to present, or to present_x when the
@@ -6599,8 +6772,10 @@ static void present_body(void)
        carries -sh (sh is read out of it above) and is unchanged by this. */
     BITMAPINFO bihdr = *bi;
     bihdr.bmiHeader.biHeight = -sh;
+    fps_draw(const_cast<uint32_t *>(bits), bi->bmiHeader.biWidth, sw, sh);
     W.StretchDIBits_(g_present_hdc, dx, dy, dw, dh, 0, 0, sw, sh,
                      bits, &bihdr, DIB_RGB_COLORS, SRCCOPY);
+    fps_undraw(const_cast<uint32_t *>(bits), bi->bmiHeader.biWidth);
     /* the touch bridge's half of the same arithmetic. The SOURCE SIZE goes
        with the rectangle: in the stacked layout the rectangle was filled from
        an image twice as tall as the framebuffer, and an inverse that assumed
@@ -7810,10 +7985,12 @@ static void ip_present_after(double alpha, long long q0ticks, int sample)
        SM64DS_SCENE_PICDUMP=<dir>:<from frame>:<count> starts at a chosen frame (a pause opened at frame 200, say) */
     { static int lv = -1; if (lv < 0) lv = getenv("SM64DS_PICDUMP_LEVEL") ? 1 : 0; if (lv) g_si_pic_tick = (unsigned)port_rom_frame(); }
     si_pic('b', alpha, g_ip_fb, g_ip_stack_on ? g_present_stack : 0);
+    const double wait0 = host_waited_ms();
     present();
     g_present_fb = was;
     g_present_stack = was_stack;
     QueryPerformanceCounter(&q2);
+    q2.QuadPart -= (long long)((host_waited_ms() - wait0) * (double)qf.QuadPart / 1000.0);
     ++g_ip_blended;
     ++g_ip_tick_blends;
     /* MENUPACE1: the scene path tells the presenter when its first in-between was ready (see presenter_note_ready) */
@@ -8017,10 +8194,11 @@ static void ip_present_plain_or_skip(int *presented, long long deadline)
            was drawn ahead for this tick (-1), or is shown at once when
            nothing is waiting */
         if (presenter_timed()) presenter_set_target(-1);
+        const double wait0 = host_waited_ms();
         present();
         slot_log("PLAIN", 0, deadline, g_ip_cost_ms, "the tick's own picture");
         if (presenter_timed()) presenter_set_target(0);
-        g_ip_plain_ms = g_ip_plain_ms * 0.8 + ip_ms_since(t0) * 0.2;
+        g_ip_plain_ms = g_ip_plain_ms * 0.8 + (ip_ms_since(t0) - (host_waited_ms() - wait0)) * 0.2;
         g_ip_tick_shown = 1;
         g_ip_tick_final = 1;
         *presented = 1;
@@ -8153,6 +8331,20 @@ static int ip_present_slot(long long t, long long deadline)
         return 1;
     }
     if (g_ip_tick_final) { slot_log("SKIP", t, deadline, g_ip_cost_ms, "tick N already up"); return 0; }
+#ifdef PORT_PLATFORM_WASM
+    if (g_even_n && ++g_even_k >= g_even_n) {
+        /* the tick's last slot: its own picture, handed over as long after the slot as a blend would be */
+        LARGE_INTEGER f;
+        QueryPerformanceFrequency(&f);
+        const double left = ip_left_ms(deadline) - g_ip_plain_ms - 0.5;
+        double wait = (t - ip_qpc()) * 1000.0 / (double)f.QuadPart + g_ip_cost_ms - g_ip_plain_ms;
+        if (wait > left) wait = left;
+        if (wait > 0.0) port_sleep_until(ip_qpc() + (long long)(wait * (double)f.QuadPart / 1000.0), f.QuadPart);
+        int shown = 0;
+        ip_present_plain_or_skip(&shown, deadline);
+        return shown;
+    }
+#endif
     if (!ip_measure_now(deadline) && !ip_fits(deadline)) {
         int shown = 0;
         g_ip_tick_refused = 1;
@@ -8178,6 +8370,9 @@ static int ip_present_slot(long long t, long long deadline)
     } else if (alpha >= 1.0) {
         ++g_ip_w_after_slot;
     }
+#ifdef PORT_PLATFORM_WASM
+    if (g_even_n) alpha = (double)g_even_k / (double)g_even_n;
+#endif
     if (pipe) {
         const long long q0 = ip_qpc();
         const int shown = ip_present_alpha_pipe(alpha, t, timed ? 1 : 0);
@@ -12413,6 +12608,7 @@ static int scene_host_input_frame(HWND hwnd, int frame, XPad *pad,
     {
         static int ov_edge;
         const int now = key_live(VK_F3);
+        if (now && !ov_edge) fps_toggle();
         ov_edge = now;
     }
 
@@ -14705,6 +14901,7 @@ int main(void)
         {
             g_host_key_frame = frame;
             const int now = key_live(VK_F3);
+            if (now && !overlay_edge) fps_toggle();
             overlay_edge = now;
         }
         /* F12 (and F11, the same thing) toggles borderless fullscreen. Its own

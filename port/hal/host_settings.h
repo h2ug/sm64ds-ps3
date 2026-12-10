@@ -306,6 +306,9 @@ int host_setting_gap_peek(void);
    applies at once (host_settings_gen steps, the gap latch re-reads it) and queues the key. gap_look: 0 solid, 1 blur (ambient), 2 peek
    (GapPeek on, the fill keeps its mode). gap_color is 0xRRGGBB. */
 int host_setting_set_minigame_gap(int on);
+/* ShowFps: 1 draws the small fps counter over every picture (tests/walk_window.cpp, fps_draw). F3 and the settings page switch it. Default 0. */
+int host_setting_show_fps(void);
+int host_setting_set_show_fps(int on);
 int host_setting_gap_look(void);
 int host_setting_set_gap_look(int look);
 int host_setting_set_gap_color(unsigned rgb);
@@ -540,6 +543,19 @@ int host_setting_volume(void);
 
    host_setting_frame_rate returns the target pictures per second, or 0 for
    native. */
+/* What an absent key means, and the highest rate. The PS3 port (PORT_PLATFORM_WASM) shows
+   60 pictures a second out of the box, a level's in-between pictures drawn by SmoothMotion;
+   its screen has 60 refreshes and the hand-over waits for them (vsync), so it never makes
+   more than it can show. */
+#ifdef PORT_PLATFORM_WASM
+#define HOST_FRAME_RATE_DEFAULT 60
+#define HOST_FRAME_RATE_MAX 60
+#define HOST_SMOOTH_MOTION_DEFAULT 1
+#else
+#define HOST_FRAME_RATE_DEFAULT 0
+#define HOST_FRAME_RATE_MAX 240
+#define HOST_SMOOTH_MOTION_DEFAULT 0
+#endif
 int host_setting_frame_rate(void);
 /* Steps each time host_setting_frame_rate's answer changes while running. */
 int host_setting_frame_rate_gen(void);

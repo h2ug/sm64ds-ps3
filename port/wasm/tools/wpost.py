@@ -17,6 +17,7 @@ calls the real definition the way x86 would have:
     the caller's result type (float <-> double converts by value: both came back in ST0).
 Indirect calls are not touched here (the wasm2c runtime relaxes call_indirect).
 """
+import re
 import struct
 import sys
 
@@ -208,8 +209,23 @@ def _convert(src, dst):
     return bytes(c)
 
 
-def adapter_body(caller, callee, callee_index):
-    """caller/callee: (params, results) valtype bytes. Returns a code-section body."""
+def is_xtor(name):
+    """A constructor or destructor, by its Itanium name (with or without the port's __flat)."""
+    m = re.match(r"(?:__flat)?_ZNK?", name)
+    if not m:
+        return False
+    p = m.end()
+    while p < len(name) and name[p].isdigit():
+        n = re.match(r"\d+", name[p:]).group()
+        p += len(n) + int(n)
+    return bool(re.match(r"[CD][0-3]E", name[p:]))
+
+
+def adapter_body(caller, callee, callee_index, returns_this=False):
+    """caller/callee: (params, results) valtype bytes. Returns a code-section body.
+
+    returns_this: the callee returns nothing, but ARM and MSVC both leave its first argument
+    behind as the result (constructors: `p = C1(p)`)."""
     cparams, cres = caller
     rparams, rres = callee
     slots = []
@@ -248,6 +264,8 @@ def adapter_body(caller, callee, callee_index):
     if not cres:
         if rres:
             code.append(OP_DROP)
+    elif not rres and returns_this and cparams and cparams[0] == I32 and cres[0] == I32:
+        code += bytes([OP_LOCAL_GET, 0])
     elif not rres:
         code += _zero(cres[0])
     else:
@@ -279,7 +297,7 @@ def fix_stubs(path, log=None):
             continue
         caller = m.func_type(idx)
         callee = m.func_type(real)
-        m.bodies[idx - m.n_func_imports] = adapter_body(caller, callee, real)
+        m.bodies[idx - m.n_func_imports] = adapter_body(caller, callee, real, is_xtor(target))
         done.append((nm, target, sig_code(caller), sig_code(callee)))
     if done:
         with open(path, "wb") as f:

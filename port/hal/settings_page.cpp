@@ -688,7 +688,7 @@ const Row *game_rows(int *n)
 
 /* DISPLAY is built per call: the Frame rate row is there only when this build's settings_live has a FrameRate row (another lane makes it
    live; until then it stays a launcher setting and the note says so) */
-Row g_disp_rows[14];
+Row g_disp_rows[16];
 int g_disp_n;
 const Row *display_rows(int *n)
 {
@@ -697,11 +697,16 @@ const Row *display_rows(int *n)
            real number beside it; 0 is the shipped default (384 at 4:3, derived under a wide Aspect). Read at boot, so the note says so. */
         static const char *const RES_LABELS[] = { "Default", "DS (192)", "384", "480p (576)", "720p (768)", "1080p (1152)", "1440p (1536)" };
         static const int RES_VALS[] = { 0, 1, 2, 3, 4, 6, 8 };
-        g_disp_rows[k++] = Row{ R_CHOICE, "Resolution", SL_RENDER_SCALE, -1, 0, RES_LABELS, 7, RES_VALS };
+#if defined(PORT_PLATFORM_WASM)
+        const int res_n = 5;        /* up to 768 rows: that build's tier (ntr/ppu.h) */
+#else
+        const int res_n = 7;
+#endif
+        g_disp_rows[k++] = Row{ R_CHOICE, "Resolution", SL_RENDER_SCALE, -1, 0, RES_LABELS, res_n, RES_VALS };
         g_disp_rows[k++] = Row{ R_NOTE, "Applies after a restart.", -1, -1, 0, 0, 0 };
         /* RESSCALE1 round 2: on the processor renderer 6x and up miss the frame budget (27.6 to 57 ms at L18), so say so; hidden
            while the card renderer is drawing (port_gpu_raster_active: setting on and no fallback), shown again if it falls back */
-        if (!port_gpu_raster_active())
+        if (res_n > 5 && !port_gpu_raster_active())
             g_disp_rows[k++] = Row{ R_NOTE, "1080p and up need the graphics card.", -1, -1, 0, 0, 0 };
     }
     g_disp_rows[k++] = Row{ R_CHECK, "Minigame screen gap", SL_MINIGAME_GAP, -1, 0, 0, 0 };
@@ -720,10 +725,16 @@ const Row *display_rows(int *n)
     }
     const int fr = sl_find("FrameRate");
     const SlInfo *fi = fr >= 0 ? sl_info(fr) : 0;
+#if defined(PORT_PLATFORM_WASM)
+    static const char *const RATE_LABELS[] = { "30 (DS)", "60" };      /* its screen shows 60; the menus run at 60 either way */
+    static const int RATE_VALS[] = { 0, 60 };
+#else
     static const char *const RATE_LABELS[] = { "Native", "60", "90", "120", "144", "165", "180", "240" };
     static const int RATE_VALS[] = { 0, 60, 90, 120, 144, 165, 180, 240 };
+#endif
     const bool has_rate = fi && fi->live;           /* the row exists in this build (another lane makes the frame rate live): the drop-down shows */
-    if (has_rate) g_disp_rows[k++] = Row{ R_CHOICE, "Frame rate", fr, -1, 0, RATE_LABELS, 8, RATE_VALS };
+    if (has_rate) g_disp_rows[k++] = Row{ R_CHOICE, "Frame rate", fr, -1, 0, RATE_LABELS, (int)(sizeof RATE_VALS / sizeof RATE_VALS[0]), RATE_VALS };
+    g_disp_rows[k++] = Row{ R_CHECK, "FPS counter", SL_SHOW_FPS, -1, 0, 0, 0 };
     if (has_rate) {
         g_disp_rows[k++] = Row{ R_NOTE, "Aspect ratio and the other picture options", -1, -1, 0, 0, 0 };
         g_disp_rows[k++] = Row{ R_NOTE, "are set in the launcher.", -1, -1, 0, 0, 0 };

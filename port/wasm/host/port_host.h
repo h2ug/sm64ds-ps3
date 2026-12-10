@@ -28,10 +28,13 @@ extern "C" {
 PORT_HOST_IMPORT(window_open) int32_t port_host_window_open(int32_t w, int32_t h, const char *title);
 PORT_HOST_IMPORT(window_size) void port_host_window_size(int32_t *w, int32_t *h);
 /* Show one picture: src is 32-bit B,G,R,X rows (a top-down DIB), stride in bytes,
-   stretched into dst (client coordinates). The host may scale again to its output. */
-PORT_HOST_IMPORT(present) void port_host_present(const void *src, int32_t src_w, int32_t src_h,
-                                                 int32_t stride, int32_t dst_x, int32_t dst_y,
-                                                 int32_t dst_w, int32_t dst_h);
+   stretched into dst (client coordinates). The host may scale again to its output.
+   It goes up at the display's next refresh, behind any that still wait for theirs; with
+   no room for one more the call waits. Returns the microseconds it waited, so that the
+   module does not take them for work. */
+PORT_HOST_IMPORT(present) int32_t port_host_present(const void *src, int32_t src_w, int32_t src_h,
+                                                    int32_t stride, int32_t dst_x, int32_t dst_y,
+                                                    int32_t dst_w, int32_t dst_h);
 
 /* Window events, already in Win32 message terms (msg = WM_*, wparam / lparam as
    Windows would send them; keys as VK_* codes). Returns 1 and fills ev, or 0. */
@@ -75,6 +78,21 @@ PORT_HOST_IMPORT(fiber_create) int32_t port_host_fiber_create(void (*entry)(void
                                                               uint32_t stack_top);
 PORT_HOST_IMPORT(fiber_switch) void port_host_fiber_switch(int32_t id);
 PORT_HOST_IMPORT(fiber_delete) void port_host_fiber_delete(int32_t id);
+
+/* ---- more than one processor ---------------------------------------------------- */
+/* The module has one thread. Work the Windows build splits over threads (the raster's
+   row tiles, ntr/gx.cpp RasterPool) runs on the host's:
+   worker_count() is how many may work at once (1: the host has none to lend);
+   run_parallel() calls fn(ctx, id, n) once for each id 0..n-1, all at the same time, and
+   returns when every call has. id 0 runs where the caller runs, id k on the shadow stack
+   [stacks + (k-1) * stack_size, + stack_size). fn may read anything and write its own
+   part of the result; no allocation, no files, no fiber switch, no host call but
+   atomic_add(), which steps a counter the calls share (the module itself is compiled
+   without atomics) and returns its old value. */
+PORT_HOST_IMPORT(worker_count) int32_t port_host_worker_count(void);
+PORT_HOST_IMPORT(run_parallel) void port_host_run_parallel(void (*fn)(void *, int, int), void *ctx, int32_t n,
+                                                           void *stacks, int32_t stack_size);
+PORT_HOST_IMPORT(atomic_add) int32_t port_host_atomic_add(int32_t *counter, int32_t step);
 
 /* ---- odds and ends --------------------------------------------------------------- */
 PORT_HOST_IMPORT(log) void port_host_log(const char *line);

@@ -229,6 +229,33 @@ TRAP(0) TRAP(1) TRAP(8) TRAP(10) TRAP(11) TRAP(12)
 // the exact D1/D0-vs-scalar-dtor skew the earlier gates dodged by never
 // dispatching. One more MSVC quirk pinned here: adjacent overloads
 // (the DetectClsn trio) are emitted in REVERSE declaration order.
+#if defined(PORT_PLATFORM_WASM)
+/* PORT_PLATFORM_WASM (port/wasm): clang numbers the slots as the ROM does (two for the
+   destructor, overloads in declaration order), so compiled calls and the ROM-index
+   shadows agree and this is the ROM's table, slot for slot. 10..12 are the base
+   class's bodies, as on the cartridge. */
+static int slot_tpos(void *self, const Vector3 *pos, Vector3 *res)
+{ return ((dBgW *)self)->dBgW::TransformPos(*pos, *res); }
+static s16 slot_angvel(void *self)
+{ return ((dBgW *)self)->dBgW::GetAngularVelY(); }
+static void slot_vel(void *self, Vector3 *res)
+{ ((dBgW *)self)->dBgW::GetVelocity(*res); }
+extern "C" void *_ZTV7dBgW_Kc[13] = {
+    (void *)slot_trap0,         /* 0: D1 \ seated by hal_seat_meshcollider_dtor */
+    (void *)slot_trap1,         /* 1: D0 / */
+    (void *)slot_v08,           /* 2: Virtual08 */
+    (void *)slot_surf,          /* 3: GetSurfaceInfo */
+    (void *)slot_norm,          /* 4: GetNormal */
+    (void *)slot_orig,          /* 5: GetTriangleOrigin */
+    (void *)slot_ground,        /* 6: DetectClsn(dBgCh_Gnd &) */
+    (void *)slot_ray,           /* 7: DetectClsn(dBgCh_Lin &) */
+    (void *)slot_sphere,        /* 8: DetectClsn(dBgCh_SphCrr &) */
+    (void *)slot_beforeclsn,    /* 9: BeforeClsn */
+    (void *)slot_tpos,          /* 10: TransformPos */
+    (void *)slot_angvel,        /* 11: GetAngularVelY */
+    (void *)slot_vel,           /* 12: GetVelocity */
+};
+#else
 extern "C" void *_ZTV7dBgW_Kc[13] = {
     (void *)slot_trap0,         /* 0: scalar deleting dtor (real D0 seated at
                                        boot by hal_seat_meshcollider_dtor in the
@@ -246,6 +273,7 @@ extern "C" void *_ZTV7dBgW_Kc[13] = {
     (void *)slot_trap10,
     (void *)slot_trap11, (void *)slot_trap12,
 };
+#endif
 
 // MovingMeshCollider inherits the surface queries; its table starts as a copy
 // of dBgW_Kc's, which is all the binaries that stop at gate 8/9 need --

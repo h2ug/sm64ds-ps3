@@ -63,7 +63,14 @@ struct PortActorVec3 { int x, y, z; };
 /* The seat every Actor-width fill installs in slot 30. Three parameters, the
    Whomp shape: self -> ecx, the unused second -> edx, the hidden result
    pointer -> the one stack slot the caller pushed and this function pops. */
+#if defined(PORT_PLATFORM_WASM)
+/* PORT_PLATFORM_WASM (port/wasm): clang passes the hidden result pointer BEFORE the
+   receiver (the ARM order: r0 result, r1 self), not after it. The fills only take this
+   function's address, so the x86 declaration they carry does no harm. */
+void *port_actor_s30_base(void *out, void *self)
+#else
 void *__fastcall port_actor_s30_base(void *self, void *, void *out)
+#endif
 {
     Vector3 v = ((dActor_c *)self)->dActor_c::OnAimedAtWithEggReturnVec();
     ((PortActorVec3 *)out)->x = v.x;

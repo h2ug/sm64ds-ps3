@@ -110,6 +110,12 @@ static void __fastcall mmc_beforeclsn(void *s, void *, dBgPi *res,
                                       Vector3_16 *motionAng, Vector3_16 *ang)
 {
     dBgW *base = (dBgW *)s;
+#if defined(PORT_PLATFORM_WASM)
+    /* PORT_PLATFORM_WASM (port/wasm): clang's carry callbacks read TransformPos at the
+       ROM's index 10, so nothing has to be parked. */
+    base->beforeClsnCallback(*base, actor, *res, *pos, motionAng, ang);
+    return;
+#endif
     /* Park TransformPos in the MSVC carry index (9) for the callback, restore
        BeforeClsn after. See the block comment above. */
     void *saved9 = _ZTV10dBgW_KcMbg[9];
@@ -118,8 +124,30 @@ static void __fastcall mmc_beforeclsn(void *s, void *, dBgPi *res,
     _ZTV10dBgW_KcMbg[9] = saved9;
 }
 
+#if defined(PORT_PLATFORM_WASM)
+extern "C" void *_ZN10dBgW_KcMbgD1Ev(void *self);
+static void *mmc_d1(void *s) { return _ZN10dBgW_KcMbgD1Ev(s); }
+#endif
+
 extern "C" void hal_fill_moving_mesh_collider_vtable(void)
 {
+#if defined(PORT_PLATFORM_WASM)
+    /* PORT_PLATFORM_WASM (port/wasm): the ROM's table, slot for slot; see
+       hal/clsn_vtable.cpp. Slot 3, GetSurfaceInfo, is the seed's. */
+    _ZTV10dBgW_KcMbg[0] = (void *)mmc_d1;
+    _ZTV10dBgW_KcMbg[1] = (void *)mmc_dtor;
+    _ZTV10dBgW_KcMbg[2] = (void *)mmc_v08;
+    _ZTV10dBgW_KcMbg[4] = (void *)mmc_norm;
+    _ZTV10dBgW_KcMbg[5] = (void *)mmc_orig;
+    _ZTV10dBgW_KcMbg[6] = (void *)mmc_ground;
+    _ZTV10dBgW_KcMbg[7] = (void *)mmc_line;
+    _ZTV10dBgW_KcMbg[8] = (void *)mmc_sphere;
+    _ZTV10dBgW_KcMbg[9] = (void *)mmc_beforeclsn;
+    _ZTV10dBgW_KcMbg[10] = (void *)mmc_tpos;
+    _ZTV10dBgW_KcMbg[11] = (void *)mmc_angvel;
+    _ZTV10dBgW_KcMbg[12] = (void *)mmc_vel;
+    return;
+#endif
     /* Batch-3: slot 0 gets MovingMeshCollider's OWN deleting dtor, replacing
        the MeshCollider D0 the seed copy left there (the wrong class body). */
     _ZTV10dBgW_KcMbg[0] = (void *)mmc_dtor;

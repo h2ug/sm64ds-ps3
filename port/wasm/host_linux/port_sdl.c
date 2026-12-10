@@ -10,6 +10,7 @@
 #include <string.h>
 
 #include "host.h"
+#include "testaid.h"
 
 typedef struct w2c_port P;
 
@@ -18,11 +19,66 @@ static SDL_Window *g_win;
 static SDL_Renderer *g_ren;
 static SDL_Texture *g_tex;
 static int g_tw, g_th;
+static int g_vsync;
 static SDL_GameController *g_pad;
 static SDL_JoystickID g_pad_id = -1;
 static SDL_AudioDeviceID g_audio;
 static uint64_t g_audio_written;
+static int g_audio_virtual;             /* SM64_HOST_TURBO: a device that follows the module's clock */
+static uint64_t g_audio_bps, g_audio_done, g_audio_at;
+static FILE *g_wav;                     /* SM64_HOST_WAV=FILE: everything the module plays */
+static uint32_t g_wav_bytes;
 static int g_close_requests;
+
+/* What the display does with the pictures, one line a minute and one at the end: with
+   vsync on, the hand-over waits while the picture before it still waits for its refresh. */
+static struct {
+    uint32_t n, waits, swap_n;
+    double waited, longest, swap_sum, t0;
+} g_out;
+
+static double out_ms(void)
+{
+    return (double)SDL_GetPerformanceCounter() * 1000.0 / (double)SDL_GetPerformanceFrequency();
+}
+
+static void out_report(double now)
+{
+    if (g_out.n < 2 || now <= g_out.t0) return;
+    fprintf(stderr, "[host] screen: %u pictures in %.1f s = %.2f a second, vsync %s; %u waited for the display (%.2f ms on average, %.2f the longest)\n",
+            g_out.n, (now - g_out.t0) / 1000.0, g_out.n * 1000.0 / (now - g_out.t0), g_vsync ? "on" : "off",
+            g_out.waits, g_out.waits ? g_out.waited / g_out.waits : 0.0, g_out.longest);
+    memset(&g_out, 0, sizeof g_out);
+    g_out.t0 = now;
+}
+
+/* the swap's own time; more than half a millisecond of it is the display's */
+static uint32_t out_note(double before, double after)
+{
+    double w = after - before;
+    if (!g_out.t0) g_out.t0 = before;
+    ++g_out.n;
+    if (!g_vsync || w < 0.5) w = 0;
+    if (w > 0) {
+        ++g_out.waits;
+        g_out.waited += w;
+        if (w > g_out.longest) g_out.longest = w;
+        /* a display that holds every picture for 50 ms is not showing this window (minimised,
+           another desktop); the game must not slow down for it */
+        g_out.swap_sum += w;
+        if (++g_out.swap_n == 30) {
+            if (g_out.swap_sum / 30 > 50.0) {
+                SDL_RenderSetVSync(g_ren, 0);
+                g_vsync = 0;
+                fprintf(stderr, "[host] screen: the display holds every picture for %.0f ms; vsync off\n", g_out.swap_sum / 30);
+            }
+            g_out.swap_n = 0;
+            g_out.swap_sum = 0;
+        }
+    }
+    if (after - g_out.t0 > 60000.0) out_report(after);
+    return (uint32_t)(w * 1000.0);
+}
 
 /* Win32 message numbers (winuser.h) */
 enum {
@@ -32,6 +88,41 @@ enum {
     WM_LBUTTONUP = 0x0202, WM_RBUTTONDOWN = 0x0204, WM_RBUTTONUP = 0x0205, WM_MBUTTONDOWN = 0x0207,
     WM_MBUTTONUP = 0x0208, WM_MOUSEWHEEL = 0x020A,
 };
+
+static void put32(uint8_t *p, uint32_t v)
+{
+    for (int i = 0; i < 4; ++i) p[i] = (uint8_t)(v >> (8 * i));
+}
+
+static void wav_open(uint32_t rate, uint32_t channels)
+{
+    const char *path = getenv("SM64_HOST_WAV");
+    if (!path || !*path || g_wav) return;
+    g_wav = fopen(path, "wb");
+    if (!g_wav) return;
+    uint8_t h[44] = "RIFF\0\0\0\0WAVEfmt \20\0\0\0\1\0";
+    h[22] = (uint8_t)channels;
+    put32(h + 24, rate);
+    put32(h + 28, rate * channels * 2);
+    h[32] = (uint8_t)(channels * 2);
+    h[34] = 16;
+    memcpy(h + 36, "data", 4);
+    fwrite(h, 1, 44, g_wav);
+}
+
+static void wav_close(void)
+{
+    if (!g_wav) return;
+    uint8_t v[4];
+    put32(v, g_wav_bytes + 36);
+    fseek(g_wav, 4, SEEK_SET);
+    fwrite(v, 1, 4, g_wav);
+    put32(v, g_wav_bytes);
+    fseek(g_wav, 40, SEEK_SET);
+    fwrite(v, 1, 4, g_wav);
+    fclose(g_wav);
+    g_wav = NULL;
+}
 
 static void sdl_up(void)
 {
@@ -46,8 +137,10 @@ static void sdl_up(void)
 void port_sdl_shutdown(void)
 {
     if (!g_sdl_up) return;
+    wav_close();
     if (g_audio) SDL_CloseAudioDevice(g_audio);
     if (g_pad) SDL_GameControllerClose(g_pad);
+    out_report(out_ms());
     if (g_tex) SDL_DestroyTexture(g_tex);
     if (g_ren) SDL_DestroyRenderer(g_ren);
     if (g_win) SDL_DestroyWindow(g_win);
@@ -68,14 +161,25 @@ u32 w2c_port_window_open(P *p, u32 w, u32 h, u32 title)
     sdl_up();
     mem_cstr(title, t, sizeof t);
     if (g_win) return 1;
+    /* SM64_HOST_HIDDEN=1 (a test aid): the real driver and renderer, but the window never shows */
+    const char *hide = getenv("SM64_HOST_HIDDEN");
     g_win = SDL_CreateWindow(t[0] ? t : "SM64DS", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-                             (int)w ? (int)w : 1024, (int)h ? (int)h : 768, SDL_WINDOW_RESIZABLE);
+                             (int)w ? (int)w : 1024, (int)h ? (int)h : 768,
+                             SDL_WINDOW_RESIZABLE | (hide && hide[0] == '1' ? SDL_WINDOW_HIDDEN : 0));
     if (!g_win) {
         fprintf(stderr, "[host] SDL_CreateWindow: %s\n", SDL_GetError());
         return 0;
     }
-    g_ren = SDL_CreateRenderer(g_win, -1, SDL_RENDERER_ACCELERATED);
-    if (!g_ren) g_ren = SDL_CreateRenderer(g_win, -1, SDL_RENDERER_SOFTWARE);
+    /* A picture goes up at the display's next refresh and no refresh shows half of two
+       (SM64_HOST_VSYNC=0: at once). Not for a hidden run: SDL would act out a display's
+       pace there, and testaid.c has its own. */
+    const char *vs = getenv("SM64_HOST_VSYNC"), *drv = SDL_GetCurrentVideoDriver();
+    g_vsync = !(vs && vs[0] == '0') && !(drv && !strcmp(drv, "dummy"));
+    g_ren = SDL_CreateRenderer(g_win, -1, SDL_RENDERER_ACCELERATED | (g_vsync ? SDL_RENDERER_PRESENTVSYNC : 0));
+    if (!g_ren) {
+        g_vsync = 0;
+        g_ren = SDL_CreateRenderer(g_win, -1, SDL_RENDERER_SOFTWARE);
+    }
     if (!g_ren) {
         fprintf(stderr, "[host] SDL_CreateRenderer: %s\n", SDL_GetError());
         return 0;
@@ -95,33 +199,37 @@ void w2c_port_window_size(P *p, u32 pw, u32 ph)
     if (ph && mem_ok(ph, 4)) st32(ph, (u32)h);
 }
 
-void w2c_port_present(P *p, u32 src, u32 sw, u32 sh, u32 stride_u, u32 dx, u32 dy, u32 dw, u32 dh)
+u32 w2c_port_present(P *p, u32 src, u32 sw, u32 sh, u32 stride_u, u32 dx, u32 dy, u32 dw, u32 dh)
 {
     (void)p;
-    if (!g_ren || !sw || !sh || sw > 8192 || sh > 8192) return;
+    if (!g_ren || !sw || !sh || sw > 8192 || sh > 8192) return 0;
     int32_t stride = (int32_t)stride_u;
     if (!g_tex || g_tw != (int)sw || g_th != (int)sh) {
         if (g_tex) SDL_DestroyTexture(g_tex);
         g_tex = SDL_CreateTexture(g_ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, (int)sw, (int)sh);
-        if (!g_tex) return;
+        if (!g_tex) return 0;
         SDL_SetTextureBlendMode(g_tex, SDL_BLENDMODE_NONE);   /* X is not alpha */
         g_tw = (int)sw;
         g_th = (int)sh;
     }
     void *pix;
     int pitch;
-    if (SDL_LockTexture(g_tex, NULL, &pix, &pitch) != 0) return;
+    if (SDL_LockTexture(g_tex, NULL, &pix, &pitch) != 0) return 0;
     for (u32 y = 0; y < sh; ++y) {
         int64_t row = (int64_t)src + (int64_t)y * stride;   /* stride < 0: bottom-up rows */
         uint8_t *dst = (uint8_t *)pix + (size_t)y * (size_t)pitch;
         if (row < 0 || !mem_ok((u32)row, 4ull * sw)) memset(dst, 0, 4u * sw);
         else memcpy(dst, mem_ptr((u32)row), 4u * sw);
     }
-    SDL_UnlockTexture(g_tex);
+    uint32_t waited = aid_present(pix, (int)sw, (int)sh, pitch);
     SDL_Rect d = {(int)(int32_t)dx, (int)(int32_t)dy, (int)(int32_t)dw, (int)(int32_t)dh};
+    /* with the last picture still waiting, a driver may hold any of these calls, not only the swap */
+    double before = out_ms();
+    SDL_UnlockTexture(g_tex);
     SDL_RenderClear(g_ren);
     SDL_RenderCopy(g_ren, g_tex, NULL, &d);
     SDL_RenderPresent(g_ren);
+    return waited + out_note(before, out_ms());
 }
 
 /* ----------------------------------------------------------------- keyboard */
@@ -180,6 +288,8 @@ static int vk_of(SDL_Scancode s)
     }
 }
 
+int port_sdl_vk(int scancode) { return vk_of((SDL_Scancode)scancode); }
+
 /* The VK the window procedure sees: Windows reports generic shift/ctrl/alt there. */
 static int vk_msg(int vk)
 {
@@ -189,9 +299,12 @@ static int vk_msg(int vk)
     return vk;
 }
 
+int port_sdl_vk_msg(int vk) { return vk_msg(vk); }
+
 u32 w2c_port_key_state(P *p, u32 vk)
 {
     (void)p;
+    if (aid_key((int)vk)) return 0x8000;
     if (!g_sdl_up) return 0;
     int n = 0;
     const Uint8 *ks = SDL_GetKeyboardState(&n);
@@ -234,6 +347,13 @@ u32 w2c_port_poll_event(P *p, u32 ev)
 {
     (void)p;
     if (!g_sdl_up || !mem_ok(ev, 12)) return 0;
+    u32 amsg, awp, alp;
+    if (aid_poll(&amsg, &awp, &alp)) {
+        st32(ev, amsg);
+        st32(ev + 4, awp);
+        st32(ev + 8, alp);
+        return 1;
+    }
     SDL_Event e;
     while (SDL_PollEvent(&e)) {
         u32 msg = 0, wp = 0, lp = 0;
@@ -326,6 +446,15 @@ u32 w2c_port_pad_read(P *p, u32 index, u32 out)
     (void)p;
     if (!mem_ok(out, 20)) return 0;
     memset(mem_ptr(out), 0, 20);
+    uint32_t abuttons;
+    int16_t alx, aly;
+    if (index == 0 && aid_pad(&abuttons, &alx, &aly)) {
+        st32(out + 0, 1);
+        st32(out + 4, abuttons);
+        st16(out + 12, (uint16_t)alx);
+        st16(out + 14, (uint16_t)aly);
+        return 1;
+    }
     if (!g_sdl_up || index != 0) return 0;
     if (!g_pad)
         for (int i = 0; i < SDL_NumJoysticks() && !g_pad; ++i) pad_open(i);
@@ -363,7 +492,15 @@ u32 w2c_port_audio_open(P *p, u32 rate, u32 channels)
 {
     (void)p;
     sdl_up();
-    if (g_audio) return 1;
+    if (g_audio || g_audio_virtual) return 1;
+    wav_open(rate, channels);
+    if (host_turbo()) {
+        g_audio_virtual = 1;
+        g_audio_bps = (uint64_t)rate * channels * 2;
+        g_audio_written = g_audio_done = 0;
+        g_audio_at = host_now_ns();
+        return 1;
+    }
     SDL_AudioSpec want, have;
     memset(&want, 0, sizeof want);
     want.freq = (int)rate;
@@ -380,16 +517,35 @@ u32 w2c_port_audio_open(P *p, u32 rate, u32 channels)
     return 1;
 }
 
+static void virtual_audio_run(void)
+{
+    uint64_t now = host_now_ns();
+    uint64_t due = (now - g_audio_at) / 1000 * g_audio_bps / 1000000;
+    g_audio_at = now;
+    if (due > g_audio_written - g_audio_done) due = g_audio_written - g_audio_done;
+    g_audio_done += due;
+}
+
 void w2c_port_audio_write(P *p, u32 pcm, u32 bytes)
 {
     (void)p;
-    if (!g_audio || !bytes || !mem_ok(pcm, bytes)) return;
+    if ((!g_audio && !g_audio_virtual) || !bytes || !mem_ok(pcm, bytes)) return;
+    if (g_wav) g_wav_bytes += (uint32_t)fwrite(mem_ptr(pcm), 1, bytes, g_wav);
+    if (g_audio_virtual) {
+        virtual_audio_run();
+        g_audio_written += bytes;
+        return;
+    }
     if (SDL_QueueAudio(g_audio, mem_ptr(pcm), bytes) == 0) g_audio_written += bytes;
 }
 
 u64 w2c_port_audio_played(P *p)
 {
     (void)p;
+    if (g_audio_virtual) {
+        virtual_audio_run();
+        return g_audio_done & ~3ull;
+    }
     if (!g_audio) return g_audio_written;
     uint64_t queued = SDL_GetQueuedAudioSize(g_audio);
     return g_audio_written > queued ? g_audio_written - queued : 0;

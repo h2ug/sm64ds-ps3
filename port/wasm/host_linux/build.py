@@ -12,6 +12,7 @@ ever committed or shipped.
 
 wasm2c's call_indirect type check is relaxed (see relax() and w2c_host_relaxed_call in
 main.c): the port calls through mismatched function-pointer types the way x86 tolerated.
+Division by zero answers as the cartridge does (arm_division()) instead of trapping.
 """
 import argparse
 import concurrent.futures
@@ -58,6 +59,47 @@ def relax(impl_h):
     open(impl_h, "w").write(s)
 
 
+# The cartridge's division helper never faults: x / 0 is x, x % 0 is 0 and INT_MIN / -1 is
+# INT_MIN (port/hal/div_fault.h, hal/cstd_div.c). Game code relies on it: 181 of the 321
+# particle definitions divide by a zero emission interval. The Windows build repairs the
+# CPU fault in game code; here the trap wasm2c generates is replaced with the same answers.
+DIV_EDITS = [
+    ("""#define DIV_S(ut, min, x, y)                                  \\
+  ((UNLIKELY((y) == 0))                  ? TRAP(DIV_BY_ZERO)  \\
+   : (UNLIKELY((x) == min && (y) == -1)) ? TRAP(INT_OVERFLOW) \\
+""", """#define DIV_S(ut, min, x, y)                                  \\
+  ((UNLIKELY((y) == 0))                  ? (w2c_host_div0(), (ut)(x)) \\
+   : (UNLIKELY((x) == min && (y) == -1)) ? (ut)(x)            \\
+"""),
+    ("""  ((UNLIKELY((y) == 0))                  ? TRAP(DIV_BY_ZERO) \\
+   : (UNLIKELY((x) == min && (y) == -1)) ? 0                 \\
+""", """  ((UNLIKELY((y) == 0))                  ? (w2c_host_div0(), (ut)0) \\
+   : (UNLIKELY((x) == min && (y) == -1)) ? 0                 \\
+"""),
+    ("""#define DIVREM_U(op, x, y) \\
+  ((UNLIKELY((y) == 0)) ? TRAP(DIV_BY_ZERO) : ((x)op(y)))
+
+#define DIV_U(x, y) DIVREM_U(/, x, y)
+#define REM_U(x, y) DIVREM_U(%, x, y)
+""", """#define DIV_U(x, y) ((UNLIKELY((y) == 0)) ? (w2c_host_div0(), (x)) : ((x) / (y)))
+#define REM_U(x, y) ((UNLIKELY((y) == 0)) ? (w2c_host_div0(), (x) & 0) : ((x) % (y)))
+"""),
+]
+DIV_HOOK = "void w2c_host_div0(void);   /* logs each place once */\n"
+
+
+def arm_division(impl_h):
+    s = open(impl_h).read()
+    if DIV_HOOK in s:
+        return
+    for old, new in DIV_EDITS:
+        if s.count(old) != 1:
+            sys.exit("build.py: wasm2c's division macros are not the expected text; update arm_division()")
+        s = s.replace(old, new)
+    at = s.index("#define DIV_S(")
+    open(impl_h, "w").write(s[:at] + DIV_HOOK + s[at:])
+
+
 CALL_OLD = """#define CALL_INDIRECT(table, t, ft, x, ...) \\
   (CHECK_CALL_INDIRECT(table, ft, x),       \\
    DO_CALL_INDIRECT(table, t, x, __VA_ARGS__))"""
@@ -73,7 +115,6 @@ INIT = re.compile(r"funcref_table_init\(&" + re.escape(TABLE) + r", (\w+), (\d+)
 INSTANCE_OF = re.compile(re.escape(TABLE) + r"\.data\[(var_\w+)\]\.module_instance")
 KNOWN_USES = re.compile("|".join([
     r"CALL_INDIRECT\(" + re.escape(TABLE) + ",",
-    re.escape(TABLE) + r"\.data\[W2C_TABLE_INDEX\(var_\w+\)\]\.module_instance",
     r"wasm_rt_allocate_funcref_table\(&" + re.escape(TABLE) + ",",
     r"funcref_table_init\(&" + re.escape(TABLE) + ",",
     r"wasm_rt_free_funcref_table\(&" + re.escape(TABLE) + r"\)",
@@ -84,10 +125,11 @@ KNOWN_USES = re.compile("|".join([
 def bias_table(w2c, parts):
     """The module is linked with --table-base=0x10000000 (wlink.py), so every function
     pointer value is a table index plus that. wasm2c would allocate a table that big;
-    instead the table starts at slot 1 as usual and every index the generated code
-    takes from a value loses the bias: CALL_INDIRECT, and the callee instance each
-    call site reads (`table.data[x].module_instance`). Any other use of the table
-    stops the build. Writes sm64-bias.h (SM64_TABLE_BIAS) for the code and the host."""
+    instead the table starts at slot 1 as usual and the index CALL_INDIRECT takes from a
+    value loses the bias. The callee instance each call site reads
+    (`table.data[x].module_instance`) becomes the caller's `instance`. Any other use of
+    the table stops the build. Writes sm64-bias.h (SM64_TABLE_BIAS) for the code and the
+    host."""
     impl = os.path.join(w2c, "sm64-impl.h")
     s = open(impl).read()
     if CALL_NEW not in s:
@@ -99,9 +141,15 @@ def bias_table(w2c, parts):
     for i in range(parts):
         p = os.path.join(w2c, "sm64_%d.c" % i)
         c0 = c = open(p).read()
-        c = INSTANCE_OF.sub(lambda m: "%s.data[W2C_TABLE_INDEX(%s)].module_instance" % (TABLE, m.group(1)), c)
+        # the caller's own state, not the one stored in the table: they are the same module, and a
+        # worker thread (main.c run_parallel) has to stay on its own stack pointer
+        c = INSTANCE_OF.sub("instance", c)
         m_init = INIT.search(c)
         if m_init:
+            rows = re.search(r"elem_segment_expr_t " + m_init.group(1) + r"\[\] = \{\n(.*?)\n\};", c, re.S).group(1).split("\n")
+            for r in rows:
+                if not re.search(r"\)(wrap_)?w2c_sm64_\w+, \{NULL\}, 0\},$", r):
+                    sys.exit("build.py: a table entry that is not one of the module's own functions (%s); update bias_table()" % r.strip())
             m_alloc = ALLOC.search(c)
             if not m_alloc:
                 sys.exit("build.py: %s: table init without its allocation; update bias_table()" % p)
@@ -125,6 +173,25 @@ def bias_table(w2c, parts):
             open(p, "w").write(c)
     if not found or not os.path.exists(os.path.join(w2c, "sm64-bias.h")):
         sys.exit("build.py: no function table setup found in the wasm2c output")
+
+
+def write_types(w2c, wasm):
+    """sm64-types.h: the module's function types by name ("iii_i": three ints in, one out),
+    in the order of wasm2c's w2c_sm64_tN, so the host can say what disagreed."""
+    sys.path.insert(0, os.path.join(HERE, "..", "tools"))
+    import wpost
+    from wobj import sig_code
+    with open(wasm, "rb") as f:
+        types = [sig_code(t) for t in wpost.Module(f.read()).types]
+    n = open(os.path.join(w2c, "sm64-impl.h")).read().count("FUNC_TYPE_DECL_EXTERN_T(w2c_sm64_t")
+    if n != len(types):
+        sys.exit("build.py: the module has %d function types, the wasm2c output %d" % (len(types), n))
+    text = "/* written by port/wasm/host_linux/build.py (write_types) */\n#define SM64_FUNC_TYPES(X) \\\n"
+    text += " \\\n".join('    X(%d, "%s")' % (i, t) for i, t in enumerate(types)) + "\n"
+    path = os.path.join(w2c, "sm64-types.h")
+    if not os.path.exists(path) or open(path).read() != text:
+        with open(path, "w") as f:
+            f.write(text)
 
 
 def run(cmd):
@@ -155,7 +222,9 @@ def main():
         run([os.path.join(WABT, "bin", "wasm2c"), a.wasm, "-n", "sm64", "--num-outputs=%d" % PARTS,
              "-o", os.path.join(w2c, "sm64.c")])
     relax(os.path.join(w2c, "sm64-impl.h"))
+    arm_division(os.path.join(w2c, "sm64-impl.h"))
     bias_table(w2c, PARTS)
+    write_types(w2c, a.wasm)
 
     inc = ["-I" + w2c, "-I" + os.path.join(WABT, "include"), "-I" + RT, "-I" + HERE]
     sdl = subprocess.run(["pkg-config", "--cflags", "sdl2"], capture_output=True, text=True).stdout.split()
@@ -168,9 +237,11 @@ def main():
     for src in ("wasm-rt-impl.c", "wasm-rt-mem-impl.c"):
         units.append((os.path.join(RT, src), os.path.join(objd, src[:-2] + ".o"),
                       ["-O2", "-g", "-DWASM_RT_TRAP_HANDLER=host_trap"]))
-    for src in ("main.c", "wasi.c", "port_sdl.c"):
+    inc.append("-I" + os.path.join(REPO, "port", "third_party", "stb"))
+    for src in ("main.c", "wasi.c", "port_sdl.c", "testaid.c"):
         units.append((os.path.join(HERE, src), os.path.join(objd, src[:-2] + ".o"), host_flags + sdl))
-    deps_common = [header, os.path.join(w2c, "sm64-impl.h"), os.path.join(HERE, "host.h"), __file__]
+    deps_common = [header, os.path.join(w2c, "sm64-impl.h"), os.path.join(HERE, "host.h"),
+                   os.path.join(HERE, "testaid.h"), __file__, os.path.join(w2c, "sm64-types.h")]
 
     def stale(src, obj):
         if not os.path.exists(obj):
@@ -192,7 +263,7 @@ def main():
         for done in ex.map(cc, todo):
             print("  cc " + done, flush=True)
     exe = os.path.join(a.out, "sm64ds-linux")
-    run(["gcc", "-o", exe] + [o for _, o, _ in units] + ["-rdynamic", "-lm", "-lpthread"] + sdl_libs)
+    run(["gcc", "-o", exe] + [o for _, o, _ in units] + ["-rdynamic", "-lm", "-lpthread", "-ldl"] + sdl_libs)
     print("built " + exe)
 
 

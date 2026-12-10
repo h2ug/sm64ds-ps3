@@ -1,7 +1,7 @@
 diff --git a/include/dExtAnmTexPat_c.h b/include/dExtAnmTexPat_c.h
 --- a/include/dExtAnmTexPat_c.h
 +++ b/include/dExtAnmTexPat_c.h
-@@ -51,6 +51,24 @@
+@@ -51,6 +51,26 @@
      /* --- vtable: the destructor pair only. --- */
      virtual ~dExtAnmTexPat_c(); /* slots 0 (D1), 1 (D0) */
  
@@ -18,8 +18,10 @@ diff --git a/include/dExtAnmTexPat_c.h b/include/dExtAnmTexPat_c.h
 +       half. __cdecl because the only readers are those four ROM bodies and
 +       their VFN typedef is a plain void (*)(void *) with the receiver
 +       pushed as a stack word; nothing MSVC generates ever indexes 1. Host
-+       only: mwccarm never sees it, so no matched body changes. */
-+#ifdef SM64DS_PLATFORM_PC
++       only: mwccarm never sees it, so no matched body changes. Not for
++       port/wasm either: clang gives the pair two slots, as the ROM does, so
++       slot 1 is the deleting half already. */
++#if defined(SM64DS_PLATFORM_PC) && !defined(PORT_PLATFORM_WASM)
 +    virtual void __cdecl RomSlot1D0();      /* ROM _ZTV15dExtAnmTexPat_c[1] */
 +#endif
 +

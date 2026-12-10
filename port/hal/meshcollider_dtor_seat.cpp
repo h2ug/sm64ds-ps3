@@ -156,7 +156,13 @@ FAMILY_DTOR_SLOTS(rls, _ZTV8dM3dGSph, _ZN8dM3dGSphD1Ev,          _ZN8dM3dGSphD0E
 extern "C" void hal_seat_meshcollider_dtor(void)
 {
     (void)g_keep_mc_d1;
+#if defined(PORT_PLATFORM_WASM)
+    /* PORT_PLATFORM_WASM (port/wasm): two slots, as on the cartridge */
+    _ZTV7dBgW_Kc[0] = (void *)&_ZN7dBgW_KcD1Ev;
+    _ZTV7dBgW_Kc[1] = (void *)slot_mc_dtor;
+#else
     _ZTV7dBgW_Kc[0] = (void *)slot_mc_dtor;
+#endif
 
     wmb_seat();
     wmc_seat();

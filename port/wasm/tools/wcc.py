@@ -148,6 +148,11 @@ COMMON_COMPILE = [
     # spelled-out ones so the game heap (decomp Heap.cpp) and the C++ heap stay apart.
     "-D_Znwm=port_game_Znwm", "-D_Znam=port_game_Znam",
     "-D_ZdlPv=port_game_ZdlPv", "-D_ZdaPv=port_game_ZdaPv",
+    # __fastcall marks the port's stand-ins for C++ member functions, whose second
+    # parameter is a dummy for EDX. clang ignores the keyword on wasm; swiftcall is the one
+    # convention it keeps on every definition, pointer type and call there. wir.drop_edx
+    # takes the marker off again, and the dummy with it: no Swift convention is used.
+    "-D__fastcall=__attribute__((swiftcall))",
 ]
 
 # Game translation units (CMake force-includes hal/game_code_seg.h into them). On
@@ -408,8 +413,9 @@ def find_init_seg(text):
     return found[-1] if found else None
 
 
-def fix_ir(text, init_seg=None):
-    """Returns (text, number of changes). See also wir.py (inline functions kept, call adapters)."""
+def fix_ir(text, init_seg=None, warn=None):
+    """Returns (text, number of changes). See also wir.py (inline functions kept, call
+    adapters, __fastcall stand-ins)."""
     sys.path.insert(0, HERE)
     import wir  # noqa: E402
     out = []
@@ -424,7 +430,7 @@ def fix_ir(text, init_seg=None):
                 n += 1
                 ln = new + tail
         out.append(ln)
-    text, n_weak, n_calls, _n_adapters = wir.fix_module("\n".join(out), init_seg)
+    text, n_weak, n_calls, _n_adapters = wir.fix_module("\n".join(out), init_seg, warn)
     return text, n + n_weak + n_calls
 
 
@@ -634,9 +640,12 @@ def compile_mode(lang, args):
     def ir_to_obj():
         try:
             with open(ll, "r", encoding="latin-1") as f:
-                fixed, nfix = fix_ir(f.read(), init_seg)
+                fixed, nfix = fix_ir(f.read(), init_seg,
+                                     lambda w: sys.stderr.write("wcc: warning: %s: %s\n" % (src, w)))
         except OSError as e:
             return 1, "wcc: cannot read %s: %s\n" % (ll, e)
+        except ValueError as e:
+            return 1, "wcc: %s: %s\n" % (src, e)
         if nfix:
             with open(ll, "w", encoding="latin-1") as f:
                 f.write(fixed)

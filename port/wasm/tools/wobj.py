@@ -53,6 +53,7 @@ def write_sleb(v):
 RELOC_ADDEND = {3, 4, 5, 8, 9, 11, 14, 15, 16, 17, 21, 22, 23, 25}
 R_FUNCTION_INDEX_LEB = 0     # a `call`: the symbol is called directly
 R_TYPE_INDEX_LEB = 6         # index is a TYPE index, not a symbol
+RELOC_TABLE_INDEX = {1, 2, 12, 18, 19, 24}   # the function's address is taken
 # relocations that resolve to a memory address (symbol + addend)
 RELOC_MEMORY = {3, 4, 5, 11, 14, 15, 16, 17, 21, 23, 25}
 VALTYPE = {0x7F: "i", 0x7E: "j", 0x7D: "f", 0x7C: "d", 0x7B: "V", 0x70: "F", 0x6F: "E"}
@@ -224,6 +225,27 @@ class WasmObject:
                     out.add(idx)
         return out
 
+    def address_taken(self):
+        """Indices of symbols whose (table) address this object uses."""
+        return {e[2] for _t, ents in self.reloc_secs.values() for e in ents if e[0] in RELOC_TABLE_INDEX}
+
+    def split_calls(self, pos, new_name):
+        """Give the direct calls of the undefined function symbol at `pos` a symbol of their
+        own, `new_name`: the same import, so the same signature. Its address stays with the
+        old symbol."""
+        s = self.symbols[pos]
+        t = dict(s, name=new_name, flags=s["flags"] | F_EXPLICIT_NAME, explicit=True, pos=len(self.symbols))
+        self.symbols.append(t)
+        for secidx, (_target, ents) in self.reloc_secs.items():
+            hit = False
+            for e in ents:
+                if e[0] == R_FUNCTION_INDEX_LEB and e[2] == pos:
+                    e[2] = t["pos"]
+                    hit = True
+            if hit:
+                self.sections[secidx][1] = self._encode_relocs(secidx)
+        self._rewrite_tables()
+
     @staticmethod
     def _parse_imports(b):
         n, p = read_uleb(b, 0)
@@ -375,12 +397,15 @@ class WasmObject:
 
         When the new name is already a symbol of this object the two are merged: the
         relocations move to the existing symbol and the renamed one is retired under a
-        unique weak name. Two FUNCTIONS are merged only when their signatures agree (a
-        `call` takes its arity from the callee); otherwise on_conflict(old, new, sig)
-        supplies a different name for the reference (None leaves it alone).
+        unique weak name. Two FUNCTIONS are merged when their signatures agree or when the
+        renamed one is never called here (an address has no arity, and it must be THE
+        function's address: the port compares them); otherwise, since a `call` takes its
+        arity from the callee, on_conflict(old, new, sig) supplies a different name for
+        the reference (None leaves it alone).
         addends: old_name -> bytes added to every memory relocation against it (the new
         name's address plus that offset is what the old name stood for)."""
         changed = 0
+        called = self.called_directly()
         merged = {}   # retired symbol position -> surviving position
         shifted = {}  # renamed symbol position -> addend delta
         by_name = {}
@@ -396,7 +421,8 @@ class WasmObject:
             if hit is not None and hit != s["pos"]:
                 other = self.symbols[hit]
                 if other["kind"] != s["kind"] or (
-                        s["kind"] == SYM_FUNCTION and self.sym_sig(other) != self.sym_sig(s)):
+                        s["kind"] == SYM_FUNCTION and s["pos"] in called
+                        and self.sym_sig(other) != self.sym_sig(s)):
                     alt = on_conflict(old, new, self.sym_sig(s)) if on_conflict else None
                     if not alt:
                         continue

@@ -84,10 +84,17 @@ extern "C" void __fastcall actorport_dtor_slot_trap(void *self, void *unused)
  * here includes the 276 class headers, and a decorated C++ name cannot be
  * written in C++ source. Same mechanism, one more hop.
  */
+#if defined(PORT_PLATFORM_WASM)
+/* PORT_PLATFORM_WASM (port/wasm): clang's virtual destructor call is the ROM's, the
+   receiver and nothing else, so there is no flag to take (hal/port_d16.h). */
+#define ACTORPORT_D16_FLAG
+#else
+#define ACTORPORT_D16_FLAG , unsigned /*deleteFlag*/
+#endif
 #define ACTORPORT_D16(Class)                                                   \
     extern "C" void __fastcall actorport_d16t_##Class(void *, void *);         \
-    extern "C" void __fastcall actorport_d16_##Class(void *s, void *unused,    \
-                                                     unsigned /*deleteFlag*/)  \
+    extern "C" void __fastcall actorport_d16_##Class(void *s, void *unused     \
+                                                     ACTORPORT_D16_FLAG)       \
     {                                                                          \
         actorport_d16t_##Class(s, unused);                                     \
     }

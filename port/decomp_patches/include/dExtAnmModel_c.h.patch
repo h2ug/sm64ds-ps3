@@ -1,0 +1,25 @@
+diff --git a/include/dExtAnmModel_c.h b/include/dExtAnmModel_c.h
+--- a/include/dExtAnmModel_c.h
++++ b/include/dExtAnmModel_c.h
+@@ -82,11 +82,21 @@
+     BCA_File *file;            /* 0x60 */
+ 
+     /* --- primary vtable order. Do not reorder. --- */
++#ifdef PORT_PLATFORM_WASM
++    /* HOST ONLY (port/wasm). The host's dExtSimpleModel_c spells its destructor
++       pair as two plain virtuals, so the destructor below overrides only
++       dExtFrameCtrl_c's. clang then also gives it two NEW slots in the primary
++       table, and Virtual18 declared after it would be slot 8. Declared first it
++       is slot 6, the ROM's and MSVC's. Nothing deletes through this class. */
++    virtual void Virtual18(u32 mat, const Vector3 *scale);/* slot 6 */
++#endif
+     virtual ~dExtAnmModel_c();                            /* slots 0 (D1), 1 (D0) */
+     virtual void UpdateVerts();                           /* slot 3 */
+     virtual void Virtual10(Matrix4x3 &mat);               /* slot 4 */
+     virtual void Render(const Vector3 *scale);            /* slot 5 */
++#ifndef PORT_PLATFORM_WASM
+     virtual void Virtual18(u32 mat, const Vector3 *scale);/* slot 6 */
++#endif
+ 
+     /* DECLARED, defined out of line in src/engine/model/d_ext_model.cpp as real C++
+      * -- complete-object context for every ROM caller (103 of them), hence C1.

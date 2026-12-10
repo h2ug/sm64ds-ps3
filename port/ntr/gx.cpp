@@ -24,6 +24,9 @@
 #include <mutex>
 #include <set>
 #include <thread>
+#if defined(PORT_PLATFORM_WASM)
+#include "../wasm/host/port_host.h"   /* the host's worker threads */
+#endif
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -4417,6 +4420,24 @@ namespace {
 
 typedef void (*BandFn)(void *, int, int);
 
+#if defined(PORT_PLATFORM_WASM)
+/* The module cannot start a thread; its host lends its processors (port/wasm/host/port_host.h, run_parallel). Same contract as the
+   pool below: fn(ctx, id, n) once per id, and run() returns when all are done. */
+struct RasterPool {
+    enum { STACK = 256 * 1024 };
+    int n = 1;
+    void *stacks = nullptr;
+    void start(int threads) {
+        n = threads;
+        if (n > 1) stacks = std::aligned_alloc(16, (size_t)(n - 1) * STACK);
+        if (!stacks) n = 1;
+    }
+    void run(BandFn f, void *c) {
+        if (n > 1) port_host_run_parallel(f, c, n, stacks, STACK);
+        else f(c, 0, 1);
+    }
+};
+#else
 struct RasterPool {
     std::vector<std::thread> th;
     std::mutex m;
@@ -4471,11 +4492,29 @@ struct RasterPool {
         cv_done.wait(lk, [&] { return done == n - 1; });
     }
 };
+#endif
+
+/* The counter the raster's workers take their tiles from. */
+struct TileCounter {
+#if defined(PORT_PLATFORM_WASM)
+    int32_t v = 0;      /* stepped by the host: the module is compiled without atomics */
+    int take() { return port_host_atomic_add(&v, 1); }
+    void reset() { v = 0; }
+#else
+    std::atomic<int> v{0};
+    int take() { return v.fetch_add(1); }
+    void reset() { v.store(0); }
+#endif
+};
 
 /* run after093, lane MENU2: the threads this process can actually run on: the affinity mask's bits, capped by the machine's hardware
    threads (a launcher, a job object or `start /affinity` can leave a 12-thread machine two cores) */
 unsigned usable_threads() {
     static unsigned n = 0;
+#if defined(PORT_PLATFORM_WASM)
+    if (!n) n = (unsigned)port_host_worker_count();
+    if (!n) n = 1;
+#endif
     if (!n) {
         const unsigned hc = std::thread::hardware_concurrency();
         DWORD_PTR pm = 0, sm = 0;
@@ -4498,6 +4537,9 @@ int raster_threads() {
             unsigned hc = usable_threads();
             n = hc ? (int)hc : 1;
             if (n > 8) n = 8;   /* past this the row bands stop paying */
+#if defined(PORT_PLATFORM_WASM)
+            return n;           /* the host's own number, not one to second-guess */
+#endif
             /* SMALL MACHINES GET TWO WORKERS A CORE, AT LEAST FOUR (run perf2,
                lane RASTER). Measured on a 6-core box pinned to two cores
                with the old interleaved bands: two bands 12.2 ms of raster a
@@ -7992,10 +8034,10 @@ void gx_render(Framebuffer &fb) {
         }
     }
     /* Each worker takes the next tile off the counter until none are left. */
-    std::atomic<int> next_tile(0);
+    TileCounter next_tile;
     auto worker = [&](int, int) {
         for (;;) {
-            const int k = next_tile.fetch_add(1);
+            const int k = next_tile.take();
             if (k >= ntiles) break;
             band(k);
         }
@@ -8010,7 +8052,7 @@ void gx_render(Framebuffer &fb) {
         if (nt <= 1) {
             for (int k = 0; k < ntiles; ++k) band(k);
         } else {
-            next_tile.store(0);
+            next_tile.reset();
             pool(nt).run([](void *p, int tid, int n) { (*static_cast<W *>(p))(tid, n); },
                          &worker);
         }

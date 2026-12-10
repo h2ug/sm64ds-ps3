@@ -777,6 +777,7 @@ int stick_dead_to_pct(int raw)
    that sets it to the default -- which is the property that lets the game
    and the launcher ship on their own schedules. */
 int g_gap_on;                        /* default 1 */
+int g_show_fps;                      /* ShowFps, default 0 */
 /* 0 solid, 1 ambient, 2 custom -- the ntr::GAP_FILL_* numbering, which is what
    hal/screen_gap.cpp hands straight to ntr::stack_layout. That function
    re-validates it and reads anything it does not know as ambient, so the two
@@ -1069,7 +1070,7 @@ int frame_rate_sanitise(int n)
     /* SM64DS_FRAME_RATE_MAX=N (OPTIM1, measurement only, inert unset): lifts the 240 clamp so a run can show how far the picture rate goes
        when nothing caps it. Never in a settings file's reach: the file's own value is still read through this same function. */
     static int top = 0;
-    if (!top) { const char *e = getenv("SM64DS_FRAME_RATE_MAX"); top = (e && atoi(e) > 240 && atoi(e) <= 2000) ? atoi(e) : 240; }
+    if (!top) { const char *e = getenv("SM64DS_FRAME_RATE_MAX"); top = (e && atoi(e) > 240 && atoi(e) <= 2000) ? atoi(e) : HOST_FRAME_RATE_MAX; }
     if (n > top) return top;
     return n;
 }
@@ -1110,7 +1111,7 @@ int display_refresh_hz(void)
    reason: the presentation clock's shape is settled at the pacer's first turn
    and a mid-run change would be a second code path nobody tests. The only
    reader is walk_window's pacer. See the header for the whole contract. */
-int g_frame_rate = 0;
+int g_frame_rate = HOST_FRAME_RATE_DEFAULT;
 /* run hunt8, lane FPSLIVE1: FrameRate follows a change while the game runs.
    g_frame_rate_gen steps whenever the answer host_setting_frame_rate gives
    moves (the pacer re-reads its cached copy when it sees the step), and
@@ -1139,6 +1140,9 @@ int g_frame_rate_touched = 0;
 int render_scale_sanitise(int n)
 {
     if (n <= 0) return 0;
+#if defined(PORT_PLATFORM_WASM)
+    if (n > 4) return 4;            /* 4 x 192 = 768 rows, that build's smaller tier (ntr/ppu.h) */
+#endif
     if (n > 8) return 8;            /* RESSCALE1: 8 x 192 = 1536 rows, the NTR_WIDE_RT tier's height (ntr/ppu.h) */
     return n;
 }
@@ -1241,7 +1245,7 @@ int renderer_sanitise(int n)
 int g_render_scale = 0;
 int g_smooth_models = 0;
 /* SmoothMotion (run interp1): 0 off, 1 on. Boot-latched like FrameRate. */
-int g_smooth_motion = 0;
+int g_smooth_motion = HOST_SMOOTH_MOTION_DEFAULT;
 /* MinigameUpscale (MGHIRES1): 0 off, 1 the pixel-art upscaler on the minigames' 2D. */
 int g_minigame_upscale = 0;
 /* MinigameHiRes (MGHIRES1): 0 the DS-pixel picture (the default), 1 the minigames' turned and moving 2D at render scale. */
@@ -1378,7 +1382,7 @@ void load_once(void)
     /* FrameRate: native, one picture per game tick, read here with the other
        defaults so a missing file and a file that will not parse both land on
        the behaviour the port shipped with. */
-    g_frame_rate = 0;
+    g_frame_rate = HOST_FRAME_RATE_DEFAULT;
     /* The three picture-quality keys, defaulted here beside FrameRate for its
        reason: a missing file and a file that will not parse both have to land
        on the picture the port shipped with, and these are the values that say
@@ -1386,7 +1390,7 @@ void load_once(void)
        textures and the ROM's own geometry. */
     g_render_scale = 0;
     g_smooth_models = 0;
-    g_smooth_motion = 0;
+    g_smooth_motion = HOST_SMOOTH_MOTION_DEFAULT;
     g_minigame_upscale = 0;
     g_minigame_hires = 0;
     /* run hd2's two, here for the same reason: nearest sampling and no
@@ -1551,6 +1555,7 @@ void load_once(void)
            that sets one of the four and none of the others is honoured for
            the one it set. */
         g_gap_on = json_bool(text, "MinigameGap", 1);
+        g_show_fps = json_bool(text, "ShowFps", 0);
         g_gap_peek = json_bool(text, "GapPeek", 0);
         g_keep_lives = json_bool(text, "KeepLives", 0);
         g_skip_opening = json_bool(text, "SkipOpening", 0);
@@ -1646,7 +1651,7 @@ void load_once(void)
                 strlen(fr) == 7 && ieq(fr, "display", 7))
                 n = display_refresh_hz();
             else
-                n = json_int(text, "FrameRate", 0);
+                n = json_int(text, "FrameRate", HOST_FRAME_RATE_DEFAULT);
             g_frame_rate = frame_rate_sanitise(n);
         }
         /* The three picture-quality keys, each read against its own default
@@ -1682,8 +1687,13 @@ void load_once(void)
         g_smooth_models =
             smooth_models_sanitise(json_int(text, "SmoothModels", 0));
         /* SmoothMotion: both spellings of a toggle, the same rule as the toggle above. */
+#if HOST_SMOOTH_MOTION_DEFAULT
+        g_smooth_motion = (json_int(text, "SmoothMotion", 1) != 0 &&
+                           json_bool(text, "SmoothMotion", 1) != 0) ? 1 : 0;
+#else
         g_smooth_motion = (json_int(text, "SmoothMotion", 0) != 0 ||
                            json_bool(text, "SmoothMotion", 0) != 0) ? 1 : 0;
+#endif
         g_minigame_upscale = (json_int(text, "MinigameUpscale", 0) != 0 ||
                               json_bool(text, "MinigameUpscale", 0) != 0) ? 1 : 0;
         /* MinigameHiRes: both spellings of a toggle, the same rule (absent = off) */
@@ -1818,7 +1828,12 @@ void load_once(void)
        support log for "it looks smoother than a DS" should carry the reason.
        And it says what it does NOT do, because the honest sentence at this rung
        is that the picture repeats. */
-    if (g_frame_rate)
+    if (g_frame_rate && g_smooth_motion)
+        fprintf(stderr, "[settings] FrameRate %d -- %d pictures a second. The "
+                        "game still ticks at its own rate (30 a second in a "
+                        "level); SmoothMotion draws the pictures between two "
+                        "ticks. (%s)\n", g_frame_rate, g_frame_rate, path);
+    else if (g_frame_rate)
         fprintf(stderr, "[settings] FrameRate %d -- the finished picture is "
                         "handed to the display %d times a second instead of "
                         "once per game tick. The game still ticks at its own "
@@ -2985,6 +3000,22 @@ extern "C" int host_setting_set_minigame_gap(int on)
     on = on ? 1 : 0;
     if (g_gap_on != on) { g_gap_on = on; ++g_setgen; }
     queue_bool("MinigameGap", on);
+    return 1;
+}
+
+/* ShowFps: the small fps counter over the picture. F3 and the settings page switch it. */
+extern "C" int host_setting_show_fps(void)
+{
+    load_once();
+    return g_show_fps;
+}
+
+extern "C" int host_setting_set_show_fps(int on)
+{
+    load_once();
+    on = on ? 1 : 0;
+    if (g_show_fps != on) { g_show_fps = on; ++g_setgen; }
+    queue_bool("ShowFps", on);
     return 1;
 }
 

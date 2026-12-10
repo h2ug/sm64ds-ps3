@@ -11,6 +11,8 @@ use B") and a few `/INCLUDE:` roots. wasm-ld has neither, so before linking we:
           unresolved Itanium name's demangled signature (clang emits Itanium names),
        c. a C++ reference to a free function that the decomp defines with C linkage
           (`_Z4funcv` -> `func`),
+       d. a member-pointer variable (`__pmf_X`, marked by wir.py) to the Windows alias of
+          the C++-decorated X, or to the flat X where Windows has no such alias,
   4. rename the unresolved references inside the objects (copies; archives are rebuilt);
      a rename onto a name the object already uses merges the two symbols, or -- for a
      function seen there with another signature -- goes through a generated forwarder,
@@ -30,6 +32,7 @@ import subprocess
 import sys
 import tempfile
 
+import wir
 import wobj
 import wpost
 
@@ -426,13 +429,35 @@ def link(drv, target_flags, args, cmdline_directives, verbose=False):
         #   our copy of a C++ runtime name loses to the SDK library's.
         # A loser is made file-local, so its own object keeps working.
         libsyms = lib_symbols(sdk, os.path.dirname(os.path.abspath(out)))
+        dup_log = []
+        dirty = {}
+        # Vtables first. The port declares many classes twice, whole and cut down to the few
+        # members a face file needs, and clang gives the cut-down one a strong vtable when that
+        # file defines its first virtual; it would beat the whole class's weak copies. (MSVC
+        # emits a table only where a constructor is compiled.) So the longest table wins,
+        # whatever its binding. port/wasm/debug/vtable_odr.py lists every disagreement.
+        tables = {}
+        for p, o in objs.items():
+            for s in o.defined():
+                if s["name"].startswith("_ZTV") and s["kind"] == wobj.SYM_DATA:
+                    tables.setdefault(s["name"], []).append((s["seg"][2], not s["flags"] & wobj.F_WEAK, p))
+        for name, copies in tables.items():
+            most = max(c[0] for c in copies)
+            losers = [p for size, _strong, p in copies if size < most]
+            if not losers:
+                continue
+            best = [c for c in copies if c[0] == most]
+            keep = next((p for _size, is_strong, p in best if is_strong), best[0][2])
+            for k, p in enumerate(losers):
+                if objs[p].demote_defined(name, "__wlink_short%d_%s" % (k, name)):
+                    dirty[p] = objs[p]
+            defined[name] = (keep, wobj.SYM_DATA)
+            dup_log.append((name, keep, losers, "longest vtable"))
         strong = {}
         for p, o in objs.items():
             for s in o.defined():
                 if not (s["flags"] & wobj.F_WEAK):
                     strong.setdefault(s["name"], []).append(p)
-        dup_log = []
-        dirty = {}
         for name, paths in strong.items():
             lib_wins = libsyms.get(name) is True and name.startswith(CXX_RUNTIME)
             if len(paths) < 2 and not lib_wins:
@@ -502,16 +527,26 @@ def link(drv, target_flags, args, cmdline_directives, verbose=False):
             return bool(where) and name in refs_of.get(where[0], ())
         msvc_by_sig = {}
         msvc_data = {}        # A::b -> RHS, for variables
+        msvc_pmf = {}         # b -> RHS, for a global of member-pointer type (?b@@3P8...)
         for lhs, rhs in msvc_alias.items():
             if lhs in dem:
                 msvc_by_sig.setdefault(key_of(lhs), rhs)
             q = msvc_data_name(lhs)
             if q:
                 msvc_data.setdefault(q, rhs)
+                if lhs.startswith("?%s@@3P8" % q):
+                    msvc_pmf.setdefault(q, rhs)
         deltas = {}           # renamed data reference -> addend to add (vftable address points)
 
         def data_target(u):
             """(name, addend) for an unresolved variable, from the Windows build's aliases."""
+            if u.startswith(wir.PMF_PREFIX):
+                q = u[len(wir.PMF_PREFIX):]
+                t = target_of(msvc_pmf[q]) if q in msvc_pmf else None
+                if t:
+                    how["member pointer"] = how.get("member pointer", 0) + 1
+                    return t, 0
+                return (q, 0) if q in defined else data_target(q)
             if u.startswith("_Z"):
                 q = dem.get(u)
             elif is_flat(u):
@@ -588,7 +623,7 @@ def link(drv, target_flags, args, cmdline_directives, verbose=False):
                     how["msvc-sig"] += 1
             if not t and u.startswith("_Z") and xtor_tag(u, key_of(u)):
                 for alt in xtor_twins(u):
-                    if alt in defined:
+                    if alt in defined and not forwards_to(alt, u):
                         t = alt
                         how["structor-variant"] = how.get("structor-variant", 0) + 1
             if not t and is_flat(u):
@@ -596,7 +631,7 @@ def link(drv, target_flags, args, cmdline_directives, verbose=False):
                 c = unflat(u)
                 cand = c if c in defined else via_msvc(c)
                 if not cand and xtor_tag(c, key_of(c)):
-                    cand = next((a for a in xtor_twins(c) if a in defined), None)
+                    cand = next((a for a in xtor_twins(c) if a in defined and not forwards_to(a, c)), None)
                 if cand and not forwards_to(cand, u):
                     t = cand
                     how["flat->c++"] += 1
@@ -631,6 +666,30 @@ def link(drv, target_flags, args, cmdline_directives, verbose=False):
         for p, o in objs.items():
             mine = {s["name"]: renames[s["name"]] for s in o.undefined() if s["name"] in renames}
             if mine and o.rename_undefined(mine, on_conflict, deltas):
+                patched[p] = o
+        # A file that calls a function with another signature than its definition's AND uses
+        # its address: wasm-ld turns the file's symbol into a mismatch stub, and "the address
+        # of a stub is zero" (ElemSection::addEntry). So the calls get a forwarder with the
+        # caller's signature, and the address is then the definition's.
+        def_sig = {}
+        for o in objs.values():
+            for s in o.defined():
+                if s["kind"] == wobj.SYM_FUNCTION:
+                    def_sig.setdefault(s["name"], o.sym_sig(s))
+        split = []
+        for p, o in objs.items():
+            both = o.called_directly() & o.address_taken()
+            for i in sorted(both):
+                s = o.symbols[i]
+                if s["kind"] != wobj.SYM_FUNCTION or not s["flags"] & wobj.F_UNDEFINED:
+                    continue
+                sig, want = o.sym_sig(s), def_sig.get(s["name"])
+                if sig is None or want is None or sig == want:
+                    continue
+                name = "__wlink_fwd_%d_%s" % (len(forwarders), s["name"])
+                forwarders.append((name, sig, s["name"]))
+                split.append((s["name"], p))
+                o.split_calls(i, name)
                 patched[p] = o
         # MSVC never discards a non-COMDAT section, and the port's grouped sections
         # (.dsstate$... packs) are laid out by offset, so wasm-ld must not drop the
@@ -726,7 +785,8 @@ def link(drv, target_flags, args, cmdline_directives, verbose=False):
             f.write("unresolved before: %d; renamed: %d %s\n" % (len(unresolved), len(renames), how))
             f.write("unresolved functions -> imports: %d\n" % len(func_missing))
             f.write("unresolved data -> zero stand-ins: %d\n" % len(data_missing))
-            f.write("forwarders (rename onto a name the object uses with another signature): %d\n" % len(forwarders))
+            f.write("forwarders (a name the object uses with two signatures): %d, %d of them to keep an address\n"
+                    % (len(forwarders), len(split)))
             f.write("duplicate definitions settled: %d\n" % len(dup_log))
             f.write("grouped sections ordered the MSVC way: %d (segments retained: %d)\n\n"
                     % (report_sections, n_retained))
@@ -734,6 +794,10 @@ def link(drv, target_flags, args, cmdline_directives, verbose=False):
             for name, keep, losers, why in dup_log:
                 f.write("%s\t%s <- %s\t%s\n" % (name, short(keep) if keep else "(library)",
                                                 ", ".join(short(q) for q in losers), why))
+            f.write("\n")
+            f.write("== calls split from an address (wasm-ld would have made the address zero)\n")
+            for name, p in split:
+                f.write("%s\t%s\n" % (name, short(p)))
             f.write("\n")
             f.write("== renames\n")
             for u in sorted(renames):

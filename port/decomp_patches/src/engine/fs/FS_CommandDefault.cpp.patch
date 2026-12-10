@@ -1,0 +1,35 @@
+diff --git a/src/engine/fs/FS_CommandDefault.cpp b/src/engine/fs/FS_CommandDefault.cpp
+--- a/src/engine/fs/FS_CommandDefault.cpp
++++ b/src/engine/fs/FS_CommandDefault.cpp
+@@ -147,22 +147,27 @@
+     return 0;
+ }
+ 
+-void FSi_ReadFileCommand(FSFile *p_file) {
++/* PC port: these two hand back what the archive's callback answers, as the
++   command table's type says. The ROM's bodies end in that call, so on ARM (and
++   in an x86 register) the answer reaches FSi_TranslateCommand by itself:
++   FS_RESULT_PROC_ASYNC from the card, which makes it wait for the read. A host
++   whose calls are typed (wasm) loses it unless it is returned. */
++int FSi_ReadFileCommand(FSFile *p_file) {
+     FSArchive *p_arc = p_file->arc;
+     u32 len = p_file->arg.readfile.len;
+     u32 pos = p_file->prop.file.pos;
+     void *dst = p_file->arg.readfile.dst;
+     p_file->prop.file.pos += len;
+-    p_arc->read_func(p_arc, dst, pos, len);
++    return p_arc->read_func(p_arc, dst, pos, len);
+ }
+ 
+-void FSi_WriteFileCommand(FSFile *p_file) {
++int FSi_WriteFileCommand(FSFile *p_file) {
+     FSArchive *p_arc = p_file->arc;
+     u32 len = p_file->arg.writefile.len;
+     u32 pos = p_file->prop.file.pos;
+     const void *src = p_file->arg.writefile.src;
+     p_file->prop.file.pos += len;
+-    p_arc->write_func(p_arc, src, pos, len);
++    return p_arc->write_func(p_arc, src, pos, len);
+ }
+ 
+ /* Read the directory's FNT entry, copy arg.seekdir.pos to prop.dir.pos and,

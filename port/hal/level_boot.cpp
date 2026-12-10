@@ -4516,14 +4516,14 @@ static void *const hal_player_trap_thunk[HAL_PLAYER_SLOTS] = {
    and a host-side caller). The table is in read-only data, so each cell is
    opened for the one write. SM64DS_PLAYER_SEATS=0 leaves the compiled table
    untouched (the fold-9 behaviour), as the A/B control for the proof. */
-#if defined(_WIN32) && defined(_MSC_VER) && defined(_M_IX86)
+#if defined(_WIN32) && defined(_MSC_VER) && (defined(_M_IX86) || defined(PORT_PLATFORM_WASM))
 extern "C" void *wide_dply_vtable[];
 extern "C" __declspec(dllimport) int __stdcall VirtualProtect(void *, size_t, unsigned long, unsigned long *);
 #pragma comment(linker, "/alternatename:_wide_dply_vtable=??_7daPly_c@@6B@")
 #endif
 static void hal_seat_compiled_player_vtable(void)
 {
-#if defined(_WIN32) && defined(_MSC_VER) && defined(_M_IX86)
+#if defined(_WIN32) && defined(_MSC_VER) && (defined(_M_IX86) || defined(PORT_PLATFORM_WASM))
     static bool done = false;
     if (done) return;
     done = true;

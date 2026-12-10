@@ -33,6 +33,27 @@
    instead and port_pmf_tc_pinned() turns 0, which lk7 reads as "disk states off
    this run", the same answer it gives when the arena missed its fixed base. */
 #include "pmf_tc.h"
+#if defined(PORT_PLATFORM_WASM)
+/* PORT_PLATFORM_WASM (port/wasm): a member function and a flat f(void *this) are called
+   the same way, and machine code cannot be made at run time. So the adapter for a function
+   is the function, its address is the same in every process of one build, and there is
+   nothing to carry in a disk state. */
+extern "C" {
+void *port_pmf_tc(const void *flat) { return (void *)flat; }
+void port_pmf_tc_cells(void *, const int *, int) {}
+int port_pmf_tc_pinned(void) { return 1; }
+unsigned port_pmf_tc_base(void) { return 0; }
+int port_pmf_tc_count(void) { return 0; }
+void port_pmf_tc_entry(int, unsigned *flat, unsigned *stub) { *flat = *stub = 0; }
+int port_pmf_tc_rebuild(const unsigned *pairs, int n)
+{
+    for (int i = 0; i < n; ++i)
+        if (pairs[2 * i] != pairs[2 * i + 1])
+            return i;
+    return -1;
+}
+}
+#else
 #include <windows.h>
 #include <cstdio>
 #include <cstdlib>
@@ -243,3 +264,4 @@ extern "C" int port_pmf_tc_rebuild(const unsigned *pairs, int n)
     }
     return -1;
 }
+#endif /* PORT_PLATFORM_WASM */

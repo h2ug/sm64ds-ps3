@@ -1050,7 +1050,7 @@ static int __fastcall dmeter_behavior_wrap(void *s, void *e)
 { port_hud_self = s; return g_dmeter_behavior_orig(s, e); }
 static void seat_hud_wrap(void)
 {
-#if defined(_WIN32) && defined(_MSC_VER) && defined(_M_IX86)
+#if defined(_WIN32) && defined(_MSC_VER) && (defined(_M_IX86) || defined(PORT_PLATFORM_WASM))
     static bool done = false;
     if (done) return;
     done = true;

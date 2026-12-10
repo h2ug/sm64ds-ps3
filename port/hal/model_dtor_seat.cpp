@@ -191,8 +191,14 @@ static void texseq_d0_cdecl(void *s)                 { _ZN15dExtAnmTexPat_cD0Ev(
 /* The host-only ROM slot 1 declared in include/TextureSequence.h: the
    ROM's own deleting half, entered cdecl by the four anmModel_c
    destructors. */
+#if !defined(PORT_PLATFORM_WASM)   /* clang's own slot 1 is the deleting half */
 void __cdecl dExtAnmTexPat_c::RomSlot1D0()
 { _ZN15dExtAnmTexPat_cD0Ev(this); }
+#else
+extern "C" void _ZN15dExtAnmTexPat_cD1Ev(void *self);
+extern "C" void _ZN17dExtAnmMaterial_cD1Ev(void *self);
+extern "C" void _ZN15dExtAnmTexSRT_cD1Ev(void *self);
+#endif
 
 static void __fastcall matchg_d0(void *s, void *)    { _ZN17dExtAnmMaterial_cD0Ev(s); }
 static void __fastcall texxfm_d0(void *s, void *)    { _ZN15dExtAnmTexSRT_cD0Ev(s); }
@@ -261,4 +267,15 @@ extern "C" void hal_seat_model_family_dtors(void)
        fix the skybox's own vtable got, just without the "shared table"
        complication that forced a private copy there. */
     _ZTV15dExtAnmTexSRT_c[1] = (void *)texxfm_d0;
+
+#if defined(PORT_PLATFORM_WASM)
+    /* PORT_PLATFORM_WASM (port/wasm): clang's `delete` reads slot 1 and its plain
+       destructor call slot 0, like the ROM's, so for these three the complete half goes
+       back to slot 0 and the deleting half to slot 1. */
+    _ZTV15dExtAnmTexPat_c[0] = (void *)&_ZN15dExtAnmTexPat_cD1Ev;
+    _ZTV15dExtAnmTexPat_c[1] = (void *)texseq_d0;
+    _ZTV17dExtAnmMaterial_c[0] = (void *)&_ZN17dExtAnmMaterial_cD1Ev;
+    _ZTV17dExtAnmMaterial_c[1] = (void *)matchg_d0;
+    _ZTV15dExtAnmTexSRT_c[0] = (void *)&_ZN15dExtAnmTexSRT_cD1Ev;
+#endif
 }

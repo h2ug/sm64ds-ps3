@@ -70,7 +70,10 @@
  * with new include guards, and that TU now declares fader objects and makes
  * qualified dFdBrightness_c:: calls -- see the two shadows below.
  */
-#ifndef PORT_FADER_HOSTABI_H
+/* PORT_PLATFORM_WASM (port/wasm): clang lays the real classes out as the ROM does, so
+   the TU reads include/dFader_c.h and include/dFdBrightness_c.h themselves there. A
+   second layout would also put a second vtable of the same name in the link. */
+#if !defined(PORT_FADER_HOSTABI_H) && !defined(PORT_PLATFORM_WASM)
 #define PORT_FADER_HOSTABI_H
 
 #include "types.h"

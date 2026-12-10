@@ -59,6 +59,8 @@ void fibers_init(void);
 
 /* wasi.c */
 int wasi_init(const char *root);
+int host_turbo(void);            /* waits move the clock on instead of sleeping */
+uint64_t host_now_ns(void);      /* the module's monotonic clock */
 
 /* port_sdl.c */
 void port_sdl_shutdown(void);

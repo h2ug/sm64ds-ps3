@@ -71,8 +71,18 @@ constexpr int SCREEN_H = 384;
    bigger tier costs is address space, measured in lane RESSCALE1's report. The per-frame
    clears follow the ACTIVE extent, so a run at the default scale does not
    clear the rows it never draws. */
+#if defined(PORT_PLATFORM_WASM)
+/* The wasm build has 256 MB for everything, and a buffer costs its whole size there
+   (no untouched pages). At 2736x1536 the picture buffers alone took 64 MB at start-up
+   and up to 112 MB in use, and a game of three levels ran out of memory. Its renderer
+   is the processor one, so RenderScale stops at 4 (hal/host_settings.cpp) and the tier
+   is the 1368x768 it was before RESSCALE1. */
+constexpr int SCREEN_W = 1368;
+constexpr int SCREEN_H = 768;
+#else
 constexpr int SCREEN_W = 2736;
 constexpr int SCREEN_H = 1536;
+#endif
 #elif defined(NTR_WIDE169)
 /* THE FIRST NON-4:3 TIER: 16:9 widescreen, 1024x576. Unlike NTR_HIRES/HIRES2
    -- both 4:3, sharper but not wider -- this is a genuinely wider frame. The

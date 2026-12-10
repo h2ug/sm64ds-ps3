@@ -556,14 +556,8 @@ HANDLE WINAPI CreateThread(LPSECURITY_ATTRIBUTES, SIZE_T, LPTHREAD_START_ROUTINE
 }
 
 /* wasm32-wasip1 cannot start a thread, and std::thread aborts here rather than
-   throwing (no exceptions), so the port is asked for its single-threaded shapes up
-   front. ntr/gx.cpp's raster pool would otherwise start workers (it gives a one-core
-   machine two). The try-a-thread sites with a fallback are compiled to the fallback
-   by wcc.py. A value set by the user still wins. */
-__attribute__((constructor)) static void wasm_single_thread_defaults(void)
-{
-    setenv("SM64DS_RASTER_THREADS", "1", 0);
-}
+   throwing (no exceptions). The try-a-thread sites with a fallback are compiled to the
+   fallback by wcc.py; the raster's pool runs on the host's threads (ntr/gx.cpp). */
 HANDLE WINAPI OpenThread(DWORD, BOOL, DWORD) { g_last_error = ERROR_ACCESS_DENIED; return 0; }
 HANDLE WINAPI OpenProcess(DWORD, BOOL, DWORD) { g_last_error = ERROR_ACCESS_DENIED; return 0; }
 HANDLE WINAPI CreateToolhelp32Snapshot(DWORD, DWORD) { g_last_error = ERROR_NOT_SUPPORTED; return INVALID_HANDLE_VALUE; }
@@ -1638,6 +1632,10 @@ static int dib_rows(const BITMAPINFO *bmi, const void *bits, const unsigned char
     return 1;
 }
 
+/* How long the pictures handed over so far waited for the display, in milliseconds. */
+static long long g_present_wait_us;
+extern "C" double port_wasm_present_waited_ms(void) { return (double)g_present_wait_us / 1000.0; }
+
 int WINAPI StretchDIBits(HDC dc, int dx, int dy, int dw, int dh, int sx, int sy, int sw, int sh,
                          const void *bits, const BITMAPINFO *bmi, UINT, DWORD)
 {
@@ -1648,7 +1646,7 @@ int WINAPI StretchDIBits(HDC dc, int dx, int dy, int dw, int dh, int sx, int sy,
     const unsigned char *src = row0 + (ptrdiff_t)sy * stride + (ptrdiff_t)sx * 4;
     if (dc == kWinDC) {
         wave_pump();
-        port_host_present(src, sw, sh, stride, dx, dy, dw, dh);
+        g_present_wait_us += port_host_present(src, sw, sh, stride, dx, dy, dw, dh);
         return sh;
     }
     Dib *d = dib_of_dc(dc);

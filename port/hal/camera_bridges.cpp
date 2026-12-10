@@ -257,7 +257,7 @@ static int __fastcall cs_frame_render(void *s, void *)
    other compiled slot is the same body the host table's face forwards to, and the object's vptr and RTTI stay as
    built. Same shape as hal/level_boot.cpp's compiled daPly_c seat. Each cell is checked to hold the compiled body
    first, and opened for its one write (the table is read-only data). */
-#if defined(_WIN32) && defined(_MSC_VER) && defined(_M_IX86)
+#if defined(_WIN32) && defined(_MSC_VER) && (defined(_M_IX86) || defined(PORT_PLATFORM_WASM))
 extern "C" void *wide_dcamera_vtable[];
 extern "C" int wide_dcamera_behavior_sym(void);
 extern "C" int wide_dcamera_render_sym(void);
@@ -268,7 +268,7 @@ extern "C" __declspec(dllimport) int __stdcall VirtualProtect(void *, size_t, un
 #endif
 static void hal_seat_compiled_camera_vtable(void)
 {
-#if defined(_WIN32) && defined(_MSC_VER) && defined(_M_IX86)
+#if defined(_WIN32) && defined(_MSC_VER) && (defined(_M_IX86) || defined(PORT_PLATFORM_WASM))
     static bool done = false;
     if (done) return;
     done = true;

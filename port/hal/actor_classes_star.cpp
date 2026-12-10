@@ -354,7 +354,7 @@ extern "C" {
 int _ZN7fBase_c13InitResourcesEv(void);                /* slot 0, C-free */
 int _ZN8dActor_c16OnAimedAtWithEggEv(void *self);           /* slot 29, C-free */
 int _ZN8dActor_c13OnYoshiTryEatEv(void *self);              /* slot 18, C-free */
-void _ZN8dActor_c13OnTurnIntoEggER7daPly_c(void);            /* slot 19, C-free veneer */
+void _ZN8dActor_c13OnTurnIntoEggER7daPly_c(void *self, void *p);   /* slot 19 */
 int *_ZN8dActor_cD1Ev(int *self);                           /* slot 16 */
 int *_ZN8dActor_cD0Ev(int *self);                           /* slot 17 */
 extern void *data_0208e3a4[];   /* _ZTV5Actor, storage in hal/actor_vtables.cpp */
@@ -375,8 +375,8 @@ static int __fastcall ab_render(void *s, void *)
 { return ((fBase_c *)s)->fBase_c::Render(); }
 static int __fastcall ac_yoshi(void *s, void *)
 { return _ZN8dActor_c13OnYoshiTryEatEv(s); }
-static int __fastcall ac_egg(void *s, void *, void *)
-{ _ZN8dActor_c13OnTurnIntoEggER7daPly_c(); return 0; }
+static int __fastcall ac_egg(void *s, void *, void *p)
+{ _ZN8dActor_c13OnTurnIntoEggER7daPly_c(s, p); return 0; }
 static int __fastcall ac_aimed(void *s, void *)
 { return _ZN8dActor_c16OnAimedAtWithEggEv(s); }
 

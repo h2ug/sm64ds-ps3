@@ -2141,15 +2141,27 @@ void poll_touch(void)
      * the four-deep ring carries a touch. On the release-edge frame the ring
      * is still draining, so neither of its accept branches and neither the
      * idle branch runs, and data_020a0dd8 keeps the last touched point --
-     * which is exactly what the `if (down)` below leaves in place. The two
-     * spellings differ only once the ring has drained, by which time byte +1
-     * is 0 and no reader is looking. */
+     * which is exactly what the `if (down)` below leaves in place.
+     *
+     * ONCE THE RING HAS DRAINED THE POINT GOES IDLE (0xff/0xff), and one reader
+     * does look: the pause's control scheme page (dScStage_c::PS_Update state 8)
+     * asks where the pen is when START is pressed with no pen down. With the last
+     * point kept for good, a tap at the height of the page's own rows (file A on
+     * the title is one) made it take START for a second press of that row, and
+     * from the page's second opening on no button closed it any more. */
     const unsigned char was = data_020a0de8[0];
     data_020a0de8[0] = down;
     data_020a0de8[1] = (unsigned char)(down ^ was);
+    static int up_for;                  /* polls since the pen left; the ring is four deep */
     if (down) {
         data_020a0de8[2] = sx;
         data_020a0de8[3] = sy;
+        up_for = 0;
+    } else if (up_for < 4) {
+        ++up_for;
+    } else {
+        data_020a0de8[2] = 0xff;
+        data_020a0de8[3] = 0xff;
     }
 
     /* ---- AND THE SAME SAMPLE INTO THE ROM'S OWN RING (run mg16, lane MP3) --

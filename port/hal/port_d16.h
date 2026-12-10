@@ -60,8 +60,15 @@
  * calling convention: the `ret 4` is still the wrapper's own. */
 #include "dtorcall_census.h"
 
+#if defined(PORT_PLATFORM_WASM)
+/* PORT_PLATFORM_WASM (port/wasm): clang's virtual destructor call is the ROM's, the
+   receiver and nothing else, so there is no flag to take. */
+template <auto Face>
+static int __fastcall port_d16_face(void *self, void *dummy)
+#else
 template <auto Face>
 static int __fastcall port_d16_face(void *self, void *dummy, unsigned /*flag*/)
+#endif
 {
     port_dtorcall_note(self);
     return (int)(size_t)Face(self, dummy);

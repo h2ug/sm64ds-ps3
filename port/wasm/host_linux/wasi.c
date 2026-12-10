@@ -214,12 +214,30 @@ static int clock_of(u32 id, clockid_t *c)
     return 0;
 }
 
+/* SM64_HOST_TURBO=1 (testaid.c): a wait does not sleep, it moves the clock on by that
+   much, so an unattended run goes as fast as the machine can and still sees the same
+   passing of time between its pictures. */
+static int g_turbo = -1;
+static uint64_t g_skipped_ns;
+
+int host_turbo(void)
+{
+    if (g_turbo < 0) {
+        const char *v = getenv("SM64_HOST_TURBO");
+        g_turbo = v && *v && strcmp(v, "0") != 0;
+    }
+    return g_turbo;
+}
+
 static uint64_t now_ns(clockid_t c)
 {
     struct timespec ts;
     clock_gettime(c, &ts);
-    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+    uint64_t t = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+    return c == CLOCK_REALTIME || c == CLOCK_MONOTONIC ? t + g_skipped_ns : t;
 }
+
+uint64_t host_now_ns(void) { return now_ns(CLOCK_MONOTONIC); }
 
 u32 w2c_wasi__snapshot__preview1_clock_time_get(W *w, u32 id, u64 precision, u32 out)
 {
@@ -266,8 +284,12 @@ u32 w2c_wasi__snapshot__preview1_poll_oneoff(W *w, u32 in, u32 out, u32 nsubs, u
         }
     }
     if (!nev && have_clock) {
-        struct timespec ts = {(time_t)(wait / 1000000000), (long)(wait % 1000000000)};
-        while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {
+        if (host_turbo()) {
+            g_skipped_ns += (uint64_t)wait;
+        } else {
+            struct timespec ts = {(time_t)(wait / 1000000000), (long)(wait % 1000000000)};
+            while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {
+            }
         }
         u32 e = out;
         memset(mem_ptr(e), 0, 32);

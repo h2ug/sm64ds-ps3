@@ -19,6 +19,41 @@
    bit-cast, float and double convert by value. Missing arguments are 0 and extra ones
    are dropped; a missing result is 0. Calls the adapter cannot express (aggregates,
    varargs, musttail) are left alone.
+   First, a function the file only DECLARES takes the longest argument list and the
+   non-void result among its declaration and its calls (widen_declarations): `void f(void)`
+   plus a cast is how the port names a function it knows the real type of, and the
+   adapter would throw the arguments and the answer away.
+
+3. x86 register-convention stand-ins lose their dummy parameter (drop_edx).
+   On Windows the port writes a function that stands in for the C++ member T::f(a, b) as
+   `R __fastcall f(void *self, void *edx, a, b)`: both conventions put the receiver in
+   ECX and the rest on the stack, and EDX is the dummy. wasm has no registers to hide
+   it in, so it would be a real argument and everything after the receiver would land
+   one place off. wcc.py spells __fastcall as clang's swiftcall attribute, the one
+   other convention its wasm target carries into IR; here the marker comes off and the
+   second parameter goes with it, on every definition, declaration and call. A stand-in
+   and the member function it stands for then have one signature.
+
+4. Nobody trusts the upper bits of a small integer (relax_small_ints).
+   clang's wasm convention has the caller widen an 8 or 16 bit argument and the callee
+   widen such a result, and each side relies on the other. MSVC's x86 code does not: it
+   reads the byte or word it wants. The port calls through prototypes that disagree on
+   exactly this (int where the callee says u8), so the side that reads widens here too.
+
+5. A C++ member-pointer variable keeps a name of its own (mark_member_pointers).
+   MSVC decorates a global variable with its type, so `extern State data_X;` in game
+   code (State a pointer to member) and `data_X` in C are two names. The port gives
+   them two objects: hal/pmf_host_values.cpp's {host function, 0} for the first, the
+   ROM's own words for the second. clang does not decorate variables. Here the first
+   kind becomes `__pmf_data_X`, and wlink.py binds it the way the Windows build does.
+
+6. The complete destructor of an abstract class runs (revive_abstract_dtors).
+   clang makes it a trap: no complete object of such a class exists. The port's faces do
+   call it, on the base part of a derived object, and MSVC has a single destructor to
+   call. It becomes a call of the base-object destructor, which is the real body.
+
+7. A function-local static and its "already built" marker share a section
+   (guards_with_objects), so the port's per-level reset puts both back.
 """
 import re
 
@@ -481,6 +516,43 @@ def pad_overlay_sections(lines):
     return len(names)
 
 
+def guards_with_objects(lines):
+    """The "already built" marker of a function-local static goes where its object is.
+
+    `static Vector3 sDoorOff(0x4b000, 0, 0);` is built on first use, behind a marker the
+    compiler makes (_ZGV...). The port puts every object of an overlay's files back to its
+    start-up image each time the overlay loads (hal/ov_reset.cpp), by copying the files'
+    .dsstate$ sections. MSVC puts the marker right behind its object, so both go back and
+    the object is built again. clang gives the pragma's section to the object alone: the
+    object went back to zero while its marker still said "built", and after the first level
+    change every door stood 75 units off. Returns the number of markers moved."""
+    objs, marks = {}, []
+    for i, ln in enumerate(lines):
+        if not ln.startswith("@"):
+            continue
+        m = IR_GLOBAL_DEF.match(ln)
+        if not m:
+            continue
+        name = m.group(1).strip('"')
+        if name.startswith("_ZGV"):
+            marks.append((i, name))
+            continue
+        sm = IR_SECTION.search(m.group(2))
+        if sm:
+            objs[name[len(PMF_PREFIX):] if name.startswith(PMF_PREFIX) else name] = sm.group(1)
+    n = 0
+    for i, name in marks:
+        sec = objs.get("_Z" + name[len("_ZGV"):])
+        if sec is None or IR_SECTION.search(lines[i]):
+            continue
+        at = lines[i].rfind(", align ")
+        if at < 0:
+            at = len(lines[i])
+        lines[i] = '%s, section "%s"%s' % (lines[i][:at], sec, lines[i][at:])
+        n += 1
+    return n
+
+
 def order_ds_sections(lines):
     """DS-named variables in a .dsstate$ section, in ROM address order.
 
@@ -520,10 +592,327 @@ def order_ds_sections(lines):
     return n
 
 
-def fix_module(text, init_seg=None):
+MARK = "swiftcc"      # what wcc.py's spelling of __fastcall becomes in IR
+CALLEE_END = re.compile(r'(?:%|@)(?:"(?:[^"\\]|\\.)*"|[-a-zA-Z$._0-9]+)$')
+
+
+def args_open(s):
+    """Index of the '(' that opens the argument list in `[cc] [attrs] <ret> [(fn type)] <callee>(...)`,
+    the text after `call`; or that opens the parameter list after define/declare. -1 if there is none."""
+    depth, q, i, n = 0, False, 0, len(s)
+    while i < n:
+        c = s[i]
+        if q:
+            if c == "\\":
+                i += 1
+            elif c == '"':
+                q = False
+        elif c == '"':
+            q = True
+        elif c in "([{<":
+            if c == "(" and depth == 0 and i and not s[i - 1].isspace() and CALLEE_END.search(s[:i]):
+                return i
+            depth += 1
+        elif c in ")]}>":
+            depth -= 1
+        i += 1
+    return -1
+
+
+def _bool_ext(arg):
+    """The C convention's `zeroext` on a bool the marker's convention passes bare."""
+    t = arg.split(None, 1)
+    if t and t[0] == "i1" and "zeroext" not in arg:
+        return "i1 zeroext" + (" " + t[1] if len(t) > 1 else "")
+    return arg
+
+
+def _unmark(line):
+    """One marked define/declare/call line without its marker and second parameter.
+    Returns (line, dropped parameter's type and value or None)."""
+    m = CALL_LINE.match(line)
+    if m:
+        head, rest = line[:m.start(3)], m.group(3)
+    else:
+        k = line.index(" ") + 1
+        head, rest = line[:k], line[k:]
+    p = args_open(rest)
+    if p < 0:
+        raise ValueError("wir: cannot read a __fastcall line: " + line.strip()[:200])
+    e = group_end(rest, p)
+    pre = re.sub(r"\b%s " % MARK, "", rest[:p], count=1)
+    ret = last_type(split_top(pre, None)[:-1])
+    if " sret(" in rest or ret is None or ret[0] in "{[<%":
+        raise ValueError("wir: __fastcall with a structure result: " + line.strip()[:200])
+    pre = re.sub(r"(?:^|(?<= ))i1 (?=[%@])", "zeroext i1 ", pre, count=1)
+    args = [a.strip() for a in split_top(rest[p + 1:e - 1], ",") if a.strip()]
+    if "..." in args:
+        raise ValueError("wir: variadic __fastcall: " + line.strip()[:200])
+    dead = None
+    if any(a[0] in "{[<%" for a in args):
+        raise ValueError("wir: __fastcall with a structure argument: " + line.strip()[:200])
+    if len(args) > 1:
+        toks = split_top(args[1], None)
+        dead = (toks[0], toks[-1] if len(toks) > 1 else None)
+        if not (dead[0] == "ptr" or (int_bits(dead[0]) or 99) <= 32):
+            # x86 would not have put this one in EDX
+            raise ValueError("wir: the second parameter of a __fastcall is %s: %s" % (dead[0], line.strip()[:200]))
+        del args[1]
+    return head + pre + "(" + ", ".join(_bool_ext(a) for a in args) + rest[e - 1:], dead
+
+
+def drop_edx(lines, warn=None):
+    """See the module docstring, 3. Returns the number of lines changed. A stand-in that
+    really reads its second parameter is reported through `warn` (none did when this was
+    written; debug/fastcall_scan.py checks the calls as well)."""
+    n = 0
+    i = 0
+    while i < len(lines):
+        ln = lines[i]
+        if MARK not in ln:
+            i += 1
+            continue
+        is_def = ln.startswith("define ")
+        if not (is_def or ln.startswith("declare ") or CALL_LINE.match(ln)):
+            i += 1
+            continue
+        q = ln.find('"')
+        if not re.search(r"\b%s " % MARK, ln if q < 0 else ln[:q]):
+            i += 1          # the word is in a string or a quoted name
+            continue
+        lines[i], dead = _unmark(ln)
+        n += 1
+        if is_def and dead and dead[1] and dead[1].startswith("%"):
+            # LLVM accepts the gap this leaves in the value numbers
+            use = re.compile(re.escape(dead[1]) + r"(?![-\w.$])")
+            slot = None
+            j = i + 1
+            while lines[j] != "}":
+                if dead[1] in lines[j] and use.search(lines[j]):
+                    m = re.match(r"\s*store \S+ " + re.escape(dead[1]) + r", ptr (%[-\w.$]+)", lines[j])
+                    if m:
+                        slot = m.group(1)
+                    elif warn:
+                        warn("%s reads its second __fastcall parameter: %s" % (parse_fn(lines[i])["name"], lines[j].strip()[:120]))
+                    lines[j] = use.sub(zero_of(dead[0]), lines[j])
+                j += 1
+            if slot and warn:
+                _check_dummy(lines, i, j, slot, warn)
+        i += 1
+    return n
+
+
+def _check_dummy(lines, a, b, slot, warn):
+    """Warn when the dummy's stack slot is read for anything but being handed on as
+    another stand-in's dummy (or dropped: `(void)edx;`)."""
+    sre = re.compile(re.escape(slot) + r"(?![-\w.$])")
+    for j in range(a + 1, b):
+        if slot not in lines[j] or not sre.search(lines[j]):
+            continue
+        t = lines[j].strip()
+        if re.match(r"%s = alloca |store \S+ \S+, ptr %s," % (re.escape(slot), re.escape(slot)), t) or "@llvm.lifetime." in t:
+            continue
+        m = re.match(r"(%[-\w.$]+) = load ", t)
+        if m:
+            v = re.compile(re.escape(m.group(1)) + r"(?![-\w.$])")
+            bad = False
+            for k in range(j + 1, b):
+                if m.group(1) not in lines[k] or not v.search(lines[k]):
+                    continue
+                # a marked call (not rewritten yet: this function's calls come later)
+                cm = CALL_LINE.match(lines[k])
+                if cm and MARK in lines[k]:
+                    p = args_open(cm.group(3))
+                    args = split_top(cm.group(3)[p + 1:group_end(cm.group(3), p) - 1], ",")
+                    if len(args) > 1 and split_top(args[1].strip(), None)[-1] == m.group(1) and len(v.findall(lines[k])) == 1:
+                        continue
+                bad = True
+                break
+            if not bad:
+                continue
+        warn("%s reads its second __fastcall parameter: %s" % (parse_fn(lines[a])["name"], t[:120]))
+
+
+SMALL_EXT = re.compile(r"\b(?:zeroext|signext) ")
+
+
+def relax_small_ints(lines):
+    """See the module docstring, 4. i1 keeps its attribute: clang's bool is 0 or 1 in both
+    conventions, and reading only bit 0 of a wider value would turn a 2 into false."""
+    n = 0
+    for i, ln in enumerate(lines):
+        if "ext " not in ln or not ("zeroext" in ln or "signext" in ln):
+            continue
+        if ln.startswith("define "):
+            p = args_open(ln[7:])
+            if p < 0:
+                continue
+            p += 7
+            e = group_end(ln, p)
+            args = split_top(ln[p + 1:e - 1], ",")
+            new = [SMALL_EXT.sub("", a, count=1) if a.lstrip().startswith(("i8 ", "i16 ")) else a for a in args]
+            if new != args:
+                lines[i] = ln[:p + 1] + ",".join(new) + ln[e - 1:]
+                n += 1
+            continue
+        m = CALL_LINE.match(ln)
+        if not m:
+            continue
+        rest = m.group(3)
+        p = args_open(rest)
+        if p < 0:
+            continue
+        pre = rest[:p]
+        if last_type(split_top(pre, None)[:-1]) in ("i8", "i16") and SMALL_EXT.search(pre):
+            lines[i] = ln[:m.start(3)] + SMALL_EXT.sub("", pre, count=1) + rest[p:]
+            n += 1
+    return n
+
+
+def parse_call(ln):
+    """A direct call of a non-intrinsic function with fixed arguments: (line match, text
+    after `call`, callee match, name, tokens before the name, result type,
+    [(argument type, [kept attrs])]), or None."""
+    if "call " not in ln or "@" not in ln:
+        return None
+    m = CALL_LINE.match(ln)
+    if not m:
+        return None
+    rest = m.group(3)
+    cm = CALLEE_RE.search(rest)
+    if not cm:
+        return None
+    name = cm.group(1)
+    if name.startswith(("@llvm.", '@"llvm.')):
+        return None
+    pre = rest[:cm.start()]
+    if pre.count("(") != pre.count(")"):      # not the callee: an indirect call's argument
+        return None
+    ptoks = split_top(pre, None)
+    if ptoks and ptoks[-1].startswith("("):
+        if "..." in ptoks[-1]:
+            return None
+        cret = last_type(ptoks[:-1])
+    else:
+        cret = last_type(ptoks)
+    if cret is None:
+        return None
+    end = group_end(rest, cm.end() - 1)
+    if end < 0:
+        return None
+    cargs = []
+    for a in split_top(rest[cm.end():end - 1], ","):
+        toks = split_top(a.strip(), None)
+        if not toks:
+            continue
+        if toks[0] == "metadata":
+            return None
+        cargs.append((toks[0], [t for t in toks[1:-1] if KEEP_PARAM_ATTR.match(t)]))
+    return m, rest, cm, name, ptoks, cret, cargs
+
+
+def widen_declarations(lines, decls):
+    """The port often declares a function it only needs the address of as `void f(void)`
+    and calls it through a cast to the real type: `((bool (*)(void *))&f)(s)`. On x86 the
+    call is what counts. Here it must not be squeezed through the declaration (that drops
+    `s` and the answer), so a function this file only DECLARES takes the longest argument
+    list and the non-void result among its declaration and its calls. The link step then
+    adapts that to the definition. Returns how many declarations changed."""
+    seen = {}
+    for ln in lines:
+        c = parse_call(ln)
+        if c is None:
+            continue
+        _m, _rest, _cm, name, ptoks, cret, cargs = c
+        d = decls.get(name)
+        if d is None or d["kind"] != "declare" or d["varargs"]:
+            continue
+        best = seen.setdefault(name, [d["params"], d["ret"], d["ret_ext"]])
+        if len(cargs) > len(best[0]):
+            best[0] = cargs
+        if best[1] == "void" and cret != "void":
+            best[1], best[2] = cret, [t for t in ptoks if t in EXT_ATTR]
+    n = 0
+    for i, ln in enumerate(lines):
+        if not ln.startswith("declare "):
+            continue
+        d = parse_fn(ln)
+        if d is None or d["name"] not in seen:
+            continue
+        params, ret, ext = seen[d["name"]]
+        if len(params) == len(d["params"]) and ret == d["ret"]:
+            continue
+        rest = ln[len("declare "):]
+        cm = CALLEE_RE.search(rest)
+        tail = rest[group_end(rest, cm.end() - 1):]
+        lines[i] = "declare %s%s %s(%s)%s" % (
+            "".join(e + " " for e in ext), ret, d["name"],
+            ", ".join(" ".join([t] + attrs) for t, attrs in params), tail)
+        d = parse_fn(lines[i])
+        decls[d["name"]] = d
+        n += 1
+    return n
+
+
+PMF_PREFIX = "__pmf_"
+PMF_DECL = re.compile(r'^@([A-Za-z$][-A-Za-z$._0-9]*|_(?!Z|_flat_Z)[-A-Za-z$._0-9]*) = external '
+                      r'(?:(?:dso_local|local_unnamed_addr|unnamed_addr) )*(?:global|constant) \{ i32, i32 \}')
+
+
+def mark_member_pointers(lines):
+    """Rename the plain-named variables this file declares with clang's member-pointer type
+    ({ i32, i32 }; an aggregate in C or C++ is a named struct, never this literal). Class
+    statics are left alone: their Itanium names are already apart from the flat ones.
+    Returns how many were renamed."""
+    names = set()
+    for ln in lines:
+        if ln.startswith("@"):
+            m = PMF_DECL.match(ln)
+            if m:
+                names.add(m.group(1))
+    if not names:
+        return 0
+    use = re.compile(r'@(' + "|".join(re.escape(n) for n in sorted(names, key=len, reverse=True)) + r')(?![-A-Za-z$._0-9])')
+    for i, ln in enumerate(lines):
+        if "@" in ln:
+            lines[i] = use.sub(lambda m: "@" + PMF_PREFIX + m.group(1), ln)
+    return len(names)
+
+
+TRAP_DTOR = re.compile(r'^define .*?ptr (@_ZN[\w$.]+D)1Ev\(ptr [^)]*(?:\([^)]*\)[^)]*)*%0\)')
+
+
+def revive_abstract_dtors(lines):
+    """Point D1 at D2 where clang compiled D1 to a trap. Returns how many."""
+    n = 0
+    i = 0
+    need = []
+    while i < len(lines):
+        m = TRAP_DTOR.match(lines[i])
+        if m:
+            end = i
+            while lines[end] != "}":
+                end += 1
+            body = lines[i + 1:end]
+            if any("call void @llvm.trap()" in b for b in body) and not any(b.lstrip().startswith("ret ") for b in body):
+                d2 = m.group(1) + "2Ev"
+                lines[i + 1:end] = ["  %r = call ptr " + d2 + "(ptr %0)", "  ret ptr %r"]
+                need.append(d2)
+                n += 1
+        i += 1
+    if need:
+        known = {d["name"] for d in map(parse_fn, (ln for ln in lines if ln.startswith(("declare ", "define ")))) if d}
+        lines += ["declare ptr %s(ptr)" % d2 for d2 in sorted(set(need)) if d2 not in known]
+    return n
+
+
+def fix_module(text, init_seg=None, warn=None):
     """Returns (text, n_weak, n_adapted_calls, n_adapters). init_seg: the file's
-    `#pragma init_seg` argument (a section name, or compiler/lib/user), if any."""
+    `#pragma init_seg` argument (a section name, or compiler/lib/user), if any.
+    warn: called with a message for anything a person should look at."""
     lines = text.split("\n")
+    n_marked = drop_edx(lines, warn)
+    n_marked += revive_abstract_dtors(lines)
     decls = {}
     n_weak = 0
     for i, ln in enumerate(lines):
@@ -539,51 +928,18 @@ def fix_module(text, init_seg=None):
             d = parse_fn(ln)
             if d:
                 decls[d["name"]] = d
+    n_marked += widen_declarations(lines, decls)
+    n_marked += mark_member_pointers(lines)
     adapters = {}
     defs = []
     n_calls = 0
     for i, ln in enumerate(lines):
-        if "call " not in ln or "@" not in ln:
+        c = parse_call(ln)
+        if c is None:
             continue
-        m = CALL_LINE.match(ln)
-        if not m:
-            continue
-        rest = m.group(3)
-        cm = CALLEE_RE.search(rest)
-        if not cm:
-            continue
-        name = cm.group(1)
-        if name.startswith(("@llvm.", '@"llvm.')):
-            continue
-        pre = rest[:cm.start()]
-        if pre.count("(") != pre.count(")"):      # not the callee: an indirect call's argument
-            continue
+        m, rest, cm, name, ptoks, cret, cargs = c
         decl = decls.get(name)
         if decl is None or decl["varargs"]:
-            continue
-        ptoks = split_top(pre, None)
-        if ptoks and ptoks[-1].startswith("("):
-            if "..." in ptoks[-1]:
-                continue
-            cret = last_type(ptoks[:-1])
-        else:
-            cret = last_type(ptoks)
-        if cret is None:
-            continue
-        end = group_end(rest, cm.end() - 1)
-        if end < 0:
-            continue
-        cargs = []
-        ok = True
-        for a in split_top(rest[cm.end():end - 1], ","):
-            toks = split_top(a.strip(), None)
-            if not toks:
-                continue
-            if toks[0] == "metadata":
-                ok = False
-                break
-            cargs.append((toks[0], [t for t in toks[1:-1] if KEEP_PARAM_ATTR.match(t)]))
-        if not ok:
             continue
         if cret == decl["ret"] and [c[0] for c in cargs] == [p[0] for p in decl["params"]]:
             continue
@@ -606,9 +962,10 @@ def fix_module(text, init_seg=None):
         n_calls += 1
     n_weak += apply_init_seg(lines, init_seg)
     n_weak += unalign_large_arrays(lines)
+    n_weak += guards_with_objects(lines)
     n_weak += order_ds_sections(lines)
     n_weak += pad_overlay_sections(lines)
-    out = "\n".join(lines)
     if defs:
-        out += "\n" + "\n".join(defs)
-    return out, n_weak, n_calls, len(defs)
+        lines += "\n".join(defs).split("\n")
+    n_weak += relax_small_ints(lines) + n_marked
+    return "\n".join(lines), n_weak, n_calls, len(defs)

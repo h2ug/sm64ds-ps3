@@ -15,7 +15,7 @@ diff --git a/src/game/stages/d_scene.cpp b/src/game/stages/d_scene.cpp
  dFdColor_c gSceneColorFader;
 +#endif
  dFdBrightness_c gSoftResetBrightnessFader;
-+#if defined(_MSC_VER)
++#if defined(_MSC_VER) && !defined(PORT_PLATFORM_WASM)
 +/* host: port/unmatched/Fader_HostAbi.h (force-included into this TU) spells the
 +   ROM's dFader_c destructor pair as two plain virtuals, slots 0 and 1, so the
 +   rest keep their ROM numbers. Constructing gSoftResetBrightnessFader above

@@ -299,7 +299,13 @@ struct HalFaderWipe {
         for (int i = 0; i < 0x50; ++i) model[i] = 0;
     }
 
+#if defined(PORT_PLATFORM_WASM)
+    /* PORT_PLATFORM_WASM (port/wasm): clang spends TWO slots on a virtual destructor,
+       which would put everything below one slot late. A plain virtual takes one. */
+    virtual void DtorComplete() {}                   /* 0x00  ROM D1 */
+#else
     virtual ~HalFaderWipe() {}                       /* 0x00  ROM D1 */
+#endif
     /* 0x04  ROM D0.  WAS AN EMPTY STUB and the slot table above still says
        what it says: "nobody on host".  It is the ROM's body now (lane SEAT2),
        and that changes nothing about what runs, because no dispatch site in
