@@ -700,3 +700,8 @@ void w2c_port_fatal(P *p, u32 why)
     mem_cstr(why, buf, sizeof buf);
     host_fatal("module: %s", buf);
 }
+
+/* This host lets the game draw its own 3D: the reference the PS3's picture is compared with. */
+u32 w2c_port_gpu_ready(struct w2c_port *p) { (void)p; return 0; }
+u32 w2c_port_gpu_draw(struct w2c_port *p, u32 f) { (void)p; (void)f; return 0; }
+void w2c_port_gpu_read(struct w2c_port *p, u32 fb, u32 cover) { (void)p; (void)fb; (void)cover; }

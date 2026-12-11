@@ -34,12 +34,11 @@ typedef struct w2c_port P;
 enum { WM_CLOSE = 0x0010 };
 
 /* --------------------------------------------------------------------- picture */
-#define CB_SIZE 0x80000       /* commands for the graphics chip */
-#define HOST_SIZE 0x100000    /* main memory it can read; whole megabytes */
+#define CB_SIZE 0x10000       /* commands for the graphics chip: what the system's start-up takes */
+#define RING_SIZE 0x200000    /* and ours, see ps3_room */
+#define HOST_SIZE 0x300000    /* main memory it can read; whole megabytes */
 #define PIC_W 2048            /* the largest picture it scales in one go */
 #define PIC_H 1024
-
-extern s32 rsxContextCallback(gcmContextData *context, u32 count);
 
 static gcmContextData *g_ctx;
 static u32 g_sw, g_sh;                 /* the screen */
@@ -54,6 +53,27 @@ static struct {
     double waited, longest, t0;
 } g_out;
 
+static void go_on_at(u32 *next)
+{
+    u32 at;
+    rsxAddressToOffset(next, &at);
+    *g_ctx->current = 0x20000000u | at;   /* jump */
+    __sync_synchronize();
+    g_ctx->current = next;
+    gcmGetControlRegister()->put = at;
+}
+
+/* Room for n words of commands in one piece. The library would wait in the middle of a picture
+   for the chip to leave the next 32 KB, and did not always come back. This buffer holds several
+   pictures, and the program never gets more than two ahead of the chip (flip_wait,
+   w2c_port_gpu_read), so what is at its start has been done when its end is reached. */
+int ps3_room(u32 n)
+{
+    if (n > RING_SIZE / 4 / 3) return 0;
+    if (g_ctx->current + n + 4 > g_ctx->end) go_on_at(g_ctx->begin);
+    return 1;
+}
+
 static double now_ms(void) { return (double)host_clock_ns(0) / 1e6; }
 
 void ps3_video_open(void)
@@ -67,6 +87,10 @@ void ps3_video_open(void)
         g_ctx = NULL;
         host_fatal("the graphics chip does not start");
     }
+    u32 *ring = (u32 *)io + (HOST_SIZE - RING_SIZE) / 4;
+    go_on_at(ring);
+    g_ctx->begin = ring;
+    g_ctx->end = ring + RING_SIZE / 4;
     memset(&st, 0, sizeof st);
     videoGetState(0, 0, &st);
     if (videoGetResolution(st.displayMode.resolution, &res)) {
@@ -99,6 +123,8 @@ void ps3_video_open(void)
              g_win_w == 960 ? "4:3" : "16:9", g_win_w, g_win_h);
 }
 
+struct _gcmCtxData *ps3_rsx(void) { return g_ctx; }
+
 /* Until the last picture is on the screen, its buffer, the chip's commands and g_pic are in
    use. Returns the milliseconds that took. */
 static double flip_wait(void)
@@ -118,11 +144,12 @@ static void flip(void)
 {
     /* gcmSetFlip takes for granted that everything before it was handed over, and that its
        own commands fit before the buffer's end */
-    if (g_ctx->current + 64 >= g_ctx->end) rsxContextCallback(g_ctx, 64);
+    ps3_room(256);
     rsxFlushBuffer(g_ctx);
     gcmSetFlip(g_ctx, (u8)g_back);
     rsxFlushBuffer(g_ctx);
-    gcmSetWaitFlip(g_ctx);
+    /* no gcmSetWaitFlip: the chip goes on with the next 3D picture (rsx_gx.c), which touches
+       neither screen buffer; the next present waits for this swap (flip_wait) */
     g_flipping = 1;
     g_back ^= 1;
 }
@@ -204,6 +231,7 @@ u32 w2c_port_present(P *p, u32 src, u32 sw, u32 sh, u32 stride_u, u32 dx, u32 dy
         aid = aid_present(NULL, (int)sw, (int)sh, 0);
     }
     double waited = flip_wait();
+    ps3_room(512);
     u32 pitch = (sw * 4 + 63) & ~63u;
     for (u32 y = 0; y < sh; ++y) {
         int64_t row = (int64_t)src + (int64_t)y * stride;   /* stride < 0: bottom-up rows */

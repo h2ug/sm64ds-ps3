@@ -183,6 +183,10 @@ static void fibers_report(void);
 void host_exit(int code)
 {
     fibers_report();
+    rsx_gx_report();
+    u32 left;
+    ps3_memory(NULL, &left);
+    host_log("[ps3] memory: the program's data and heap came to %u MB; %u MB are free\n", (unsigned)ps3_heap_mb(), (unsigned)(left >> 20));
     host_log("[ps3] the program ends (%d)\n", code);
     leave(code);
 }
@@ -201,7 +205,7 @@ static inline void module_registers(u32 sp)
  * (the C code wasm2c made runs on it) and keeps its own wasm __stack_pointer (its shadow
  * stack, which the module allocated). fiber.S does the switch. */
 #define MAX_FIBERS 16
-#define FIBER_NATIVE_STACK (1u << 20)
+#define FIBER_NATIVE_STACK (256u << 10)   /* the most ever used is 29 KB; switches check it */
 #define PAINT 0x5AFE57AC5AFE57ACull   /* unused stack, to see how much was ever needed */
 
 extern void fiber_swap(u64 *from, u64 to);

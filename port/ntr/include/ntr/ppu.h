@@ -76,9 +76,16 @@ constexpr int SCREEN_H = 384;
    (no untouched pages). At 2736x1536 the picture buffers alone took 64 MB at start-up
    and up to 112 MB in use, and a game of three levels ran out of memory. Its renderer
    is the processor one, so RenderScale stops at 4 (hal/host_settings.cpp) and the tier
-   is the 1368x768 it was before RESSCALE1. */
+   is the 1368x768 it was before RESSCALE1.
+   PORT_WASM_SMALL_TIER is the PS3's (port_wasm.cmake): RenderScale stops at 2 there, and
+   every one of the ten or so buffers of this size is a quarter of it. */
+#if defined(PORT_WASM_SMALL_TIER)
+constexpr int SCREEN_W = 684;
+constexpr int SCREEN_H = 384;
+#else
 constexpr int SCREEN_W = 1368;
 constexpr int SCREEN_H = 768;
+#endif
 #else
 constexpr int SCREEN_W = 2736;
 constexpr int SCREEN_H = 1536;

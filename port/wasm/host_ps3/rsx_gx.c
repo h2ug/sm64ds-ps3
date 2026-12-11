@@ -1,0 +1,671 @@
+/* port/wasm/host_ps3/rsx_gx.c -- the game's 3D picture, drawn by the console's graphics chip.
+ *
+ * The module hands over its triangle list (port_host.h, gpu_draw; wasm/host/gpu_host.cpp). The
+ * rules are those of ntr/gx.cpp gx_render, the arrangement is that of hal/gpu_raster.cpp: an
+ * opaque pass, then the translucent and shadow polygons in the order the game sent them. The
+ * picture is drawn into the chip's own memory, copied to main memory, and from there its
+ * covered pixels go into the module's framebuffer, over which the game then puts its 2D.
+ *
+ * ALPHA of the target says where the 3D drew anything (0: nowhere). THE STENCIL, 8 bits:
+ *   bit 7      the shadow mask
+ *   bits 0-6   0x40 | polygon ID where a translucent polygon drew last, which then may not draw
+ *              there again; the bare ID of the opaque polygon otherwise (only kept up in a
+ *              picture with shadows, which must not fall on the polygon that casts them)
+ * D3D has the opaque ID in a target of its own and so still knows it under a translucent
+ * pixel. Here a shadow can fall on its own caster where something translucent is in between.
+ *
+ * DEPTH: a W picture stores 1 / (256 w), nearer is larger, in the 24-bit float format, which
+ * keeps far things apart; a Z picture stores z in fixed point. */
+#include <altivec.h>
+#include <malloc.h>
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <ppu-asm.h>
+#include <ppu-lv2.h>
+#include <rsx/rsx.h>
+#include <sys/systime.h>
+
+#include "host.h"
+#include "ps3.h"
+#include "rsx_shaders.h"   /* build.py: gx.vcg and gx.fcg */
+
+#define MAX_W 1376
+#define MAX_H 768
+#define VERTS 49152                /* 16,384 triangles */
+#define LABEL 200
+#define WDEPTH (1.0f / 256.0f)
+#define TEX_MAX 2048               /* a power of two */
+
+/* GxTriangle and GxVertex (gpu_host.cpp checks these) */
+enum { VERTEX = 56, TRI = 204, T_TEX = 168, T_TW = 172, T_TH = 176, T_SCALE = 180, T_ID = 184, T_CULL = 188, T_ALPHA,
+       T_WRAP, T_TL, T_MODE, T_POLYID, T_EQ, T_FOG, T_DTL };
+
+typedef struct { float x, y, z, w, u, v; u8 r, g, b, a; u32 pad; } Vert;   /* 32 bytes */
+typedef struct { u32 id, off, w, h; void *mem; } Tex;
+typedef struct {
+    u32 tris, count, fb, cover;
+    s32 stride, w, h, clip[4], wdepth;
+    u32 clear;
+    s32 filter;
+    u32 gen;
+    s32 toon;
+    u32 toon_rgb, toon_blend;
+    s32 fog;
+    u32 fog_wscale;
+    s32 fog_shift;
+    u32 fog_offset, fog_rgb[3], fog_tab, retired;
+    s32 nretired;
+} Frame;
+
+enum { P_OPAQUE, P_TL, P_TLOP, P_SHADOW };
+typedef struct {
+    const rsxFragmentProgram *fp;
+    u32 off;
+    const rsxProgramConst *fogp, *fogc;
+    u32 seen;                      /* the picture its constants were set for */
+} Prog;
+
+static gcmContextData *c;
+static int g_state;                /* 0 not tried, 1 ready, -1 no */
+static u32 g_col_at, g_zs_at, g_pitch = MAX_W * 4;
+static Vert *g_vtx;
+static u32 g_vtx_at;
+static u32 *g_back;                /* the finished picture, in main memory */
+static u32 g_back_at;
+static u32 *g_tables, g_tables_at; /* 32 toon entries, 64 fog entries, 1 white texel */
+static Prog g_prog[4][5][2];       /* pass; no toon, toon, smooth toon, highlight, smooth highlight; fog */
+static void *g_vp_code;
+static Tex g_tex[TEX_MAX];
+static u32 g_ntex, g_gen, g_tex_bytes;
+static u32 g_label, g_frame;
+static s32 g_w, g_h, g_stride;
+static struct { u32 n, tris, draws, refused, uploads; u64 build, wait, copy; } g_st;
+
+static inline float f32at(u32 a) { float v; memcpy(&v, mem_at(a, 4), 4); return v; }
+static inline float bits(u32 u) { float v; memcpy(&v, &u, 4); return v; }
+
+/* --------------------------------------------------------------------- start */
+static int prog_load(Prog *p, const u8 *obj)
+{
+    void *code;
+    u32 size;
+    p->fp = (const rsxFragmentProgram *)obj;
+    rsxFragmentProgramGetUCode(p->fp, &code, &size);
+    void *mem = rsxMemalign(64, size);
+    if (!mem) return 0;
+    memcpy(mem, code, size);
+    rsxAddressToOffset(mem, &p->off);
+    p->fogp = rsxFragmentProgramGetConst(p->fp, "fogp");
+    p->fogc = rsxFragmentProgramGetConst(p->fp, "fogc");
+    return 1;
+}
+
+static int start(void)
+{
+    const char *e = getenv("SM64_HOST_GPU");
+    if (e && !atoi(e)) return 0;
+    u32 size;
+    c = ps3_rsx();
+    if (!c) return 0;
+    void *col = rsxMemalign(128, g_pitch * MAX_H), *zs = rsxMemalign(128, g_pitch * MAX_H);
+    g_tables = rsxMemalign(128, 1024);
+    u32 io = (VERTS * sizeof(Vert) + g_pitch * MAX_H + 0xfffff) & ~0xfffffu;
+    u8 *mem = memalign(0x100000, io);
+    u32 io_at;
+    if (!col || !zs || !g_tables || !mem || gcmMapMainMemory(mem, io, &io_at)) return 0;
+    rsxAddressToOffset(col, &g_col_at);
+    rsxAddressToOffset(zs, &g_zs_at);
+    rsxAddressToOffset(g_tables, &g_tables_at);
+    g_vtx = (Vert *)mem;
+    g_vtx_at = io_at;
+    g_back = (u32 *)(mem + VERTS * sizeof(Vert));
+    g_back_at = io_at + VERTS * sizeof(Vert);
+    rsxVertexProgramGetUCode((const rsxVertexProgram *)gx_vpo, &g_vp_code, &size);
+    for (int p = 0; p < 4; ++p)
+        for (int t = 0; t < 5; ++t)
+            for (int f = 0; f < 2; ++f)
+                if (!prog_load(&g_prog[p][t][f], gx_fpo[p][t][f])) return 0;
+    *(vu32 *)gcmGetLabelAddress(LABEL) = 0;
+    host_log("[rsx] the graphics chip draws the 3D picture\n");
+    return 1;
+}
+
+/* ------------------------------------------------------------------- textures */
+static Tex *tex_slot(u32 id)
+{
+    u32 i = id * 2654435761u >> 21;
+    while (g_tex[i].id && g_tex[i].id != id) i = (i + 1) & (TEX_MAX - 1);
+    return &g_tex[i];
+}
+
+static void tex_free(Tex *t)
+{
+    rsxFree(t->mem);
+    g_tex_bytes -= t->w * t->h * 4;
+    --g_ntex;
+    memset(t, 0, sizeof *t);
+}
+
+static void tex_forget(u32 id)
+{
+    Tex *t = tex_slot(id);
+    if (!t->id) return;
+    tex_free(t);
+    /* whoever was pushed past this place by it moves up */
+    for (u32 i = (u32)(t - g_tex + 1) & (TEX_MAX - 1); g_tex[i].id; i = (i + 1) & (TEX_MAX - 1)) {
+        Tex m = g_tex[i];
+        memset(&g_tex[i], 0, sizeof m);
+        *tex_slot(m.id) = m;
+    }
+}
+
+static void tex_forget_all(void)
+{
+    for (u32 i = 0; i < TEX_MAX; ++i)
+        if (g_tex[i].id) tex_free(&g_tex[i]);
+}
+
+static inline int pow2(u32 n) { return (n & (n - 1)) == 0; }
+
+/* The chip is fastest with texels in Z order: the low bits of x and y alternate, x first, and
+   what the longer side has more goes on top. */
+static Tex *tex_get(u32 id, u32 at, u32 w, u32 h)
+{
+    Tex *t = tex_slot(id);
+    if (t->id) return t;
+    if (g_ntex > TEX_MAX * 3 / 4 || w > 4096 || h > 4096 || !mem_ok(at, 4ull * w * h)) return NULL;
+    u32 *mem = rsxMemalign(128, w * h * 4);
+    if (!mem) return NULL;
+    const u32 *s = (const u32 *)(const void *)mem_at(at, 4);
+    if (pow2(w) && pow2(h)) {
+        u32 *tmp = malloc(w * h * 4);
+        if (!tmp) { rsxFree(mem); return NULL; }
+        u32 mx = 0, my = 0, bit = 1;
+        for (u32 k = 1; k < w || k < h; k <<= 1) {
+            if (k < w) { mx |= bit; bit <<= 1; }
+            if (k < h) { my |= bit; bit <<= 1; }
+        }
+        for (u32 y = 0, zy = 0; y < h; ++y, zy = (zy - my) & my)
+            for (u32 x = 0, zx = 0; x < w; ++x, zx = (zx - mx) & mx) tmp[zx | zy] = *s--;
+        memcpy(mem, tmp, w * h * 4);
+        free(tmp);
+    } else {
+        for (u32 i = 0; i < w * h; ++i) mem[i] = *s--;
+    }
+    t->id = id;
+    t->w = w;
+    t->h = h;
+    t->mem = mem;
+    rsxAddressToOffset(mem, &t->off);
+    ++g_ntex;
+    g_tex_bytes += w * h * 4;
+    ++g_st.uploads;
+    return t;
+}
+
+static void tex_bind(u8 unit, u32 off, u32 w, u32 h, int swizzled, u8 ws, u8 wt, u8 filter)
+{
+    gcmTexture t;
+    memset(&t, 0, sizeof t);
+    t.format = GCM_TEXTURE_FORMAT_A8R8G8B8 | (swizzled ? 0 : GCM_TEXTURE_FORMAT_LIN);
+    t.mipmap = 1;
+    t.dimension = GCM_TEXTURE_DIMS_2D;
+    t.cubemap = GCM_FALSE;
+    t.remap = (GCM_TEXTURE_REMAP_TYPE_REMAP << GCM_TEXTURE_REMAP_TYPE_B_SHIFT) |
+              (GCM_TEXTURE_REMAP_TYPE_REMAP << GCM_TEXTURE_REMAP_TYPE_G_SHIFT) |
+              (GCM_TEXTURE_REMAP_TYPE_REMAP << GCM_TEXTURE_REMAP_TYPE_R_SHIFT) |
+              (GCM_TEXTURE_REMAP_TYPE_REMAP << GCM_TEXTURE_REMAP_TYPE_A_SHIFT) |
+              (GCM_TEXTURE_REMAP_COLOR_B << GCM_TEXTURE_REMAP_COLOR_B_SHIFT) |
+              (GCM_TEXTURE_REMAP_COLOR_G << GCM_TEXTURE_REMAP_COLOR_G_SHIFT) |
+              (GCM_TEXTURE_REMAP_COLOR_R << GCM_TEXTURE_REMAP_COLOR_R_SHIFT) |
+              (GCM_TEXTURE_REMAP_COLOR_A << GCM_TEXTURE_REMAP_COLOR_A_SHIFT);
+    t.width = (u16)w;
+    t.height = (u16)h;
+    t.depth = 1;
+    t.location = GCM_LOCATION_RSX;
+    t.pitch = swizzled ? 0 : w * 4;
+    t.offset = off;
+    rsxLoadTexture(c, unit, &t);
+    rsxTextureControl(c, unit, GCM_TRUE, 0, 0, GCM_TEXTURE_MAX_ANISO_1);
+    rsxTextureFilter(c, unit, 0, filter, filter, GCM_TEXTURE_CONVOLUTION_QUINCUNX);
+    rsxTextureWrapMode(c, unit, ws, wt, GCM_TEXTURE_CLAMP_TO_EDGE, 0, GCM_TEXTURE_ZFUNC_LESS, 0);
+}
+
+/* -------------------------------------------------------------------- picture */
+static void tables_set(const Frame *f)
+{
+    /* the last picture is finished: nothing reads them now */
+    g_tables[96] = 0xFFFFFFFFu;
+    if (f->toon)
+        for (u32 i = 0; i < 32; ++i) {
+            u32 k = f->toon_rgb + 12 * i;
+            u32 on = f->toon_blend && f32at(f->toon_blend + 4 * i) > 0.5f;
+            g_tables[i] = (on ? 0xFF000000u : 0) | (u32)(f32at(k) + 0.5f) << 16 | (u32)(f32at(k + 4) + 0.5f) << 8 |
+                          (u32)(f32at(k + 8) + 0.5f);
+        }
+    if (f->fog)
+        for (u32 i = 0; i < 33; ++i)
+            g_tables[32 + i] = 0xFF000000u | ld32(f->fog_tab + 4 * i) << 16 | ld32(f->fog_tab + 4 * i + 4) << 8;
+}
+
+static void prog_use(const Frame *f, Prog *p)
+{
+    if (p->fogp && p->seen != g_frame) {
+        float a[4] = {(float)(1u << f->fog_shift), (float)f->fog_offset, bits(f->fog_wscale), 0};
+        float b[4] = {bits(f->fog_rgb[0]), bits(f->fog_rgb[1]), bits(f->fog_rgb[2]), 0};
+        rsxSetFragmentProgramParameter(c, p->fp, p->fogp, a, p->off, GCM_LOCATION_RSX);
+        rsxSetFragmentProgramParameter(c, p->fp, p->fogc, b, p->off, GCM_LOCATION_RSX);
+        p->seen = g_frame;
+    }
+    rsxLoadFragmentProgramLocation(c, p->fp, p->off, GCM_LOCATION_RSX);
+}
+
+static void target_set(const Frame *f)
+{
+    gcmSurface s;
+    memset(&s, 0, sizeof s);
+    s.colorFormat = GCM_SURFACE_A8R8G8B8;
+    s.colorTarget = GCM_SURFACE_TARGET_0;
+    for (int i = 0; i < 4; ++i) {
+        s.colorLocation[i] = GCM_LOCATION_RSX;
+        s.colorPitch[i] = i ? 64 : g_pitch;
+    }
+    s.colorOffset[0] = g_col_at;
+    s.depthFormat = GCM_SURFACE_ZETA_Z24S8;
+    s.depthLocation = GCM_LOCATION_RSX;
+    s.depthOffset = g_zs_at;
+    s.depthPitch = g_pitch;
+    s.type = GCM_SURFACE_TYPE_LINEAR;
+    s.antiAlias = GCM_SURFACE_CENTER_1;
+    s.width = (u16)f->w;
+    s.height = (u16)f->h;
+    rsxSetSurface(c, &s);
+    rsxSetDepthFormat(c, f->wdepth ? GCM_DEPTH_FORMAT_FLOAT : GCM_DEPTH_FORMAT_FIXED);
+
+    float w = (float)f->w, h = (float)f->h;
+    float scale[4] = {w * 0.5f, h * -0.5f, 1, 0}, offset[4] = {w * 0.5f, h * 0.5f, 0, 0};
+    rsxSetViewport(c, 0, 0, (u16)f->w, (u16)f->h, 0, 1, scale, offset);
+    for (u8 i = 0; i < 8; ++i) rsxSetViewportClip(c, i, (u16)f->w, (u16)f->h);
+    rsxSetScissor(c, 0, 0, (u16)f->w, (u16)f->h);
+    rsxSetZMinMaxControl(c, GCM_FALSE, GCM_TRUE, GCM_FALSE);
+    rsxSetUserClipPlaneControl(c, GCM_USER_CLIP_PLANE_DISABLE, GCM_USER_CLIP_PLANE_DISABLE, GCM_USER_CLIP_PLANE_DISABLE,
+                               GCM_USER_CLIP_PLANE_DISABLE, GCM_USER_CLIP_PLANE_DISABLE, GCM_USER_CLIP_PLANE_DISABLE);
+    rsxSetShadeModel(c, GCM_SHADE_MODEL_SMOOTH);
+    rsxSetCullFaceEnable(c, GCM_FALSE);
+    rsxSetAlphaTestEnable(c, GCM_FALSE);
+    rsxSetLogicOpEnable(c, GCM_FALSE);
+    rsxSetColorMaskMrt(c, 0);
+    rsxSetBlendFunc(c, GCM_SRC_ALPHA, GCM_ONE_MINUS_SRC_ALPHA, GCM_ONE, GCM_ONE);
+    rsxSetBlendEquation(c, GCM_FUNC_ADD, GCM_FUNC_ADD);
+
+    rsxSetColorMask(c, GCM_COLOR_MASK_R | GCM_COLOR_MASK_G | GCM_COLOR_MASK_B | GCM_COLOR_MASK_A);
+    rsxSetDepthWriteEnable(c, GCM_TRUE);
+    rsxSetStencilMask(c, 0xFF);
+    rsxSetClearColor(c, f->clear & 0xFFFFFF);
+    rsxSetClearDepthStencil(c, f->wdepth ? 0 : 0xFFFFFF00u);
+    rsxClearSurface(c, GCM_CLEAR_M);
+    rsxSetScissor(c, (u16)f->clip[0], (u16)f->clip[1], (u16)(f->clip[2] - f->clip[0]), (u16)(f->clip[3] - f->clip[1]));
+    rsxSetDepthTestEnable(c, GCM_TRUE);
+
+    rsxInvalidateVertexCache(c);
+    rsxInvalidateTextureCache(c, GCM_INVALIDATE_TEXTURE);
+    rsxLoadVertexProgram(c, (const rsxVertexProgram *)gx_vpo, g_vp_code);
+    rsxBindVertexArrayAttrib(c, GCM_VERTEX_ATTRIB_POS, 0, g_vtx_at, sizeof(Vert), 4, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_CELL);
+    rsxBindVertexArrayAttrib(c, GCM_VERTEX_ATTRIB_TEX0, 0, g_vtx_at + 16, sizeof(Vert), 2, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_CELL);
+    rsxBindVertexArrayAttrib(c, GCM_VERTEX_ATTRIB_COLOR0, 0, g_vtx_at + 24, sizeof(Vert), 4, GCM_VERTEX_DATA_TYPE_U8, GCM_LOCATION_CELL);
+    tex_bind(1, g_tables_at, 32, 1, 0, GCM_TEXTURE_CLAMP_TO_EDGE, GCM_TEXTURE_CLAMP_TO_EDGE, GCM_TEXTURE_NEAREST);
+    tex_bind(2, g_tables_at + 128, 64, 1, 0, GCM_TEXTURE_CLAMP_TO_EDGE, GCM_TEXTURE_CLAMP_TO_EDGE, GCM_TEXTURE_NEAREST);
+}
+
+static void stencil(u32 func, u32 ref, u32 read, u32 write, u32 fail, u32 zfail, u32 pass)
+{
+    rsxSetStencilTestEnable(c, GCM_TRUE);
+    rsxSetStencilFunc(c, func, ref, read);
+    rsxSetStencilOp(c, fail, zfail, pass);
+    rsxSetStencilMask(c, write);
+}
+
+/* the tolerance of the "equal" depth test: hal/gpu_raster.cpp, eq_w_step */
+static float w_step(u32 t)
+{
+    float m = 0;
+    for (u32 k = 0; k < 3; ++k) {
+        float w = fabsf(f32at(t + VERTEX * k + 12));
+        if (w > m) m = w;
+    }
+    float raw = m * 4096.0f;
+    u32 r = raw >= 4294967040.0f ? 0xFFFFFFFFu : (u32)raw, size = 0;
+    while (size < 32 && r >> size) size += 4;
+    return (float)(1u << (size > 16 ? size - 16 : 0)) * (1.0f / 4096.0f);
+}
+
+typedef struct { u8 kind, prog, fog, eq, dw, pid, wrap; u32 tex, first, count; const Tex *t; } Draw;
+enum { K_OPAQUE, K_TL, K_TLOP, K_MASK, K_SHADOW, K_CLEAR };   /* K_TL: no pixel can be opaque; K_TLOP: some can */
+
+static void tri_put(const Frame *f, u32 t, Vert *o, const Tex *x, int eq, int mask)
+{
+    float iw = 2.0f / (float)f->w, ih = 2.0f / (float)f->h;
+    float tu = 0, tv = 0, q = eq && f->wdepth ? 255.0f * w_step(t) : 0;
+    u8 pa = ld8(t + T_ALPHA);
+    if (pa == 0 || pa > 31) pa = 31;
+    if (x) {
+        u8 s = ld8(t + T_SCALE);
+        tu = (float)(s ? s : 1) / (float)x->w;
+        tv = (float)(s ? s : 1) / (float)x->h;
+    }
+    for (u32 k = 0; k < 3; ++k, ++o, t += VERTEX) {
+        /* the record lies backwards: word i is p[-i] */
+        const float *p = (const float *)(const void *)mem_at(t, 4);
+        float w = p[-3];
+        u32 col = ((const u32 *)p)[-6];
+        o->x = (p[0] * iw - 1.0f) * w;
+        o->y = (1.0f - p[-1] * ih) * w;
+        o->z = f->wdepth ? (eq ? WDEPTH * (1.0f + q / w) : WDEPTH) : (p[-2] * 0.5f - (eq ? 512.0f / 16777216.0f : 0)) * w;
+        o->w = w;
+        o->u = p[-4] * tu;
+        o->v = p[-5] * tv;
+        o->r = (u8)(col >> 16);
+        o->g = (u8)(col >> 8);
+        o->b = (u8)col;
+        o->a = pa;
+    }
+    (void)mask;
+}
+
+static u8 wrap_of(int rep, int flip) { return rep ? flip ? GCM_TEXTURE_MIRRORED_REPEAT : GCM_TEXTURE_REPEAT : GCM_TEXTURE_CLAMP_TO_EDGE; }
+
+static void tex_of(const Draw *d)
+{
+    if (d->t)
+        tex_bind(0, d->t->off, d->t->w, d->t->h, pow2(d->t->w) && pow2(d->t->h), wrap_of(d->wrap & 1, d->wrap & 4),
+                 wrap_of(d->wrap & 2, d->wrap & 8), GCM_TEXTURE_NEAREST);
+    else
+        tex_bind(0, g_tables_at + 96 * 4, 1, 1, 0, GCM_TEXTURE_CLAMP_TO_EDGE, GCM_TEXTURE_CLAMP_TO_EDGE, GCM_TEXTURE_NEAREST);
+}
+
+#define ALL_COLOURS (GCM_COLOR_MASK_R | GCM_COLOR_MASK_G | GCM_COLOR_MASK_B | GCM_COLOR_MASK_A)
+
+static void draw_run(const Frame *f, const Draw *d, int shadows)
+{
+    u32 nearer = f->wdepth ? d->eq ? GCM_GEQUAL : GCM_GREATER : d->eq ? GCM_LEQUAL : GCM_LESS;
+    Prog *p = g_prog[0][d->prog] + d->fog;
+    rsxSetDepthFunc(c, nearer);
+    switch (d->kind) {
+    case K_OPAQUE:
+        tex_of(d);
+        prog_use(f, p);
+        if (shadows) stencil(GCM_ALWAYS, d->pid, 0xFF, 0x7F, GCM_KEEP, GCM_KEEP, GCM_REPLACE);
+        rsxDrawVertexArray(c, GCM_TYPE_TRIANGLES, d->first, d->count);
+        break;
+    case K_TL:
+    case K_TLOP:
+        tex_of(d);
+        prog_use(f, g_prog[P_TL][d->prog] + d->fog);
+        rsxSetBlendEnable(c, GCM_TRUE);
+        rsxSetDepthWriteEnable(c, d->dw);
+        stencil(GCM_NOTEQUAL, 0x40 | d->pid, 0x7F, 0x7F, GCM_KEEP, GCM_KEEP, GCM_REPLACE);
+        rsxDrawVertexArray(c, GCM_TYPE_TRIANGLES, d->first, d->count);
+        if (d->kind == K_TLOP) {
+            prog_use(f, g_prog[P_TLOP][d->prog] + d->fog);
+            rsxSetBlendEnable(c, GCM_FALSE);
+            rsxSetDepthWriteEnable(c, GCM_TRUE);
+            stencil(GCM_ALWAYS, d->pid, 0xFF, 0x7F, GCM_KEEP, GCM_KEEP, GCM_REPLACE);
+            rsxDrawVertexArray(c, GCM_TYPE_TRIANGLES, d->first, d->count);
+        }
+        break;
+    case K_MASK:
+        tex_of(d);
+        prog_use(f, p);
+        rsxSetColorMask(c, 0);
+        rsxSetDepthWriteEnable(c, GCM_FALSE);
+        stencil(GCM_ALWAYS, 0x80, 0xFF, 0x80, GCM_KEEP, GCM_REPLACE, GCM_KEEP);
+        rsxDrawVertexArray(c, GCM_TYPE_TRIANGLES, d->first, d->count);
+        rsxSetColorMask(c, ALL_COLOURS);
+        break;
+    case K_SHADOW:
+        /* first take the mask off the caster itself, then draw where it is left and take it off there */
+        tex_of(d);
+        rsxSetDepthWriteEnable(c, GCM_FALSE);
+        rsxSetColorMask(c, 0);
+        rsxSetDepthFunc(c, GCM_ALWAYS);
+        prog_use(f, p);
+        stencil(GCM_EQUAL, d->pid, 0x7F, 0x80, GCM_KEEP, GCM_ZERO, GCM_ZERO);
+        rsxDrawVertexArray(c, GCM_TYPE_TRIANGLES, d->first, d->count);
+        rsxSetColorMask(c, ALL_COLOURS);
+        rsxSetDepthFunc(c, nearer);
+        prog_use(f, g_prog[P_SHADOW][0]);
+        rsxSetBlendEnable(c, GCM_TRUE);
+        stencil(GCM_EQUAL, 0x80, 0x80, 0x80, GCM_KEEP, GCM_ZERO, GCM_ZERO);
+        rsxDrawVertexArray(c, GCM_TYPE_TRIANGLES, d->first, d->count);
+        break;
+    case K_CLEAR:   /* the mask, everywhere */
+        tex_of(d);
+        prog_use(f, p);
+        rsxSetColorMask(c, 0);
+        rsxSetDepthWriteEnable(c, GCM_FALSE);
+        rsxSetDepthFunc(c, GCM_ALWAYS);
+        stencil(GCM_ALWAYS, 0, 0xFF, 0x80, GCM_ZERO, GCM_ZERO, GCM_ZERO);
+        rsxDrawVertexArray(c, GCM_TYPE_TRIANGLES, d->first, d->count);
+        rsxSetColorMask(c, ALL_COLOURS);
+        break;
+    }
+    ++g_st.draws;
+}
+
+static Draw *g_draw;
+static u32 g_ndraw, g_cdraw;
+
+static Draw *draw_new(void)
+{
+    if (g_ndraw == g_cdraw) {
+        u32 n = g_cdraw ? g_cdraw * 2 : 1024;
+        Draw *d = realloc(g_draw, n * sizeof *d);
+        if (!d) return NULL;
+        g_draw = d;
+        g_cdraw = n;
+    }
+    memset(&g_draw[g_ndraw], 0, sizeof *g_draw);
+    return &g_draw[g_ndraw++];
+}
+
+/* The list as vertices and runs of triangles that are drawn alike; 0 if it can't be drawn here. */
+static int list_make(const Frame *f, int *shadows)
+{
+    u32 n = 0;
+    int was_mask = 0, groups = 0, later = 0;
+    g_ndraw = 0;
+    for (int pass = 0; pass < 2; ++pass) {
+        Draw *d = NULL;
+        if (pass && !later) break;
+        for (u32 i = 0, t = f->tris; i < f->count; ++i, t += TRI) {
+            int tl = ld8(t + T_TL) != 0;
+            int mode = ld8(t + T_MODE), pid = ld8(t + T_POLYID) & 63;
+            if (tl != pass) {
+                later |= tl;
+                if (tl && mode == 3) *shadows = 1;
+                continue;
+            }
+            if (!pass && mode == 3) continue;
+            int mask = mode == 3 && !pid;
+            if (pass) {
+                if (mask && !was_mask && groups++) {
+                    if (n + 3 > VERTS || !(d = draw_new())) return 0;
+                    static const float big[3][2] = {{-1, 1}, {3, 1}, {-1, -3}};
+                    for (int k = 0; k < 3; ++k) {
+                        Vert v = {big[k][0], big[k][1], 0.5f, 1, 0, 0, 0, 0, 0, 31, 0};
+                        g_vtx[n + k] = v;
+                    }
+                    d->kind = K_CLEAR;
+                    d->first = n;
+                    d->count = 3;
+                    n += 3;
+                    d = NULL;
+                }
+                was_mask = mask;
+            }
+            const float *a = (const float *)(const void *)mem_at(t, 4), *b = a - VERTEX / 4, *e = b - VERTEX / 4;
+            float area = (b[0] - a[0]) * (e[-1] - a[-1]) - (b[-1] - a[-1]) * (e[0] - a[0]);
+            int cull = ld8(t + T_CULL);
+            if (fabsf(area) < 1e-6f || !(cull & (area > 0 ? 1 : 2))) continue;
+            u32 tex = mask ? 0 : ld32(t + T_TEX), id = 0;
+            const Tex *x = NULL;
+            if (tex) {
+                u32 w = ld32(t + T_TW), h = ld32(t + T_TH);
+                if ((s32)w > 0 && (s32)h > 0) {
+                    id = ld32(t + T_ID);
+                    x = id ? tex_get(id, tex, w, h) : NULL;
+                    if (!x) return 0;
+                }
+            }
+            u8 alpha = ld8(t + T_ALPHA);
+            u8 kind = !pass ? K_OPAQUE : mode == 3 ? mask ? K_MASK : K_SHADOW : alpha == 0 || alpha >= 31 ? K_TLOP : K_TL;
+            u8 toon = mode == 2 && f->toon ? f->toon == 1 ? 1 : 3 : 0;
+            if (toon && f->toon_blend && f32at(f->toon_blend + 31 * 4) > 0.5f) ++toon;
+            u8 fog = f->fog && kind <= K_TLOP && ld8(t + T_FOG);
+            u8 eq = mode != 3 && ld8(t + T_EQ), dw = kind <= K_TLOP && ld8(t + T_DTL), wrap = x ? ld8(t + T_WRAP) : 0;
+            u8 p = kind == K_OPAQUE && !*shadows && !later ? 0 : (u8)pid;
+            if (!d || d->kind != kind || d->prog != toon || d->fog != fog || d->eq != eq || d->dw != dw || d->pid != p ||
+                d->wrap != wrap || d->t != x) {
+                if (!(d = draw_new())) return 0;
+                d->kind = kind; d->prog = toon; d->fog = fog; d->eq = eq; d->dw = dw; d->pid = p; d->wrap = wrap;
+                d->t = x;
+                d->first = n;
+            }
+            if (n + 3 > VERTS) return 0;
+            tri_put(f, t, &g_vtx[n], x, eq, mask);
+            n += 3;
+            d->count += 3;
+        }
+    }
+    g_st.tris += n / 3;
+    return 1;
+}
+
+u32 w2c_port_gpu_ready(struct w2c_port *p)
+{
+    (void)p;
+    if (!g_state && (g_state = start() ? 1 : -1) < 0) host_log("[rsx] the game draws its 3D picture itself\n");
+    return g_state > 0;
+}
+
+static u32 refuse(const char *why)
+{
+    if (!g_st.refused++) host_log("[rsx] a picture is drawn by the game itself: %s\n", why);
+    return 0;
+}
+
+u32 w2c_port_gpu_draw(struct w2c_port *p, u32 at)
+{
+    (void)p;
+    Frame f;
+    u64 t0 = __gettime();
+    if (g_state <= 0 || !mem_ok(at, sizeof f)) return 0;
+    for (u32 i = 0; i < sizeof f / 4; ++i) ((u32 *)&f)[i] = ld32(at + 4 * i);
+    if (f.w <= 0 || f.h <= 0 || f.w > MAX_W || f.h > MAX_H) return refuse("its size");
+    if (f.filter) return refuse("texture filtering");
+    if (!mem_ok(f.tris, (u64)f.count * TRI)) return refuse("its list");
+    /* the module waited for the last picture, so the chip uses nothing of it any more */
+    if (f.gen != g_gen) {
+        tex_forget_all();
+        g_gen = f.gen;
+    }
+    for (s32 i = 0; i < f.nretired; ++i) tex_forget(ld32(f.retired + 4 * (u32)i));
+    int shadows = 0;
+    if (!list_make(&f, &shadows)) {
+        /* too much at once: start over with no texture kept, once */
+        tex_forget_all();
+        shadows = 0;
+        if (!list_make(&f, &shadows)) return refuse("too many triangles or textures");
+    }
+    if (!ps3_room(4096 + g_ndraw * 160)) return refuse("too many draws");
+    ++g_frame;
+    if (getenv("SM64_HOST_GPU_LOG") && (int)g_frame == atoi(getenv("SM64_HOST_GPU_LOG")))
+        for (u32 i = 0; i < g_ndraw; ++i) {   /* which draws one picture is made of */
+            const Draw *d = &g_draw[i];
+            const Vert *v = &g_vtx[d->first];
+            host_log("[rsx] draw %u: kind %u toon %u fog %u eq %u dw %u id %u wrap %u, %u corners, texture %u (%ux%u); first %.1f %.1f %.4f %.4f colour %u %u %u %u\n",
+                     (unsigned)i, d->kind, d->prog, d->fog, d->eq, d->dw, d->pid, d->wrap, (unsigned)d->count, (unsigned)(d->t ? d->t->id : 0),
+                     (unsigned)(d->t ? d->t->w : 0), (unsigned)(d->t ? d->t->h : 0), (double)v->x, (double)v->y, (double)v->z, (double)v->w, v->r, v->g, v->b, v->a);
+        }
+    tables_set(&f);
+    target_set(&f);
+    rsxSetBlendEnable(c, GCM_FALSE);
+    rsxSetStencilTestEnable(c, GCM_FALSE);
+    for (u32 i = 0; i < g_ndraw; ++i) {
+        if (g_draw[i].kind != K_OPAQUE && i && g_draw[i - 1].kind != K_OPAQUE) rsxSetBlendEnable(c, GCM_FALSE);
+        draw_run(&f, &g_draw[i], shadows);
+    }
+    u32 pitch = ((u32)f.w * 4 + 63) & ~63u;
+    rsxSetTransferImage(c, GCM_TRANSFER_LOCAL_TO_MAIN, g_back_at, pitch, 0, 0, g_col_at, g_pitch, 0, 0, (u32)f.w, (u32)f.h, 4);
+    rsxSetWriteBackendLabel(c, LABEL, ++g_label);
+    rsxFlushBuffer(c);
+    g_w = f.w;
+    g_h = f.h;
+    g_stride = f.stride;
+    ++g_st.n;
+    g_st.build += __gettime() - t0;
+    return 1;
+}
+
+/* A row of the picture: its covered pixels to fb, 1 or 0 for each to cover. */
+static void row_read(const u32 *s, u32 fb, u32 cover, u32 n)
+{
+    u32 *d = (u32 *)(void *)mem_at(fb, 4);       /* they go down from here */
+    u8 *v = mem_at(cover, 1);
+    u32 x = 0;
+    if (((uintptr_t)(d + 1) & 15) == 0 && ((uintptr_t)(v + 1) & 15) == 0) {
+        const vector unsigned char turn = {12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3};
+        const vector unsigned int top = {0xFF000000u, 0xFF000000u, 0xFF000000u, 0xFF000000u};
+        const vector unsigned int none = {0, 0, 0, 0};
+        const vector unsigned char one = vec_splat_u8(1);
+        for (; x + 16 <= n; x += 16) {
+            vector bool int m[4];
+            for (u32 k = 0; k < 4; ++k) {
+                vector unsigned int a = vec_ld(0, s + x + 4 * k);
+                a = (vector unsigned int)vec_perm((vector unsigned char)a, (vector unsigned char)a, turn);
+                u32 *to = d - x - 4 * k - 3;
+                m[k] = vec_cmpgt(vec_and(a, top), none);
+                vec_st(vec_sel(vec_ld(0, to), vec_or(a, top), m[k]), 0, to);
+            }
+            vector bool short lo = vec_pack(m[1], m[0]), hi = vec_pack(m[3], m[2]);
+            vec_st(vec_and((vector unsigned char)vec_pack(hi, lo), one), 0, v - x - 15);
+        }
+    }
+    for (; x < n; ++x) {
+        u32 a = s[x];
+        if (a >> 24) d[-(s32)x] = a | 0xFF000000u;
+        v[-(s32)x] = a >> 24 != 0;
+    }
+}
+
+void w2c_port_gpu_read(struct w2c_port *p, u32 fb, u32 cover)
+{
+    (void)p;
+    u64 t0 = __gettime(), t1;
+    vu32 *label = (vu32 *)gcmGetLabelAddress(LABEL);
+    for (u32 i = 0; *label != g_label; ++i) {
+        if (i == 100000) host_fatal("the graphics chip has not finished a picture for seconds (%u, not %u)", (unsigned)*label, (unsigned)g_label);
+        sysUsleep(30);
+    }
+    __sync_synchronize();
+    t1 = __gettime();
+    u32 pitch = ((u32)g_w * 4 + 63) & ~63u;
+    for (s32 y = 0; y < g_h; ++y)
+        row_read(g_back + (u32)y * (pitch / 4), fb + (u32)(y * g_stride) * 4, cover + (u32)(y * g_stride), (u32)g_w);
+    g_st.wait += t1 - t0;
+    g_st.copy += __gettime() - t1;
+    if (g_st.n >= 900) rsx_gx_report();
+}
+
+void rsx_gx_report(void)
+{
+    if (!g_st.n) return;
+    double ms = 1000.0 / (double)sysGetTimebaseFrequency() / g_st.n;
+    host_log("[rsx] %u pictures: %u triangles and %u draws each; list %.2f ms, wait %.2f ms, copy %.2f ms; "
+             "%u textures, %.1f MB, %u new; %u pictures refused\n", (unsigned)g_st.n, (unsigned)(g_st.tris / g_st.n),
+             (unsigned)(g_st.draws / g_st.n), (double)g_st.build * ms, (double)g_st.wait * ms, (double)g_st.copy * ms,
+             (unsigned)g_ntex, g_tex_bytes / 1048576.0, (unsigned)g_st.uploads, (unsigned)g_st.refused);
+    memset(&g_st, 0, sizeof g_st);
+}

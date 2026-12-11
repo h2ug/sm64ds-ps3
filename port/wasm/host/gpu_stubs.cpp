@@ -49,7 +49,6 @@ void port_gpu_present_set_repeat(int) {}
 int port_gpu_present_repeat_skip(int, int) { return 0; }
 
 /* hal/gpu_raster.cpp */
-void port_gpu_raster_configure(void) {}
 int port_gpu_raster_active(void) { return 0; }
 int port_gpu_card_held(void) { return 0; }
 void port_gpu_raster_present_down(void) {}

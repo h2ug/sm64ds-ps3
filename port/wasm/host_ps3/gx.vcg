@@ -1,0 +1,12 @@
+/* The DS's geometry is done: the corners arrive in clip space. Colours run straight across the
+   screen on a DS, not in perspective. The chip interpolates everything divided by w and then
+   puts w back; for TEXCOORD1 build.py switches that last step off (linear_colour), so what goes
+   in times w comes out straight. */
+void main(float4 pos : POSITION, float2 uv : TEXCOORD0, float4 col : COLOR,
+          out float4 opos : POSITION, out float2 ouv : TEXCOORD0, out float4 ocol : TEXCOORD1, out float2 oat : TEXCOORD2)
+{
+    opos = pos;
+    ouv = uv;
+    ocol = float4(col.rgb * 255.0 * pos.w, pos.z);
+    oat = float2(col.a * 255.0, pos.w);
+}

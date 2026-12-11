@@ -697,7 +697,9 @@ const Row *display_rows(int *n)
            real number beside it; 0 is the shipped default (384 at 4:3, derived under a wide Aspect). Read at boot, so the note says so. */
         static const char *const RES_LABELS[] = { "Default", "DS (192)", "384", "480p (576)", "720p (768)", "1080p (1152)", "1440p (1536)" };
         static const int RES_VALS[] = { 0, 1, 2, 3, 4, 6, 8 };
-#if defined(PORT_PLATFORM_WASM)
+#if defined(PORT_WASM_SMALL_TIER)
+        const int res_n = 3;        /* up to 384 rows: the PS3's tier (ntr/ppu.h) */
+#elif defined(PORT_PLATFORM_WASM)
         const int res_n = 5;        /* up to 768 rows: that build's tier (ntr/ppu.h) */
 #else
         const int res_n = 7;

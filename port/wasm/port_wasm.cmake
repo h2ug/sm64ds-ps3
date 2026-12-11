@@ -24,6 +24,7 @@ set(PORT_WASM_HOST_SOURCES
     "${_pw_dir}/host/pmf_tc_wasm.cpp"
     "${_pw_dir}/host/pad_wasm.cpp"
     "${_pw_dir}/host/win32_shim.cpp"
+    "${_pw_dir}/host/gpu_host.cpp"
     "${_pw_dir}/host/game_heap_wasm.cpp")
 foreach(_pw_t IN ITEMS walk_window)
     if(TARGET ${_pw_t})
@@ -31,4 +32,9 @@ foreach(_pw_t IN ITEMS walk_window)
         target_include_directories(${_pw_t} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
     endif()
 endforeach()
+# The PS3's module: picture buffers for RenderScale 2 at most (ntr/ppu.h)
+option(PORT_WASM_SMALL_TIER "picture buffers of 684x384 instead of 1368x768" OFF)
+if(PORT_WASM_SMALL_TIER)
+    add_compile_definitions(PORT_WASM_SMALL_TIER)
+endif()
 message(STATUS "PORT_WASM: Windows device files swapped for port/wasm/host replacements")

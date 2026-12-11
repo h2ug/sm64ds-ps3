@@ -94,6 +94,39 @@ PORT_HOST_IMPORT(run_parallel) void port_host_run_parallel(void (*fn)(void *, in
                                                            void *stacks, int32_t stack_size);
 PORT_HOST_IMPORT(atomic_add) int32_t port_host_atomic_add(int32_t *counter, int32_t step);
 
+/* ---- the 3D picture on a graphics chip --------------------------------------------- */
+/* gpu_ready(): 1 if the host has one it can draw with. gpu_draw() starts a whole picture (the
+   rules: ntr/gx.h GxGpuFrame, ntr/gx.cpp gx_render) and returns 1, or 0 if it can't do this
+   one; nothing is written then. gpu_read() waits for it and writes the pixels the 3D covers
+   to fb and the whole coverage plane (1 = covered). */
+#define PORT_GPU_VERTEX 56
+#define PORT_GPU_TRI 204
+typedef struct PortGpuFrame {
+    const void *tris;            /* GxTriangle[count] */
+    uint32_t count;
+    uint32_t *fb;
+    uint8_t *cover;
+    int32_t stride, w, h;        /* of fb and cover, in pixels; the picture in it */
+    int32_t clip[4];             /* x0, y0, x1, y1 */
+    int32_t wdepth;
+    uint32_t clear_argb;
+    int32_t tex_filter;
+    uint32_t tex_generation;     /* another one: forget every texture */
+    int32_t toon_shade;          /* 0 none, 1 toon, 2 highlight */
+    const float *toon_rgb, *toon_blend;
+    int32_t fog_on;
+    float fog_wscale;
+    int32_t fog_shift;
+    uint32_t fog_offset;
+    float fog_rgb[3];
+    const int *fog_tab;          /* 34 */
+    const uint32_t *retired;     /* textures that won't be used again */
+    int32_t nretired;
+} PortGpuFrame;
+PORT_HOST_IMPORT(gpu_ready) int32_t port_host_gpu_ready(void);
+PORT_HOST_IMPORT(gpu_draw) int32_t port_host_gpu_draw(const PortGpuFrame *f);
+PORT_HOST_IMPORT(gpu_read) void port_host_gpu_read(uint32_t *fb, uint8_t *cover);
+
 /* ---- two players ------------------------------------------------------------------- */
 /* op 0, at the top of every frame; n = 1 in a level where player 2 could join now.
         0: one player. 1 or 2: there are two, and this game is that player's.

@@ -2,7 +2,7 @@
 """port/wasm/host_ps3/build.py -- wasm module -> C (wasm2c) -> PS3 program, and its package.
 
 usage: build.py [--wasm PATH] [--out DIR] [-j N] [--pkg] [--checked]
-  --wasm  the linked module (default: build-wasm/walk_window)
+  --wasm  the linked module (default: build-wasm-ps3/walk_window, from PORT_WASM_PS3=1 port/wasm/build.sh)
   --out   where everything goes (default: build-wasm/ps3)
   --pkg   also make OUT/sm64ds.pkg, to install on the console or in RPCS3
   --checked  compare every memory access and function pointer, as the Linux build does. Slow.
@@ -16,9 +16,12 @@ from it. Both stay in the gitignored build directory and are never published or 
 Needs the PSL1GHT SDK: $PS3DEV, or ~/ps3dev. What is changed in the generated C:
 host_common/w2cgen.py."""
 import argparse
+import glob
 import os
 import re
 import shutil
+import struct
+import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -102,6 +105,64 @@ def gates(objd, module_objs):
     return o, ["-Wl,--wrap=" + n for n in names]
 
 
+def linear_colour(obj):
+    """A fragment program with the perspective correction off for what reads TEXCOORD1 (gx.vcg)
+    and on for the rest. cgcomp has a rule of its own for that bit, which is wrong for both."""
+    obj = bytearray(obj)
+    count, = struct.unpack_from(">H", obj, 10)
+    at, = struct.unpack_from(">I", obj, 20)
+    i = 0
+    while i < count:
+        w = [(x & 0xFFFF) << 16 | x >> 16 for x in struct.unpack_from(">4I", obj, at + 16 * i)]   # halfwords lie swapped
+        kinds = [x & 3 for x in w[1:]]
+        if 1 in kinds:
+            w[3] = w[3] & 0x7FFFFFFF | (0x80000000 if w[0] >> 13 & 15 == 5 else 0)
+        struct.pack_into(">4I", obj, at + 16 * i, *[(x & 0xFFFF) << 16 | x >> 16 for x in w])
+        i += 2 if 2 in kinds else 1                       # a constant sits behind the instruction
+    return bytes(obj)
+
+
+def shaders(objd):
+    """rsx_shaders.h: gx.vcg, and gx.fcg once for every way to draw (rsx_gx.c, Prog). cgcomp needs
+    NVIDIA's libCg.so: $CGLIB (a folder), or the one that comes with Steam's runtime."""
+    out = os.path.join(objd, "rsx_shaders.h")
+    src = [os.path.join(HERE, f) for f in ("gx.vcg", "gx.fcg")]
+    if os.path.exists(out) and all(os.path.getmtime(out) > os.path.getmtime(f) for f in src + [__file__]):
+        return
+    lib = os.environ.get("CGLIB")
+    if not lib:
+        found = sorted(glob.glob(os.path.expanduser("~/.local/share/Steam/steamapps/common/SteamLinuxRuntime*/*/files/lib/x86_64-linux-gnu/libCg.so")))
+        if not found:
+            sys.exit("build.py: the shader compiler needs libCg.so (NVIDIA Cg toolkit); set CGLIB to its folder")
+        lib = os.path.dirname(found[-1])
+    env = dict(os.environ, LD_LIBRARY_PATH=lib)
+
+    def make(kind, text, name):
+        a, b = os.path.join(objd, "shader.cg"), os.path.join(objd, "shader.o")
+        open(a, "w").write(text)
+        if os.path.exists(b):
+            os.remove(b)
+        p = subprocess.run([TOOL + "cgcomp", kind, "-Wcg,-nofastprecision", a, b], env=env, capture_output=True, text=True)
+        if not os.path.exists(b) or not os.path.getsize(b):
+            sys.exit("build.py: %s does not compile:\n%s%s" % (name, p.stdout, p.stderr))
+        data = open(b, "rb").read()
+        if kind == "-f":
+            data = linear_colour(data)
+        return "static const unsigned char %s[] __attribute__((aligned(16))) = {%s};\n" % (name, ",".join(map(str, data)))
+
+    text = "/* made by build.py: shaders() */\n" + make("-v", open(src[0]).read(), "gx_vpo")
+    fcg = open(src[1]).read()
+    rows = []
+    for p in range(4):
+        for t, (toon, smooth) in enumerate(((0, 0), (1, 0), (1, 1), (2, 0), (2, 1))):
+            for f in range(2):
+                name = "gx_fpo_%d%d%d" % (p, t, f)
+                text += make("-f", "#define PASS %d\n#define TOON %d\n#define SMOOTH %d\n#define FOG %d\n" % (p, toon, smooth, f) + fcg, name)
+                rows.append(name)
+    text += "static const unsigned char *const gx_fpo[4][5][2] = {%s};\n" % ", ".join(rows)
+    open(out, "w").write(text)
+
+
 def stage(game):
     """game/: the files of the installed game, except the program."""
     root = os.path.join(gen.REPO, "build-wasm", "root")
@@ -155,7 +216,7 @@ def package(out, elf):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--wasm", default=gen.MODULE)
+    ap.add_argument("--wasm", default=os.path.join(gen.REPO, "build-wasm-ps3", "walk_window"))
     ap.add_argument("--out", default=os.path.join(gen.REPO, "build-wasm", "ps3"))
     ap.add_argument("-j", type=int, default=os.cpu_count() or 4)
     ap.add_argument("--pkg", action="store_true")
@@ -173,7 +234,8 @@ def main():
     if a.checked:
         open(kind, "w").close()
 
-    inc = ["-I" + w2c, "-I" + os.path.join(gen.WABT, "include"), "-I" + gen.RT, "-I" + COMMON, "-I" + HERE,
+    shaders(objd)
+    inc = ["-I" + w2c, "-I" + objd, "-I" + os.path.join(gen.WABT, "include"), "-I" + gen.RT, "-I" + COMMON, "-I" + HERE,
            "-I" + os.path.join(HERE, "include"), "-I" + os.path.join(gen.REPO, "port", "third_party", "stb"),
            "-I" + os.path.join(PS3DEV, "ppu", "include")]
     common = CPU + WASM_RT + ["-DHOST_PS3=1", '-DPS3_HOME="/dev_hdd0/game/%s/USRDIR"' % TITLE_ID] + inc
@@ -183,7 +245,7 @@ def main():
     host_order = ["-fno-reorder-functions"]
     rt_flags = ["-O2", "-g", "-w", "-DWASM_RT_TRAP_HANDLER=host_trap"] + host_order + common
     host_flags = ["-O2", "-g", "-Wall", "-Wno-unused-parameter", "-Wno-deprecated"] + host_order + common
-    host_h = [os.path.join(COMMON, f) for f in ("host.h", "hostmem.h", "testaid.h")] + [os.path.join(HERE, "ps3.h")]
+    host_h = [os.path.join(COMMON, f) for f in ("host.h", "hostmem.h", "testaid.h")] + [os.path.join(HERE, "ps3.h"), os.path.join(objd, "rsx_shaders.h")]
 
     def obj(src):
         return os.path.join(objd, os.path.splitext(os.path.basename(src))[0] + ".o")
@@ -191,7 +253,7 @@ def main():
     units = [(src, obj(src), gen_flags, []) for src in gen.parts(w2c)]
     units += [(os.path.join(gen.RT, "wasm-rt-impl.c"), obj("wasm-rt-impl.c"), rt_flags, [])]
     units += [(src, obj(src), host_flags, host_h) for src in
-              [os.path.join(HERE, f) for f in ("main.c", "mem.c", "port_ps3.c", "fiber.S")] +
+              [os.path.join(HERE, f) for f in ("main.c", "mem.c", "port_ps3.c", "rsx_gx.c", "fiber.S")] +
               [os.path.join(COMMON, f) for f in ("wasi.c", "reports.c", "testaid.c")]]
     gen.compile_units([PPU + "gcc"], units, gen.generated_headers(w2c) + [os.path.join(HERE, "w2c_ps3.h")], a.j)
 

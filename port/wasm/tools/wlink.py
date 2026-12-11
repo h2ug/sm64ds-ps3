@@ -378,6 +378,8 @@ def link(drv, target_flags, args, cmdline_directives, verbose=False):
             inputs.append((i, a, "obj"))
         elif a.endswith((".a", ".lib")) and os.path.isfile(a):
             inputs.append((i, a, "ar"))
+    if not inputs:   # CMake asking the linker who it is: nothing to link, and no report to leave behind
+        return subprocess.run([drv] + target_flags + args).returncode
     if out is None:
         out = "a.wasm"
     work = tempfile.mkdtemp(prefix="wlink-", dir=os.path.dirname(os.path.abspath(out)) or ".")
@@ -815,7 +817,9 @@ def link(drv, target_flags, args, cmdline_directives, verbose=False):
             "-Wl,--no-demangle", "-Wl,--error-limit=0",
             "-Wl,--stack-first", "-Wl,-z,stack-size=1048576",
             "-Wl,--global-base=134217728",
-            "-Wl,--initial-memory=268435456", "-Wl,--max-memory=268435456",
+            # up to a little past the program's data; malloc grows it from there as the game
+            # needs (the PS3 host puts memory behind it a megabyte at a time: host_ps3/mem.c)
+            "-Wl,--initial-memory=%d" % 0x08900000, "-Wl,--max-memory=268435456",
             "-Wl,--export=__stack_pointer",
             "-Wl,--export-table",
             # Function pointers look like Windows image addresses (0x10000000 up): the

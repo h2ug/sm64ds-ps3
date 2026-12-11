@@ -18455,11 +18455,19 @@ int main(void)
                SM64DS_LIVE_WARP=<lvl>@<frame> drives LoadLevelNoReturn like SM64DS_WARP_SEQ, SM64DS_LIVE_HEALTH=<wedges>@<frame> sets the local
                player's health like SM64DS_HEALTH_POKE. */
             {
+                static const char *lv_next;   /* <lvl>@<frame>,... in the frames' order */
                 static int lv_read, lv_warp_l = -1, lv_warp_f = -1, lv_hp_w = -1, lv_hp_f = -1;
                 if (!lv_read) {
                     lv_read = 1;
-                    if (const char *e = getenv("SM64DS_LIVE_WARP")) sscanf(e, "%d@%d", &lv_warp_l, &lv_warp_f);
+                    lv_next = getenv("SM64DS_LIVE_WARP");
                     if (const char *e = getenv("SM64DS_LIVE_HEALTH")) sscanf(e, "%d@%d", &lv_hp_w, &lv_hp_f);
+                }
+                while (lv_next && *lv_next && frame > lv_warp_f) {
+                    lv_warp_l = lv_warp_f = -1;
+                    if (sscanf(lv_next, "%d@%d", &lv_warp_l, &lv_warp_f) != 2) { lv_next = 0; break; }
+                    lv_next = strchr(lv_next, ',');
+                    if (lv_next) ++lv_next;
+                    if (frame <= lv_warp_f) break;
                 }
                 if (lv_warp_f >= 0 && frame == lv_warp_f) {
                     fprintf(stderr, "[livewarp] frame %d: warp to level %d\n", frame, lv_warp_l);

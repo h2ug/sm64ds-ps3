@@ -1145,7 +1145,9 @@ int g_frame_rate_touched = 0;
 int render_scale_sanitise(int n)
 {
     if (n <= 0) return 0;
-#if defined(PORT_PLATFORM_WASM)
+#if defined(PORT_WASM_SMALL_TIER)
+    if (n > 2) return 2;            /* 2 x 192 = 384 rows, the PS3's tier (ntr/ppu.h) */
+#elif defined(PORT_PLATFORM_WASM)
     if (n > 4) return 4;            /* 4 x 192 = 768 rows, that build's smaller tier (ntr/ppu.h) */
 #endif
     if (n > 8) return 8;            /* RESSCALE1: 8 x 192 = 1536 rows, the NTR_WIDE_RT tier's height (ntr/ppu.h) */

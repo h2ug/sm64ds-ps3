@@ -80,8 +80,13 @@ int render_scale(void) { return g_render_scale; }
    the arm below reads DEFAULT_W / DEFAULT_H exactly where it read SCREEN_W /
    SCREEN_H, token for token, and its answers are the shipped answers at every
    aspect: 512x384 at 0, 1024x576 at 16:9, 1024x256 at 32:9, 576x576 at 1:1. */
+#if defined(PORT_WASM_SMALL_TIER)
+constexpr int DEFAULT_W = SCREEN_W;     /* the buffer itself is smaller than the usual box */
+constexpr int DEFAULT_H = SCREEN_H;
+#else
 constexpr int DEFAULT_W = 1024;
 constexpr int DEFAULT_H = 576;
+#endif
 
 /* The extent a run with no RenderScale gets, which is also the size the window
    opens at whatever the scale. Lifted out of configure_aspect unchanged. */

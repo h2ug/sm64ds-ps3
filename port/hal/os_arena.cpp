@@ -17,7 +17,11 @@
 
 typedef unsigned int u32;
 
+#if defined(PORT_WASM_SMALL_TIER)
+enum { HOST_ARENA = 8 << 20 };    /* the PS3: 18 levels in a row touch 1.8 MB of it, and 24 MB matter there */
+#else
 enum { HOST_ARENA = 32 << 20 };   /* HUB32: 32 MB (was 8): room for 32 Player bodies on the hub; SM64DS_HOST_ARENA_MB overrides */
+#endif
 
 static char *g_lo, *g_hi;
 

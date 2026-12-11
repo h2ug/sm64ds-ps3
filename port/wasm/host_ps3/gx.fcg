@@ -1,0 +1,72 @@
+/* One pixel as ntr/gx.cpp draws it (the model is hal/gpu_raster.hlsl, shade_full and fog_apply).
+ * build.py makes a program for each combination of
+ *   PASS  0 opaque polygon  1 the translucent pixels of a translucent one  2 its opaque pixels
+ *         3 shadow
+ * cz: the vertex colour 0..255 and z; at: the polygon's alpha 0..31 and w.
+ *   TOON  0 no  1 toon  2 highlight     SMOOTH  blend between toon entries     FOG  0 1 */
+float4 main(float2 uv : TEXCOORD0, float4 cz : TEXCOORD1, float2 at : TEXCOORD2,
+            uniform sampler2D tex : TEXUNIT0
+#if TOON
+            , uniform sampler2D toon : TEXUNIT1
+#endif
+#if FOG
+            , uniform sampler2D fogt : TEXUNIT2, uniform float4 fogp, uniform float4 fogc
+#endif
+            ) : COLOR
+{
+    float4 t = tex2D(tex, uv);
+    float ta = floor(t.a * 255.0 + 0.5);
+    float sa = floor((floor(at.x + 0.5) * ta + 127.5) / 255.0);
+#if PASS != 3
+    if (ta < 0.5) discard;
+#endif
+#if PASS == 1
+    if (sa > 30.5) discard;
+#endif
+#if PASS == 2
+    if (sa < 30.5) discard;
+#endif
+    float3 v = cz.rgb;
+#if TOON
+    float r = v.r * (31.0 / 255.0);
+#if SMOOTH
+    float fk = clamp(r, 0.0, 31.0);
+    float i0 = min(floor(fk), 30.0);
+    float4 a = tex2D(toon, float2((i0 + 0.5) / 32.0, 0.5));
+    float4 b = tex2D(toon, float2((i0 + 1.5) / 32.0, 0.5));
+    float f = fk - i0;
+    float3 e = (a.a > 0.5 ? lerp(a.rgb, b.rgb, f) : (f < 0.5 ? a.rgb : b.rgb)) * 255.0;
+#else
+    float3 e = tex2D(toon, float2((clamp(floor(r + 0.5), 0.0, 31.0) + 0.5) / 32.0, 0.5)).rgb * 255.0;
+#endif
+#if TOON == 1
+    v = e;
+#else
+    v = v.rrr;
+#endif
+#endif
+    float3 c = floor(v * t.rgb + 0.5);
+#if TOON == 2
+    c += floor(e + 0.5);
+#endif
+    c = clamp(c, 0.0, 255.0);
+#if FOG
+    /* fogp: x = 2^shift, y = offset, z = W's scale or 0 for a frame that goes by Z */
+    float dep = fogp.z > 0.0 ? fogp.z * at.y : cz.w * 33554430.0;
+    float z = floor(clamp(dep, 0.0, 16777215.0)) - fogp.y;
+    float k = z < 0.0 ? 0.0 : min(floor(z / 4.0) * fogp.x / 131072.0, 32.0);
+    float id = floor(k);
+    float2 d2 = tex2D(fogt, float2((id + 0.5) / 64.0, 0.5)).rg * 255.0;
+    float d = floor(lerp(d2.x, d2.y, k - id) + 0.001);
+    if (d >= 127.0) d = 128.0;
+    c = floor((c * (128.0 - d) + fogc.rgb * d) / 128.0);
+#endif
+    c = c / 255.0;
+#if PASS == 1
+    return float4(c, max(sa / 31.0, 1.0 / 255.0));
+#elif PASS == 3
+    return float4(c, ta < 0.5 ? 0.0 : max(sa / 31.0, 1.0 / 255.0));
+#else
+    return float4(c, 1.0);
+#endif
+}
