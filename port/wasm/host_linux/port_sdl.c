@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "coop.h"
 #include "host.h"
 #include "port_sdl.h"
 #include "testaid.h"
@@ -21,8 +22,10 @@ static SDL_Renderer *g_ren;
 static SDL_Texture *g_tex;
 static int g_tw, g_th;
 static int g_vsync;
-static SDL_GameController *g_pad;
-static SDL_JoystickID g_pad_id = -1;
+static SDL_GameController *g_pad[2];
+static SDL_JoystickID g_pad_id[2] = {-1, -1};
+static SDL_Texture *g_tex2;             /* player 2's picture */
+static int g_tw2, g_th2, g_dst2[4];
 static SDL_AudioDeviceID g_audio;
 static uint64_t g_audio_written;
 static int g_audio_virtual;             /* SM64_HOST_TURBO: a device that follows the module's clock */
@@ -137,17 +140,18 @@ static void sdl_up(void)
 
 void port_sdl_shutdown(void)
 {
-    if (!g_sdl_up) return;
+    if (!g_sdl_up || g_coop == 2) return;
     wav_close();
     if (g_audio) SDL_CloseAudioDevice(g_audio);
-    if (g_pad) SDL_GameControllerClose(g_pad);
+    for (int i = 0; i < 2; ++i)
+        if (g_pad[i]) SDL_GameControllerClose(g_pad[i]);
     out_report(out_ms());
     if (g_tex) SDL_DestroyTexture(g_tex);
     if (g_ren) SDL_DestroyRenderer(g_ren);
     if (g_win) SDL_DestroyWindow(g_win);
     g_audio = 0;
-    g_pad = NULL;
-    g_tex = NULL;
+    g_pad[0] = g_pad[1] = NULL;
+    g_tex = g_tex2 = NULL;
     g_ren = NULL;
     g_win = NULL;
     SDL_Quit();
@@ -199,16 +203,71 @@ void w2c_port_window_size(P *p, u32 pw, u32 ph)
 {
     (void)p;
     int w = 0, h = 0;
-    if (g_win) SDL_GetWindowSize(g_win, &w, &h);
+    if (g_coop == 2) coop_window(&w, &h);
+    else if (g_win) SDL_GetWindowSize(g_win, &w, &h);
+    if (g_coop == 1) w /= 2;
     if (pw && mem_ok(pw, 4)) st32(pw, (u32)w);
     if (ph && mem_ok(ph, 4)) st32(ph, (u32)h);
 }
+
+/* player 2's half: the newest picture it has, or the one before once more */
+static void draw_p2(const uint32_t *px, int w, int h, int half)
+{
+    if (px) {
+        if (!g_tex2 || g_tw2 != w || g_th2 != h) {
+            if (g_tex2) SDL_DestroyTexture(g_tex2);
+            g_tex2 = SDL_CreateTexture(g_ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, w, h);
+            if (!g_tex2) return;
+            SDL_SetTextureBlendMode(g_tex2, SDL_BLENDMODE_NONE);
+            g_tw2 = w;
+            g_th2 = h;
+        }
+        SDL_UpdateTexture(g_tex2, NULL, px, w * 4);
+    }
+    if (!g_tex2) return;
+    SDL_Rect d = {half + g_dst2[0], g_dst2[1], g_dst2[2], g_dst2[3]};
+    SDL_RenderCopy(g_ren, g_tex2, NULL, &d);
+}
+
+/* a test's picture of the whole screen: the two halves side by side, at the source's size */
+static uint32_t aid_both(const uint32_t *a, int aw, int ah, int apitch, const uint32_t *b, int bw, int bh)
+{
+    static uint32_t *px;
+    static size_t cap;
+    if (!aid_wants()) return aid_present(NULL, aw, ah, apitch);
+    const int w = aw + (b ? bw : 0), h = b && bh > ah ? bh : ah;
+    if ((size_t)w * (size_t)h > cap) px = realloc(px, (cap = (size_t)w * (size_t)h) * 4);
+    memset(px, 0, (size_t)w * (size_t)h * 4);
+    for (int y = 0; y < ah; ++y) memcpy(px + (size_t)y * (size_t)w, (const uint8_t *)a + (size_t)y * (size_t)apitch, (size_t)aw * 4);
+    for (int y = 0; b && y < bh; ++y) memcpy(px + (size_t)y * (size_t)w + aw, b + (size_t)y * (size_t)bw, (size_t)bw * 4);
+    return aid_present(px, w, h, w * 4);
+}
+
+void port_sdl_split(int on)
+{
+    int w = 0, h = 0;
+    if (g_tex2) SDL_DestroyTexture(g_tex2);
+    g_tex2 = NULL;
+    if (g_win) SDL_GetWindowSize(g_win, &w, &h);
+    if (on) coop_half(w, h);
+}
+
+uint64_t port_sdl_audio_written(void) { return g_audio_written; }
+
+static void devices(void);
 
 u32 w2c_port_present(P *p, u32 src, u32 sw, u32 sh, u32 stride_u, u32 dx, u32 dy, u32 dw, u32 dh)
 {
     (void)p;
     if (!g_ren || !sw || !sh || sw > 8192 || sh > 8192) return 0;
     int32_t stride = (int32_t)stride_u;
+    if (g_coop == 2) {
+        const int64_t last = (int64_t)src + (int64_t)(sh - 1) * stride;
+        if (last < 0 || !mem_ok((u32)last, 4ull * sw) || !mem_ok(src, 4ull * sw)) return 0;
+        const int at[4] = {(int)dx, (int)dy, (int)dw, (int)dh};
+        return coop_present(mem_at(src, 4u * sw), stride, (int)sw, (int)sh, at);
+    }
+    devices();
     if (!g_tex || g_tw != (int)sw || g_th != (int)sh) {
         if (g_tex) SDL_DestroyTexture(g_tex);
         g_tex = SDL_CreateTexture(g_ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, (int)sw, (int)sh);
@@ -226,13 +285,22 @@ u32 w2c_port_present(P *p, u32 src, u32 sw, u32 sh, u32 stride_u, u32 dx, u32 dy
         if (row < 0 || !mem_ok((u32)row, 4ull * sw)) memset(dst, 0, 4u * sw);
         else memcpy(dst, mem_at((u32)row, 4u * sw), 4u * sw);
     }
-    uint32_t waited = aid_present(pix, (int)sw, (int)sh, pitch);
+    int w2 = 0, h2 = 0;
+    const uint32_t *px2 = g_coop == 1 ? coop_picture(&w2, &h2, g_dst2) : NULL;
+    uint32_t waited = g_coop == 1 ? aid_both(pix, (int)sw, (int)sh, pitch, px2, w2, h2)
+                                  : aid_present(pix, (int)sw, (int)sh, pitch);
     SDL_Rect d = {(int)(int32_t)dx, (int)(int32_t)dy, (int)(int32_t)dw, (int)(int32_t)dh};
     /* with the last picture still waiting, a driver may hold any of these calls, not only the swap */
     double before = out_ms();
     SDL_UnlockTexture(g_tex);
     SDL_RenderClear(g_ren);
     SDL_RenderCopy(g_ren, g_tex, NULL, &d);
+    if (g_coop == 1) {
+        int ww = 0, wh = 0;
+        SDL_GetWindowSize(g_win, &ww, &wh);
+        draw_p2(px2, w2, h2, ww / 2);
+        if (px2) coop_picture_done();
+    }
     SDL_RenderPresent(g_ren);
     return waited + out_note(before, out_ms());
 }
@@ -298,16 +366,10 @@ int host_vk_by_name(const char *name) { return vk_of(SDL_GetScancodeFromName(nam
 u32 w2c_port_key_state(P *p, u32 vk)
 {
     (void)p;
-    if (aid_key((int)vk)) return 0x8000;
+    if (vk > 6 && coop_key((int)vk)) return 0x8000;
+    if (g_coop == 2) return 0;
+    if (vk == 1 && aid_key(1)) return 0x8000;
     if (!g_sdl_up) return 0;
-    int n = 0;
-    const Uint8 *ks = SDL_GetKeyboardState(&n);
-    for (int s = 0; s < n; ++s) {
-        if (!ks[s]) continue;
-        int v = vk_of((SDL_Scancode)s);
-        if (!v) continue;
-        if ((u32)v == vk || (u32)aid_vk_msg(v) == vk) return 0x8000;
-    }
     if (vk >= 1 && vk <= 4) {   /* VK_LBUTTON, VK_RBUTTON, VK_CANCEL, VK_MBUTTON */
         Uint32 b = SDL_GetMouseState(NULL, NULL);
         if ((vk == 1 && (b & SDL_BUTTON_LMASK)) || (vk == 2 && (b & SDL_BUTTON_RMASK)) ||
@@ -329,11 +391,14 @@ static u32 mk_buttons(Uint32 s)
 
 static void pad_open(int index)
 {
-    if (g_pad || !SDL_IsGameController(index)) return;
-    g_pad = SDL_GameControllerOpen(index);
-    if (g_pad) {
-        g_pad_id = SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(g_pad));
-        fprintf(stderr, "[host] controller: %s\n", SDL_GameControllerName(g_pad));
+    if (!SDL_IsGameController(index)) return;
+    const SDL_JoystickID id = SDL_JoystickGetDeviceInstanceID(index);
+    const int at = !g_pad[0] ? 0 : !g_pad[1] ? 1 : -1;
+    if (at < 0 || (g_pad[0] && g_pad_id[0] == id) || (g_pad[1] && g_pad_id[1] == id)) return;
+    g_pad[at] = SDL_GameControllerOpen(index);
+    if (g_pad[at]) {
+        g_pad_id[at] = id;
+        fprintf(stderr, "[host] controller %d: %s\n", at + 1, SDL_GameControllerName(g_pad[at]));
     }
 }
 
@@ -341,6 +406,15 @@ u32 w2c_port_poll_event(P *p, u32 ev)
 {
     (void)p;
     if (!g_sdl_up || !mem_ok(ev, 12)) return 0;
+    if (g_coop == 2) {
+        uint32_t m, w, l;
+        if (!coop_event(&m, &w, &l)) return 0;
+        st32(ev, m);
+        st32(ev + 4, w);
+        st32(ev + 8, l);
+        return 1;
+    }
+    devices();
     int aw, ah;
     if (g_win && aid_window(&aw, &ah)) SDL_SetWindowSize(g_win, aw, ah);
     u32 amsg, awp, alp;
@@ -364,6 +438,11 @@ u32 w2c_port_poll_event(P *p, u32 ev)
             case SDL_WINDOWEVENT_SIZE_CHANGED:
                 msg = WM_SIZE;
                 lp = lparam_xy(e.window.data1, e.window.data2);
+                if (g_coop == 1) {
+                    coop_half(e.window.data1, e.window.data2);
+                    lp = lparam_xy(e.window.data1 / 2, e.window.data2);
+                    coop_event_for_p2(msg, 0, lp);
+                }
                 break;
             case SDL_WINDOWEVENT_MINIMIZED:
                 msg = WM_SIZE;
@@ -372,10 +451,12 @@ u32 w2c_port_poll_event(P *p, u32 ev)
             case SDL_WINDOWEVENT_FOCUS_GAINED:
                 msg = WM_ACTIVATEAPP;
                 wp = 1;
+                if (g_coop == 1) coop_event_for_p2(msg, wp, 0);
                 break;
             case SDL_WINDOWEVENT_FOCUS_LOST:
                 msg = WM_ACTIVATEAPP;
                 wp = 0;
+                if (g_coop == 1) coop_event_for_p2(msg, wp, 0);
                 break;
             }
             break;
@@ -418,12 +499,13 @@ u32 w2c_port_poll_event(P *p, u32 ev)
             pad_open(e.cdevice.which);
             break;
         case SDL_CONTROLLERDEVICEREMOVED:
-            if (g_pad && e.cdevice.which == g_pad_id) {
-                SDL_GameControllerClose(g_pad);
-                g_pad = NULL;
-                g_pad_id = -1;
-                for (int i = 0; i < SDL_NumJoysticks(); ++i) pad_open(i);
-            }
+            for (int k = 0; k < 2; ++k)
+                if (g_pad[k] && e.cdevice.which == g_pad_id[k]) {
+                    SDL_GameControllerClose(g_pad[k]);
+                    g_pad[k] = NULL;
+                    g_pad_id[k] = -1;
+                    for (int i = 0; i < SDL_NumJoysticks(); ++i) pad_open(i);
+                }
             break;
         }
         if (msg) {
@@ -437,24 +519,18 @@ u32 w2c_port_poll_event(P *p, u32 ev)
 }
 
 /* ----------------------------------------------------------------- controller */
-u32 w2c_port_pad_read(P *p, u32 index, u32 out)
+static void pad_now(int k, CoopPad *out)
 {
-    (void)p;
-    if (!mem_ok(out, 20)) return 0;
-    mem_zero(out, 20);
-    uint32_t abuttons;
-    int16_t alx, aly;
-    if (index == 0 && aid_pad(&abuttons, &alx, &aly)) {
-        st32(out + 0, 1);
-        st32(out + 4, abuttons);
-        st16(out + 12, (uint16_t)alx);
-        st16(out + 14, (uint16_t)aly);
-        return 1;
+    memset(out, 0, sizeof *out);
+    if (aid_pad(k, &out->buttons, &out->lx, &out->ly)) {
+        out->connected = 1;
+        return;
     }
-    if (!g_sdl_up || index != 0) return 0;
-    if (!g_pad)
-        for (int i = 0; i < SDL_NumJoysticks() && !g_pad; ++i) pad_open(i);
-    if (!g_pad || !SDL_GameControllerGetAttached(g_pad)) return 0;
+    if (!g_sdl_up) return;
+    if (!g_pad[0])
+        for (int i = 0; i < SDL_NumJoysticks() && !g_pad[0]; ++i) pad_open(i);
+    SDL_GameController *c = g_pad[k];
+    if (!c || !SDL_GameControllerGetAttached(c)) return;
     static const struct { SDL_GameControllerButton b; u32 x; } map[] = {
         {SDL_CONTROLLER_BUTTON_DPAD_UP, 0x0001},   {SDL_CONTROLLER_BUTTON_DPAD_DOWN, 0x0002},
         {SDL_CONTROLLER_BUTTON_DPAD_LEFT, 0x0004}, {SDL_CONTROLLER_BUTTON_DPAD_RIGHT, 0x0008},
@@ -465,21 +541,60 @@ u32 w2c_port_pad_read(P *p, u32 index, u32 out)
         {SDL_CONTROLLER_BUTTON_B, 0x2000},         {SDL_CONTROLLER_BUTTON_X, 0x4000},
         {SDL_CONTROLLER_BUTTON_Y, 0x8000},
     };
-    u32 buttons = 0;
     for (size_t i = 0; i < sizeof map / sizeof map[0]; ++i)
-        if (SDL_GameControllerGetButton(g_pad, map[i].b)) buttons |= map[i].x;
-    int lt = SDL_GameControllerGetAxis(g_pad, SDL_CONTROLLER_AXIS_TRIGGERLEFT);
-    int rt = SDL_GameControllerGetAxis(g_pad, SDL_CONTROLLER_AXIS_TRIGGERRIGHT);
+        if (SDL_GameControllerGetButton(c, map[i].b)) out->buttons |= map[i].x;
+    const int lt = SDL_GameControllerGetAxis(c, SDL_CONTROLLER_AXIS_TRIGGERLEFT);
+    const int rt = SDL_GameControllerGetAxis(c, SDL_CONTROLLER_AXIS_TRIGGERRIGHT);
 #define FLIP(v) ((int16_t)((v) <= -32767 ? 32767 : -(v)))   /* SDL +y is down, XInput +y is up */
-    st32(out + 0, 1);
-    st32(out + 4, buttons);
-    st8(out + 8, (uint8_t)(lt <= 0 ? 0 : lt * 255 / 32767));
-    st8(out + 9, (uint8_t)(rt <= 0 ? 0 : rt * 255 / 32767));
-    st16(out + 12, (uint16_t)SDL_GameControllerGetAxis(g_pad, SDL_CONTROLLER_AXIS_LEFTX));
-    st16(out + 14, (uint16_t)FLIP(SDL_GameControllerGetAxis(g_pad, SDL_CONTROLLER_AXIS_LEFTY)));
-    st16(out + 16, (uint16_t)SDL_GameControllerGetAxis(g_pad, SDL_CONTROLLER_AXIS_RIGHTX));
-    st16(out + 18, (uint16_t)FLIP(SDL_GameControllerGetAxis(g_pad, SDL_CONTROLLER_AXIS_RIGHTY)));
+    out->connected = 1;
+    out->lt = (uint8_t)(lt <= 0 ? 0 : lt * 255 / 32767);
+    out->rt = (uint8_t)(rt <= 0 ? 0 : rt * 255 / 32767);
+    out->lx = SDL_GameControllerGetAxis(c, SDL_CONTROLLER_AXIS_LEFTX);
+    out->ly = FLIP(SDL_GameControllerGetAxis(c, SDL_CONTROLLER_AXIS_LEFTY));
+    out->rx = SDL_GameControllerGetAxis(c, SDL_CONTROLLER_AXIS_RIGHTX);
+    out->ry = FLIP(SDL_GameControllerGetAxis(c, SDL_CONTROLLER_AXIS_RIGHTY));
 #undef FLIP
+}
+
+/* what is pressed now, for coop.c to give to the players */
+static void devices(void)
+{
+    static int vk_table[SDL_NUM_SCANCODES], made;
+    CoopPad pad[2];
+    uint8_t keys[256] = {0};
+    if (g_coop == 2) return;
+    if (!made) {
+        for (int s = 0; s < SDL_NUM_SCANCODES; ++s) vk_table[s] = vk_of((SDL_Scancode)s);
+        made = 1;
+    }
+    for (int k = 0; k < 2; ++k) pad_now(k, &pad[k]);
+    int n = 0;
+    const Uint8 *ks = g_sdl_up ? SDL_GetKeyboardState(&n) : NULL;
+    for (int s = 0; s < n && s < SDL_NUM_SCANCODES; ++s)
+        if (ks[s] && vk_table[s]) keys[vk_table[s]] = keys[aid_vk_msg(vk_table[s])] = 1;
+    for (int v = 8; v < 256; ++v)
+        if (aid_key(v)) keys[v] = 1;
+    coop_devices(pad, keys);
+}
+
+u32 w2c_port_pad_read(P *p, u32 index, u32 out)
+{
+    (void)p;
+    if (!mem_ok(out, 20)) return 0;
+    mem_zero(out, 20);
+    if (index) return 0;
+    CoopPad c;
+    devices();
+    coop_pad(&c);
+    if (!c.connected) return 0;
+    st32(out + 0, 1);
+    st32(out + 4, c.buttons);
+    st8(out + 8, c.lt);
+    st8(out + 9, c.rt);
+    st16(out + 12, (uint16_t)c.lx);
+    st16(out + 14, (uint16_t)c.ly);
+    st16(out + 16, (uint16_t)c.rx);
+    st16(out + 18, (uint16_t)c.ry);
     return 1;
 }
 
@@ -487,6 +602,7 @@ u32 w2c_port_pad_read(P *p, u32 index, u32 out)
 u32 w2c_port_audio_open(P *p, u32 rate, u32 channels)
 {
     (void)p;
+    if (g_coop == 2) return 1;
     sdl_up();
     if (g_audio || g_audio_virtual) return 1;
     wav_open(rate, channels);
@@ -526,18 +642,30 @@ void w2c_port_audio_write(P *p, u32 pcm, u32 bytes)
 {
     (void)p;
     if ((!g_audio && !g_audio_virtual) || !bytes || !mem_ok(pcm, bytes)) return;
-    if (g_wav) g_wav_bytes += (uint32_t)fwrite(mem_at(pcm, bytes), 1, bytes, g_wav);
+    if (g_coop == 2) {
+        coop_audio_write(mem_at(pcm, bytes), bytes);
+        return;
+    }
+    const void *out = mem_at(pcm, bytes);
+    static int16_t mixed[32768];
+    if (g_coop == 1 && bytes <= sizeof mixed) {
+        memcpy(mixed, out, bytes);
+        coop_mix(mixed, bytes);
+        out = mixed;
+    }
+    if (g_wav) g_wav_bytes += (uint32_t)fwrite(out, 1, bytes, g_wav);
     if (g_audio_virtual) {
         virtual_audio_run();
         g_audio_written += bytes;
         return;
     }
-    if (SDL_QueueAudio(g_audio, mem_at(pcm, bytes), bytes) == 0) g_audio_written += bytes;
+    if (SDL_QueueAudio(g_audio, out, bytes) == 0) g_audio_written += bytes;
 }
 
 u64 w2c_port_audio_played(P *p)
 {
     (void)p;
+    if (g_coop == 2) return coop_audio_played();
     if (g_audio_virtual) {
         virtual_audio_run();
         return g_audio_done & ~3ull;
@@ -550,6 +678,7 @@ u64 w2c_port_audio_played(P *p)
 void w2c_port_audio_close(P *p)
 {
     (void)p;
+    if (g_coop == 2) return;
     if (g_audio) SDL_CloseAudioDevice(g_audio);
     g_audio = 0;
 }

@@ -418,6 +418,9 @@ static bool winapi_load(void)
 #include "hal/settings_page.h"   /* run menu1 SETMENU1: the in-game settings page */
 #include "hal/ui_text.h"         /* the fps counter's text */
 #include "hal/perf_log.h"        /* run perf1: the player performance report */
+#if defined(PORT_PLATFORM_WASM)
+#include "wasm/host/port_host.h"  /* two players: port_host_coop */
+#endif
 #include "hal/comms_seam.h"       /* run mg15 lane MP1: the radio seam */
 /* run mg16 lane MP3: the old host transcription header is RETIRED. Its copy of
    src/func_0203ea5c.c existed only because that TU was in no slice; the TU is
@@ -2334,6 +2337,7 @@ static double host_waited_ms(void) { return port_wasm_present_waited_ms(); }
 #else
 static double host_waited_ms(void) { return 0.0; }
 #endif
+static int g_coop_player;           /* 0 alone, else which of the two players this game is */
 static int g_host_slow;            /* the display cannot show the rate asked for (host_follow) */
 
 /* run hunt8, lane MENUPACE1: SM64DS_SLOT_TRACE=1, a per-slot log of the scene/level pacer (inert unless asked for). One "[slot]" line per
@@ -2560,6 +2564,7 @@ static long long host_follow(long long qpf)
     seen += w;
     if (!on) return 0;
     held = w > 0.2 ? held + 1 : 0;
+    if (g_coop_player) held = 0;             /* what holds a picture can be the other player's game */
     if (held == 60 && !g_host_slow && port_frame_rate_target() > 0) {
         fprintf(stderr, "[frame-pace] the display is slower than %d pictures a second (%.1f ms held this tick): "
                 "the tick's own pictures only from here\n", port_frame_rate_target(), w);
@@ -8208,6 +8213,10 @@ static void ip_present_plain_or_skip(int *presented, long long deadline)
         g_ip_tick_final = 1;
         *presented = 1;
     } else {
+        /* PS3 port: not shown because showing one is thought too slow. Only showing one corrects
+           that thought, so a single long hold-up (a file, another program) would end 60 pictures a
+           second for good. Forget it bit by bit instead. */
+        if (!g_ip_tick_final) g_ip_plain_ms *= 0.9;
         *presented = 0;
     }
 }
@@ -12629,10 +12638,103 @@ static void padmenu_feed(int pad_live, const XPad *pad)
    afresh. Kept from the last frame and no longer true: the recorded 3D that the pictures
    between two steps are blended from (its corners are in screen pixels), so the next step
    shows its own picture only. The stacked layout sees the new size by itself (hal/screen_gap.cpp). */
+static int g_coop_arrive;           /* player 2 has yet to be sent to the castle grounds */
+
+#include "wasm/coop_level.inl"
+
+/* Two players: port/wasm/host_linux/coop.c tells how. in_level: the level loop asks. */
+static void coop_frame(int in_level)
+{
+    enum { PROGRESS = 0x44 + 0x2e4 };     /* decomp/include/SaveBlock.h: the file and the minigames */
+    const int can = in_level && !g_coop_arrive && !settings_page_open() && !gRunningKuppaScript &&
+                    !gGamePaused[0] && !data_0209f20c[0] && !port_level_change_pending() && !port_level_hold_live() &&
+                    (((const unsigned char *)data_0209caa0)[8] & 0x80);   /* the file's opening has been seen */
+    int r = port_host_coop(0, 0, can);
+    if (r == 3) {
+        r = port_host_coop(1, data_0209caa0, PROGRESS);
+        if (r == 2) g_coop_arrive = 1;
+    }
+    g_coop_player = r;
+    port_level_latch_hook = coop_latch;
+    if (!r) return;
+    if (!in_level && port_scene_live_id() == 1) {
+        g_coop_player = 0;
+        port_host_coop(3, 0, 0);
+        return;
+    }
+    port_host_coop(2, data_0209caa0, PROGRESS);
+}
+
+#ifndef PORT_ROM_CLEAN
+extern "C" int _ZN8SaveData15SaveCurrentFileEv(void);
+/* SM64DS_COOP_TEST="2:level=6@300 2:star=5.2@700 1:save@900 2:trap@950" (a test aid, inert unset): player N, when
+   that many steps have passed since the split: goes to a level; has star bit 2 of course byte 5; writes the save
+   file; crashes. Says what it did and how many stars this player's game has. */
+static void coop_test(void *player)
+{
+    static const char *const todo = getenv("SM64DS_COOP_TEST");
+    static int step;
+    if (!todo || !g_coop_player) return;
+    ++step;
+    for (const char *p = todo; *p; ) {
+        char what[32];
+        int who, at, a = 0, b = 0;
+        if (sscanf(p, "%d:%31[^@]@%d", &who, what, &at) == 3 && who == g_coop_player && at == step) {
+            unsigned char *const file = (unsigned char *)data_0209caa0;
+            if (sscanf(what, "level=%d", &a) == 1) LoadLevelNoReturn(a, 0, 1, 0);
+            else if (sscanf(what, "star=%d.%d", &a, &b) == 2 && a >= 0 && a < 30) file[0x14 + a] |= (unsigned char)(1 << b);
+            else if (!strcmp(what, "save")) _ZN8SaveData15SaveCurrentFileEv();
+            else if (!strcmp(what, "trap")) __builtin_trap();
+            else if (sscanf(what, "act=%d.%d", &a, &b) == 2) LoadLevelNoReturn(a, 0, b, 0);
+            else if (!strncmp(what, "to=", 3)) {         /* to the nearest object of a kind */
+                const int id = atoi(what + 3);
+                void *best = 0;
+                for (void *o = _ZN8dActor_c4NextEPKS_(0); o; o = _ZN8dActor_c4NextEPKS_(o))
+                    if (CO_ID(o) == id && !CO_DYING(o) &&
+                        (!best || coop_dist(CO_POS(o), CO_POS(player)) < coop_dist(CO_POS(best), CO_POS(player)))) best = o;
+                if (best) memcpy(CO_POS(player), CO_POS(best), 12), CO_POS(player)[1] += 20 << 12;
+                fprintf(stderr, "[cooptest] object %d %s, slot %d\n", id, best ? "found" : "not there", best ? CO_SLOT(best) : -1);
+            } else if (sscanf(what, "see=%d", &a) == 1) {
+                for (void *o = _ZN8dActor_c4NextEPKS_(0); o; o = _ZN8dActor_c4NextEPKS_(o))
+                    if (CO_SLOT(o) == a)
+                        fprintf(stderr, "[cooptest] player %d sees object %d, slot %d, at %d %d %d\n", who, CO_ID(o), a, CO_POS(o)[0] >> 12,
+                                CO_POS(o)[1] >> 12, CO_POS(o)[2] >> 12);
+            } else if (sscanf(what, "coins=%d", &a) == 1) {
+                GiveCoins(0, a);
+            } else if (!strcmp(what, "meet")) {
+                memcpy(CO_POS(player), g_co_other.pos, 12);
+                CO_POS(player)[0] += 150 << 12;
+            }
+            fprintf(stderr, "[cooptest] player %d: sublevel %d star %d coins %d red %d at %d %d %d\n", who, gCurrentSublevel, gCurrentStarId,
+                    gNumCoins[0], gNumRedCoins[0], CO_POS(player)[0] >> 12, CO_POS(player)[1] >> 12, CO_POS(player)[2] >> 12);
+            int stars = 0;
+            for (int i = 0; i < 30; ++i) stars += __builtin_popcount(file[0x14 + i]);
+            fprintf(stderr, "[cooptest] player %d, step %d: %s; %d star bits\n", who, step, what, stars);
+        }
+        while (*p && *p != ' ') ++p;
+        while (*p == ' ') ++p;
+    }
+}
+#endif
+
+/* in the game's own step, where a level may be asked for */
+static void coop_arrive(void *player)
+{
+#ifndef PORT_ROM_CLEAN
+    coop_test(player);
+#endif
+    coop_level_step(player);
+    if (!g_coop_arrive) return;
+    g_coop_arrive = 0;
+    gPlayerHealth[(int)gLocalPlayerId] = 0x880;
+    fprintf(stderr, "[coop] player 2 goes to the castle grounds\n");
+    LoadLevelNoReturn(1, 0, 1, 0);          /* what the title does for a file (hal/title_entry.cpp) */
+}
+
 static void host_shape_sync(HWND hwnd)
 {
     static int was = -1, was_w, was_h;
-    const int v = host_setting_shape();
+    const int v = g_coop_player ? (int)HOST_SHAPE_WINDOW : host_setting_shape();     /* half the window each */
     int cw = 0, ch = 0;
     if (v == HOST_SHAPE_WINDOW) {
         RECT cr;
@@ -12663,6 +12765,7 @@ static int scene_host_input_frame(HWND hwnd, int frame, XPad *pad,
 {
     if (pump_messages()) return 1;   /* PAUSE2: a window drag no longer stops this loop */
 #if defined(PORT_PLATFORM_WASM)
+    coop_frame(0);
     host_shape_sync(hwnd);
 #endif
     /* the focus edge, read once a frame BEFORE any key is. Coming back,
@@ -14946,6 +15049,7 @@ int main(void)
         int geo_keep = 0;
         if (pump_messages()) { host_settings_save_flush(); return 0; }   /* PAUSE2: a window drag no longer stops this loop */
 #if defined(PORT_PLATFORM_WASM)
+        coop_frame(1);
         host_shape_sync(g_present_hwnd);
 #endif
 #ifndef PORT_ROM_CLEAN
@@ -18343,6 +18447,9 @@ int main(void)
                Behavior. SM64DS_FEATHER_TRIGGER. */
             port_input_probe_feather_trigger(frame);
             port_input_probe_sign_trigger(frame);   /* TEMPORARY: SM64DS_SIGN_TRIGGER */
+#if defined(PORT_PLATFORM_WASM)
+            coop_arrive(player);
+#endif
 #ifndef PORT_ROM_CLEAN
             /* FIELD093J (TEST ONLY, inert unset): the selftest-only pokes of the HUD rows, on the live paced path.
                SM64DS_LIVE_WARP=<lvl>@<frame> drives LoadLevelNoReturn like SM64DS_WARP_SEQ, SM64DS_LIVE_HEALTH=<wedges>@<frame> sets the local
@@ -19695,8 +19802,14 @@ int main(void)
             if (ptr < 0) { const char *e = getenv("SM64DS_PLAYER_NATIVE_LOG"); ptr = e && *e && *e != '0'; }
             if (ptr) fprintf(stderr, "[plnative] f%d flags %08x off4x3 %d ch %u pos (%d,%d,%d)\n", frame, *(const unsigned *)(pc + 0xb0), (int)off4x3,
                              *(const unsigned *)(pc + 8) & 0xffu, *(const int *)(pc + 0x5c) >> 12, *(const int *)(pc + 0x60) >> 12, *(const int *)(pc + 0x64) >> 12);
+#if defined(PORT_PLATFORM_WASM)
+            const size_t co_first = g_coop_player ? ntr::gx_polygon_count() : 0;
+#endif
             if (!off4x3)
                 hal_render_player_world(player);
+#if defined(PORT_PLATFORM_WASM)
+            coop_draw(co_first);
+#endif
         } else
             hal_player_texseq_tick(player);
         /* PHASE 5, THE ROM'S _Z13func_02019404v (run linkfull, lane K2RENDER):

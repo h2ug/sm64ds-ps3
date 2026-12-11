@@ -755,6 +755,24 @@ int gx_interp_group_count();
 int gx_interp_group_flags(int gi);   /* probe: bit 0 particle, bit 1 paired */
 void gx_interp_dump_groups(void *file, int frame);
 
+// ---- A FIGURE FROM ANOTHER GAME (two players: port/wasm/coop_level.inl) ---
+// Triangles of this frame taken back to world space, and such triangles drawn
+// in this game's view. `tex` is an index into a table of pictures, -1 for none.
+struct GxWorldTri {
+    float p[3][3], uv[3][2];
+    uint32_t color[3];
+    int16_t tex;
+    uint8_t tex_scale, cull, alpha, wrap, translucent, mode, polyid, depth_eq, fog, depth_tl;
+    int16_t tw, th;
+};
+// The triangles from `first` on. Returns how many; texs/tw/th get the pictures they use.
+size_t gx_world_capture(size_t first, const int32_t view[12], GxWorldTri *out, size_t cap,
+                        const uint32_t **texs, int *tw, int *th, int *ntex, int texcap);
+// The figure as of the last tick and as of this one; kept, not copied. n = 0: none.
+// The pictures between two ticks draw it too (gx_interp_begin).
+void gx_world_set(const GxWorldTri *prev, size_t nprev, const GxWorldTri *cur, size_t n, const uint32_t *const *texs);
+void gx_world_draw(const int32_t view[12]);   // now, with the projection in use
+
 
 }  // namespace ntr
 

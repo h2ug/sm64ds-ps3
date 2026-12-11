@@ -3,7 +3,7 @@
 # still while the player's own game runs: the Linux copy (build-wasm/play, started by
 # play-linux.sh), the Windows one under Proton or Wine (walk_window.exe), the PS3 one
 # (build-wasm/ps3/play, started by play-ps3.sh), or anything in the player's own RPCS3.
-game='^build-wasm/play/sm64ds-linux|^[A-Z]:.*walk_window\.exe|^[^ ]*/rpcs3/app/[^ ]* .*/ps3/play/config/|^/tmp/\.mount_[^ ]*/AppRun\.wrapped'
+game='^build-wasm/play(-coop)?/sm64ds-linux|^[A-Z]:.*walk_window\.exe|^[^ ]*/rpcs3/app/[^ ]* .*/ps3/play/config/|^/tmp/\.mount_[^ ]*/AppRun\.wrapped'
 setsid nice -n 10 "$@" &
 job=$!
 trap 'pkill -CONT -s $job; pkill -TERM -s $job' INT TERM

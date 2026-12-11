@@ -1170,6 +1170,8 @@ static void port_level_sublevel_clear(void)
    nothing else; every course sublevel falls through the switch, leaves the
    key slot at its -1 and returns 0. */
 extern "C" void port_music_note_prev_level(int level);   /* hal/star_flow.cpp */
+extern "C" void (*port_level_latch_hook)(void);
+void (*port_level_latch_hook)(void);      /* two players: port/wasm/coop_level.inl */
 static void port_level_latch(void)
 {
     /* :188-218 first, because the two words below are its inputs. */
@@ -1189,6 +1191,7 @@ static void port_level_latch(void)
     gCurrentEntranceId = sNextEntranceId;
     gCurrentStarId = gNextStarId;
     gNextSublevel = -1;
+    if (port_level_latch_hook) port_level_latch_hook();
 }
 
 /* THE SAME LATCH, FOR A BOOT RATHER THAN A CHANGE (run lvled, title entry).

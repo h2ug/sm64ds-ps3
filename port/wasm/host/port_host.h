@@ -94,6 +94,19 @@ PORT_HOST_IMPORT(run_parallel) void port_host_run_parallel(void (*fn)(void *, in
                                                            void *stacks, int32_t stack_size);
 PORT_HOST_IMPORT(atomic_add) int32_t port_host_atomic_add(int32_t *counter, int32_t step);
 
+/* ---- two players ------------------------------------------------------------------- */
+/* op 0, at the top of every frame; n = 1 in a level where player 2 could join now.
+        0: one player. 1 or 2: there are two, and this game is that player's.
+        3: the buttons for joining were pressed.
+   op 1  player 2 joins. Comes back twice, 1 in this game and 2 in an exact copy of it; 0: no.
+   op 2  share the progress, n bytes at p: changes of either player reach the other.
+   op 3  this player went back to the title screen, which ends it.
+   op 4  publish this game's side of the level, n bytes at p; op 5 get the other's. Both
+         return the bytes, 0 for none. op 6 and 7: the same for the player's body.
+   op 8  publish a texture: two hash words, width, height, texels (n = 8: only ask if it is
+         known); op 9 get the one with these hash words. */
+PORT_HOST_IMPORT(coop) int32_t port_host_coop(int32_t op, void *p, int32_t n);
+
 /* ---- odds and ends --------------------------------------------------------------- */
 PORT_HOST_IMPORT(log) void port_host_log(const char *line);
 /* Stop: shows `why` where the host can (a dialog on PS3) and exits. */

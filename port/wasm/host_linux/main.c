@@ -23,6 +23,7 @@
 #include <ucontext.h>
 #include <unistd.h>
 
+#include "coop.h"
 #include "host.h"
 #include "port_sdl.h"
 #include "testaid.h"
@@ -255,6 +256,17 @@ static void *worker_main(void *arg)
         if (--g_wk_left == 0) pthread_cond_signal(&g_wk_done);
     }
     return NULL;
+}
+
+void workers_forget(void)
+{
+    pthread_mutex_init(&g_wk_lock, NULL);
+    pthread_cond_init(&g_wk_go, NULL);
+    pthread_cond_init(&g_wk_done, NULL);
+    memset(g_wk, 0, sizeof g_wk);
+    g_wk_started = 1;
+    g_wk_gen = 0;
+    g_wk_left = 0;
 }
 
 u32 w2c_port_worker_count(struct w2c_port *p)

@@ -46,6 +46,10 @@ int host_vk_by_name(const char *name);
 
 /* ---- wasi.c */
 int wasi_init(const char *root);
+/* Two players (host_linux/coop.c): before the fork, and in player 2's process after it, which
+   needs its own place in every open file. */
+void wasi_second_player(void);
+int wasi_reopen(void);
 int host_turbo(void);            /* waits move the clock on instead of sleeping */
 uint64_t host_now_ns(void);      /* the module's monotonic clock */
 

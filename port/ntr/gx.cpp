@@ -9811,10 +9811,7 @@ int gx_interp_ready() {
     return 1;
 }
 
-void gx_interp_view(float alpha, float eye[3]) {
-    eye[0] = eye[1] = eye[2] = 0;
-    if (g_ip_c < 0) return;
-    int32_t v[12];
+static void ip_view_blend(float alpha, int32_t v[12]) {
     const IpRec &C = g_ipr[g_ip_c];
     uint32_t w[12];
     double ex[12];
@@ -9826,6 +9823,13 @@ void gx_interp_view(float alpha, float eye[3]) {
         v[i] = (g_ip_p >= 0) ? ip_lerp((uint32_t)g_ipr[g_ip_p].view[i],
                                        (uint32_t)C.view[i], alpha)
                              : C.view[i];
+}
+
+void gx_interp_view(float alpha, float eye[3]) {
+    eye[0] = eye[1] = eye[2] = 0;
+    if (g_ip_c < 0) return;
+    int32_t v[12];
+    ip_view_blend(alpha, v);
     double e[3], f[3];
     ip_eye(v, e, f);
     for (int i = 0; i < 3; ++i) eye[i] = (float)e[i];
@@ -9850,6 +9854,111 @@ void gx_interp_screen_end() {
     if (!g_ip_rec) return;
     IpRec &r = g_ipr[g_ip_w];
     r.screen_ev1 = static_cast<uint32_t>(r.ev.size());
+}
+
+/* A FIGURE FROM ANOTHER GAME: see ntr/gx.h. Two ticks' figures with the same triangles in the
+   same order blend corner by corner; after any other change the new one is drawn as it is. */
+static const GxWorldTri *g_world_prev, *g_world_cur;
+static size_t g_world_nprev, g_world_n;
+static const uint32_t *const *g_world_texs;
+static Mat g_world_proj;
+static int g_world_vp[4];
+
+size_t gx_world_capture(size_t first, const int32_t view[12], GxWorldTri *out, size_t cap,
+                        const uint32_t **texs, int *tw, int *th, int *ntex, int texcap) {
+    size_t n = 0, count = 0;
+    *ntex = 0;
+    const GxTriangle *t = gx_polygons(count);
+    for (size_t i = first; i < count && n < cap; ++i) {
+        GxWorldTri &o = out[n++];
+        const GxTriangle &s = t[i];
+        for (int k = 0; k < 3; ++k) {
+            const GxVertex &q = s.v[k];
+            const float d[3] = {q.vx - view[9] * FX12, q.vy - view[10] * FX12, q.vz - view[11] * FX12};
+            for (int a = 0; a < 3; ++a)      /* the view only turns and moves: its inverse turn is its transpose */
+                o.p[k][a] = (d[0] * view[a * 3] + d[1] * view[a * 3 + 1] + d[2] * view[a * 3 + 2]) * FX12;
+            o.uv[k][0] = q.u;
+            o.uv[k][1] = q.v;
+            o.color[k] = q.color;
+        }
+        int at = -1;
+        if (s.tex) {
+            for (at = 0; at < *ntex && texs[at] != s.tex; ++at) {}
+            if (at == texcap) at = -1;
+            else if (at == *ntex) {
+                texs[at] = s.tex;
+                tw[at] = s.tw;
+                th[at] = s.th;
+                ++*ntex;
+            }
+        }
+        o.tex = (int16_t)at;
+        o.tw = (int16_t)s.tw; o.th = (int16_t)s.th;
+        o.tex_scale = s.tex_scale; o.cull = s.cull; o.alpha = s.alpha; o.wrap = s.wrap;
+        o.translucent = s.translucent; o.mode = s.mode; o.polyid = s.polyid;
+        o.depth_eq = s.depth_eq; o.fog = s.fog; o.depth_tl = s.depth_tl;
+    }
+    return n;
+}
+
+void gx_world_set(const GxWorldTri *prev, size_t nprev, const GxWorldTri *cur, size_t n, const uint32_t *const *texs) {
+    g_world_prev = prev; g_world_nprev = nprev;
+    g_world_cur = cur; g_world_n = n;
+    g_world_texs = texs;
+}
+
+static void world_emit(const int32_t view[12], float alpha) {
+    const Mat proj = g.proj;
+    const int vp[4] = {g.vp_x, g.vp_y, g.vp_w, g.vp_h};
+    g.proj = g_world_proj;
+    g.vp_x = g_world_vp[0]; g.vp_y = g_world_vp[1]; g.vp_w = g_world_vp[2]; g.vp_h = g_world_vp[3];
+    bool blend = alpha < 1.0f && g_world_nprev == g_world_n;
+    if (blend) {                             /* a figure that jumped (a door, a warp) does not slide there */
+        const float *a = g_world_prev[0].p[0], *b = g_world_cur[0].p[0];
+        const float dx = a[0] - b[0], dy = a[1] - b[1], dz = a[2] - b[2];
+        if (dx * dx + dy * dy + dz * dz > 50.0f * 50.0f) blend = false;
+    }
+    for (size_t i = 0; i < g_world_n; ++i) {
+        const GxWorldTri &s = g_world_cur[i];
+        GxVertex v[3] = {};
+        for (int k = 0; k < 3; ++k) {
+            float p[3];
+            for (int a = 0; a < 3; ++a) {
+                p[a] = s.p[k][a];
+                if (blend) p[a] = g_world_prev[i].p[k][a] + (p[a] - g_world_prev[i].p[k][a]) * alpha;
+            }
+            Vec4 w{0, 0, 0, 1.0f};
+            w.x = (p[0] * view[0] + p[1] * view[3] + p[2] * view[6] + view[9]) * FX12;
+            w.y = (p[0] * view[1] + p[1] * view[4] + p[2] * view[7] + view[10]) * FX12;
+            w.z = (p[0] * view[2] + p[1] * view[5] + p[2] * view[8] + view[11]) * FX12;
+            const Vec4 c = view_to_clip(w);
+            v[k].x = c.x; v[k].y = c.y; v[k].z = c.z; v[k].w = c.w;
+            v[k].vx = w.x; v[k].vy = w.y; v[k].vz = w.z; v[k].vw = 1.0f;
+            v[k].u = s.uv[k][0]; v[k].v = s.uv[k][1];
+            v[k].color = s.color[k];
+        }
+        const size_t from = g.tris.size();
+        emit_tri_near(v[0], v[1], v[2]);
+        for (size_t j = from; j < g.tris.size(); ++j) {
+            GxTriangle &t = g.tris[j];
+            t.tex = s.tex >= 0 ? g_world_texs[s.tex] : nullptr;
+            t.tw = t.tex ? s.tw : 0;
+            t.th = t.tex ? s.th : 0;
+            t.tex_id = 0;
+            t.tex_scale = s.tex_scale; t.cull = s.cull; t.alpha = s.alpha; t.wrap = s.wrap;
+            t.translucent = s.translucent; t.mode = s.mode; t.polyid = s.polyid;
+            t.depth_eq = s.depth_eq; t.fog = s.fog; t.depth_tl = s.depth_tl;
+        }
+    }
+    g.proj = proj;
+    g.vp_x = vp[0]; g.vp_y = vp[1]; g.vp_w = vp[2]; g.vp_h = vp[3];
+}
+
+void gx_world_draw(const int32_t view[12]) {
+    if (!g_world_n) return;
+    g_world_proj = g.proj;
+    g_world_vp[0] = g.vp_x; g_world_vp[1] = g.vp_y; g_world_vp[2] = g.vp_w; g_world_vp[3] = g.vp_h;
+    world_emit(view, 1.0f);
 }
 
 int gx_interp_begin(float alpha) {
@@ -10085,6 +10194,11 @@ int gx_interp_begin(float alpha) {
     }
     if (last_group >= 0) g_ip_group_tri1[last_group] = (uint32_t)g.tris.size() + g.grid_subtris;
     g_ip_replaying = 0;
+    if (g_world_n) {
+        int32_t v[12];
+        ip_view_blend(alpha, v);
+        world_emit(v, alpha);
+    }
     return 1;
 }
 

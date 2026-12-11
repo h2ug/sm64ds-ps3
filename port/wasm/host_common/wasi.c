@@ -135,6 +135,36 @@ static void free_listing(Fd *f)
     f->nents = 0;
 }
 
+#ifndef HOST_PS3
+#include "coop.h"
+void wasi_second_player(void)
+{
+    char from[PATH_MAX + 32], to[PATH_MAX + 32], buf[4096];
+    snprintf(from, sizeof from, "%s/settings.json", g_root);
+    snprintf(to, sizeof to, "%s/settings-p2.json", g_root);
+    FILE *a = fopen(from, "rb"), *b = a ? fopen(to, "wb") : NULL;
+    size_t n;
+    while (b && (n = fread(buf, 1, sizeof buf, a)) > 0) fwrite(buf, 1, n, b);
+    if (a) fclose(a);
+    if (b) fclose(b);
+}
+
+int wasi_reopen(void)
+{
+    for (int i = 4; i < MAX_FDS; ++i) {
+        if (!g_fd[i].used || g_fd[i].host < 0) continue;
+        const off_t at = lseek(g_fd[i].host, 0, SEEK_CUR);
+        const int fl = fcntl(g_fd[i].host, F_GETFL);
+        const int h = open(g_fd[i].path, (fl & O_ACCMODE) | O_CLOEXEC);
+        if (h < 0) return 0;
+        lseek(h, at, SEEK_SET);
+        dup2(h, g_fd[i].host);
+        close(h);
+    }
+    return 1;
+}
+#endif
+
 /* ------------------------------------------------------------------ environment */
 static char **g_env;
 static int g_nenv;
@@ -668,6 +698,10 @@ static u32 resolve(u32 dirfd, u32 path, u32 len, char *out)
         n += 1 + tl;
     }
     out[n] = 0;
+#ifndef HOST_PS3
+    char own[PATH_MAX];
+    if (coop_path(out, own, sizeof own)) strcpy(out, own);
+#endif
     return E_SUCCESS;
 }
 

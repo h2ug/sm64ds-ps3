@@ -29,6 +29,7 @@
  *         300-420:@240,600        hold the touch
  *         300-420:stick=0.5,1     left analog stick (+y is up); this plugs in a virtual pad
  *         300:pad=A               pad button: A B X Y START BACK LB RB UP DOWN LEFT RIGHT
+ *         300:pad2=A, stick2=0,1    the same on a second controller
  *         300:win=640x720         Linux: give the window that size, as a player dragging its edge would
  *
  * Headless on Linux: SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy. */
@@ -56,6 +57,7 @@ typedef struct {
     enum Kind kind;
     int vk, x, y;
     uint32_t button;
+    int pad;               /* 0, or 1 for the second controller */
     int on;
 } Entry;
 
@@ -119,12 +121,24 @@ static void parse(const char *script)
             e.kind = K_STICK;
             e.x = (int)(fx * 32767);
             e.y = (int)(fy * 32767);
-            g_has_pad = 1;
+            g_has_pad |= 1;
+        } else if (sscanf(what, "stick2=%lf,%lf", &fx, &fy) == 2) {
+            e.kind = K_STICK;
+            e.x = (int)(fx * 32767);
+            e.y = (int)(fy * 32767);
+            e.pad = 1;
+            g_has_pad |= 2;
+        } else if (!strncmp(what, "pad2=", 5)) {
+            e.kind = K_PAD;
+            e.button = pad_bit(what + 5);
+            if (!e.button) host_fatal("SM64_HOST_SCRIPT: unknown pad button \"%s\"", what + 5);
+            e.pad = 1;
+            g_has_pad |= 2;
         } else if (!strncmp(what, "pad=", 4)) {
             e.kind = K_PAD;
             e.button = pad_bit(what + 4);
             if (!e.button) host_fatal("SM64_HOST_SCRIPT: unknown pad button \"%s\"", what + 4);
-            g_has_pad = 1;
+            g_has_pad |= 1;
         } else if (sscanf(what, "win=%dx%d", &e.x, &e.y) == 2) {
             e.kind = K_WIN;
         } else {
@@ -341,13 +355,13 @@ int aid_key(int vk)
     return 0;
 }
 
-int aid_pad(uint32_t *buttons, int16_t *lx, int16_t *ly)
+int aid_pad(int pad, uint32_t *buttons, int16_t *lx, int16_t *ly)
 {
-    if (!g_has_pad) return 0;
+    if (!(g_has_pad & (1 << pad))) return 0;
     *buttons = 0;
     *lx = *ly = 0;
     for (int i = 0; i < g_n; ++i) {
-        if (!g_e[i].on) continue;
+        if (!g_e[i].on || g_e[i].pad != pad) continue;
         if (g_e[i].kind == K_PAD) *buttons |= g_e[i].button;
         if (g_e[i].kind == K_STICK) {
             *lx = (int16_t)g_e[i].x;

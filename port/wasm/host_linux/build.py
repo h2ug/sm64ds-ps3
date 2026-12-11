@@ -40,7 +40,7 @@ def main():
     gen_flags = ["-O" + a.opt, "-fno-strict-aliasing", "-w"] + inc
     rt_flags = ["-O2", "-g", "-DWASM_RT_TRAP_HANDLER=host_trap"] + inc
     host_flags = ["-O2", "-g", "-Wall", "-Wno-unused-parameter"] + inc + sdl
-    host_h = [os.path.join(COMMON, f) for f in ("host.h", "hostmem.h", "testaid.h")] + [os.path.join(HERE, "port_sdl.h")]
+    host_h = [os.path.join(COMMON, f) for f in ("host.h", "hostmem.h", "testaid.h")] + [os.path.join(HERE, f) for f in ("port_sdl.h", "coop.h")]
 
     def obj(src):
         return os.path.join(objd, os.path.splitext(os.path.basename(src))[0] + ".o")
@@ -49,7 +49,7 @@ def main():
     units += [(src, obj(src), rt_flags, []) for src in (os.path.join(gen.RT, "wasm-rt-impl.c"),
                                                         os.path.join(gen.RT, "wasm-rt-mem-impl.c"))]
     units += [(src, obj(src), host_flags, host_h) for src in
-              [os.path.join(HERE, f) for f in ("main.c", "port_sdl.c")] +
+              [os.path.join(HERE, f) for f in ("main.c", "port_sdl.c", "coop.c")] +
               [os.path.join(COMMON, f) for f in ("wasi.c", "reports.c", "testaid.c")]]
     gen.compile_units(["gcc", "-std=gnu11"], units, gen.generated_headers(w2c), a.j)
     exe = os.path.join(a.out, "sm64ds-linux")

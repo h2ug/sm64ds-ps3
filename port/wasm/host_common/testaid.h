@@ -16,7 +16,8 @@ int aid_wants(void);
 uint32_t aid_present(const uint32_t *px, int w, int h, int pitch);
 int aid_poll(uint32_t *msg, uint32_t *wp, uint32_t *lp);
 int aid_key(int vk);
-int aid_pad(uint32_t *buttons, int16_t *lx, int16_t *ly);
+/* pad: 0 or 1 */
+int aid_pad(int pad, uint32_t *buttons, int16_t *lx, int16_t *ly);
 /* the generic code a window message carries for VK_LSHIFT, VK_RCONTROL, ... */
 int aid_vk_msg(int vk);
 

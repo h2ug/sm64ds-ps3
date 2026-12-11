@@ -369,7 +369,7 @@ u32 w2c_port_pad_read(P *p, u32 index, u32 out)
     if (index != 0) return 0;
     uint32_t b = 0;
     int16_t l[2] = {0, 0}, r[2] = {0, 0};
-    if (aid_pad(&b, &l[0], &l[1])) {
+    if (aid_pad(0, &b, &l[0], &l[1])) {
         st32(out + 0, 1);
         st32(out + 4, b);
         st16(out + 12, (uint16_t)l[0]);
@@ -669,4 +669,11 @@ void ps3_shutdown(void)
         rsxFinish(g_ctx, 1);
     }
     if (g_callback_on) sysUtilUnregisterCallback(SYSUTIL_EVENT_SLOT0);
+}
+
+/* Two players (host_linux/coop.c) need a second copy of the game's memory, which does not fit here. */
+u32 w2c_port_coop(struct w2c_port *p, u32 op, u32 at, u32 n)
+{
+    (void)p; (void)op; (void)at; (void)n;
+    return 0;
 }
