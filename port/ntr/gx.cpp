@@ -987,6 +987,16 @@ void emit_tri_near(const GxVertex &a, const GxVertex &b, const GxVertex &c) {
     // divide is the ordinary one.
     const bool persp = g.proj.m[3] != 0.0f || g.proj.m[7] != 0.0f ||
                        g.proj.m[11] != 0.0f;
+    /* ALL THREE IN FRONT (nearly every triangle): the loop below would copy the corners into in[], copy the
+       survivors into outp[] unchanged (cin is true for each, cin != nin never fires) and fan them as (0, 1, 2), so
+       send them straight on: the same three screen vertices in the same order, without the two copies. */
+    if (near_dist(a, persp) >= 0.0f && near_dist(b, persp) >= 0.0f && near_dist(c, persp) >= 0.0f) {
+        const GxVertex s0 = to_screen(a);
+        const GxVertex s1 = to_screen(b);
+        const GxVertex s2 = to_screen(c);
+        push_screen_tri(s0, s1, s2);
+        return;
+    }
     GxVertex in[3] = {a, b, c};
     GxVertex outp[4];
     int n = 0;

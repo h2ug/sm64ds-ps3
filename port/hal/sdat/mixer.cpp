@@ -1036,13 +1036,22 @@ static void sd_mix_render_body(sd_s16 *dst, int frames)
 
             sd_s16 *o = dst + (done * 2);
             if (g_hq) {
+                /* the voice's position and step in locals for the block (c.pos is written back at every way out, so a
+                   caller sees the same value as when it was updated in place): the same adds in the same order, so the
+                   samples are bit for bit the old ones, but no store to the struct per sample for the s16 stores to
+                   possibly alias. */
+                double pos = c.pos;
+                const double stp = c.step;
+                const sd_u32 ctotal = c.total;
+                const sd_s16 *const pcm = c.pcm;
+                const bool hold = c.hold != 0;
                 for (int k = 0; k < n; k++, o += 2) {
-                    sd_u32 idx = (sd_u32)c.pos;
-                    if (idx >= c.total) {
-                        if (c.loop && c.total > c.loopStart) {
-                            double span = (double)(c.total - c.loopStart);
-                            c.pos = c.loopStart + fmod(c.pos - c.loopStart, span);
-                            idx = (sd_u32)c.pos;
+                    sd_u32 idx = (sd_u32)pos;
+                    if (idx >= ctotal) {
+                        if (c.loop && ctotal > c.loopStart) {
+                            double span = (double)(ctotal - c.loopStart);
+                            pos = c.loopStart + fmod(pos - c.loopStart, span);
+                            idx = (sd_u32)pos;
 #ifndef PORT_ROM_CLEAN
                             if (g_vtOn > 0)
                                 fprintf(g_vtF, "wrap f=%llu ch=%d wave=%p last=%d ls=%d pre=%d g=%.4f\n", g_vtNow + k, i, (const void *)c.pcm,
@@ -1058,14 +1067,14 @@ static void sd_mix_render_body(sd_s16 *dst, int frames)
                         }
                     }
                     double s;
-                    if (c.hold) {
-                        s = (double)c.pcm[idx];
+                    if (hold) {
+                        s = (double)pcm[idx];
                     } else {
-                        const float f = (float)(c.pos - (double)idx);
+                        const float f = (float)(pos - (double)idx);
                         float ym1, y0, y1, y2;
-                        if (idx >= 1 && idx + 2 < c.total) {
-                            ym1 = (float)c.pcm[idx - 1]; y0 = (float)c.pcm[idx];
-                            y1 = (float)c.pcm[idx + 1];  y2 = (float)c.pcm[idx + 2];
+                        if (idx >= 1 && idx + 2 < ctotal) {
+                            ym1 = (float)pcm[idx - 1]; y0 = (float)pcm[idx];
+                            y1 = (float)pcm[idx + 1];  y2 = (float)pcm[idx + 2];
                         } else {
                             ym1 = pcm_at(c, (long long)idx - 1); y0 = pcm_at(c, idx);
                             y1 = pcm_at(c, (long long)idx + 1);  y2 = pcm_at(c, (long long)idx + 2);
@@ -1079,8 +1088,9 @@ static void sd_mix_render_body(sd_s16 *dst, int frames)
                     sd_s32 r = (sd_s32)(o[1] + s * gr);
                     o[0] = (sd_s16)(l < -32768 ? -32768 : (l > 32767 ? 32767 : l));
                     o[1] = (sd_s16)(r < -32768 ? -32768 : (r > 32767 ? 32767 : r));
-                    c.pos += c.step;
+                    pos += stp;
                 }
+                c.pos = pos;
                 continue;
             }
             for (int k = 0; k < n; k++, o += 2) {

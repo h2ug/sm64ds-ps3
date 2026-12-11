@@ -1187,14 +1187,43 @@ void sample_line(const BgLayer &c, int y, const uint32_t *pal32, uint32_t *col,
         const uint32_t rowbase =
             c.screen + ((ty >> 5) * blocks_w) * 0x800 + (ty & 31) * 32 * 2;
         const int wm = c.map_w * 8 - 1;
-        for (int x = 0; x < 256; ++x) {
+        /* A TILE AT A TIME: the map entry and the tile's row of dots are read once per 8 dots (rd32 on a row that is
+           4- or 8-byte aligned: character bases are 16 KB aligned, a 4bpp row is 4 bytes, an 8bpp row 8), then each dot
+           is picked out of the register. Little-endian, so dot fx of a 4bpp row is nibble fx of the word, of an 8bpp row
+           byte fx&3 of word fx>>2: the same bytes the per-dot read of tile_px takes. */
+        int x = 0;
+        while (x < 256) {
             const int px = (x + c.hofs) & wm;
             const int tx = px >> 3;
+            const int fx0 = px & 7;
+            int n = 8 - fx0;
+            if (n > 256 - x) n = 256 - x;
             const uint16_t se = rd16(rowbase + (tx >> 5) * 0x800 + (tx & 31) * 2);
-            int fx = px & 7, fy = fy0;
-            if (se & 0x400) fx = 7 - fx;
-            if (se & 0x800) fy = 7 - fy;
-            ok[x] = tile_px(c, pal32, se & 0x3FF, fx, fy, se, col[x]) ? 1 : 0;
+            const int fy = (se & 0x800) ? 7 - fy0 : fy0;
+            const uint32_t tile = se & 0x3FF;
+            const bool hf = (se & 0x400) != 0;
+            if (c.bpp8) {
+                const uint32_t a = c.chars + tile * 64 + fy * 8;
+                const uint32_t w0 = rd32(a), w1 = rd32(a + 4);
+                const uint32_t extrow = c.ext ? c.ext + ((se >> 12) & 0xF) * 512 : 0;
+                for (int i = 0; i < n; ++i, ++x) {
+                    const int fx = hf ? 7 - (fx0 + i) : fx0 + i;
+                    const uint32_t index = (((fx & 4) ? w1 : w0) >> ((fx & 3) * 8)) & 0xFF;
+                    if (index == 0) { ok[x] = 0; continue; }
+                    ok[x] = 1;
+                    col[x] = extrow ? bgr555(rd16(extrow + index * 2)) : pal32[index];
+                }
+            } else {
+                const uint32_t w = rd32(c.chars + tile * 32 + fy * 4);
+                const uint32_t pb = ((se >> 12) & 0xF) * 16;
+                for (int i = 0; i < n; ++i, ++x) {
+                    const int fx = hf ? 7 - (fx0 + i) : fx0 + i;
+                    const uint32_t index = (w >> (fx * 4)) & 0xF;
+                    if (index == 0) { ok[x] = 0; continue; }
+                    ok[x] = 1;
+                    col[x] = pal32[index + pb];
+                }
+            }
         }
         return;
     }
@@ -1295,6 +1324,7 @@ void scan_fast(SubFramebuffer &fb, uint32_t dispcnt, const uint8_t *skip,
                 fprio[nflat++] = prio;
             }
 
+    const bool simple = !win.any && (bld.off || bld.mode == 0);
     uint32_t lcol[4][256];
     uint8_t lok[4][256];
     for (int y = 0; y < SUB_H; ++y) {
@@ -1303,6 +1333,22 @@ void scan_fast(SubFramebuffer &fb, uint32_t dispcnt, const uint8_t *skip,
                 sample_line(bgs[bg], y, pal32, lcol[bg], lok[bg]);
         const ObjPixel *orow = obj[y];
         for (int x = 0; x < SUB_W; ++x) {
+            const ObjPixel &o0 = orow[x];
+            /* THE COMMON CASE: no window, no colour effect, and no semi-transparent sprite here -- the resolve is just
+               the nearest layer's colour (blend_apply returns its top unchanged), so take it without the pair of
+               colours, ids and limits the general walk keeps. */
+            if (simple && (bld.off || !(o0.hit && o0.semi))) {
+                uint32_t c = backdrop;
+                bool objpend = o0.hit;
+                for (int k = 0; k <= nflat; ++k) {
+                    if (objpend && (k == nflat || o0.prio <= fprio[k])) { c = o0.color; break; }
+                    if (k == nflat) break;
+                    const int bg = flat[k];
+                    if (lok[bg][x]) { c = lcol[bg][x]; break; }
+                }
+                fb.px[y][x] = apply_bright(c, br);
+                continue;
+            }
             const unsigned mask = win.any ? window_mask(win, x, y, objwin) : 0x3Fu;
             uint32_t col[2] = {backdrop, backdrop};
             int id[2] = {5, 5};
