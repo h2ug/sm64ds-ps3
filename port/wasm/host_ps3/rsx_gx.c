@@ -81,7 +81,7 @@ static Tex g_tex[TEX_MAX];
 static u32 g_ntex, g_gen, g_tex_bytes;
 static u32 g_label, g_frame;
 static s32 g_w, g_h, g_stride;
-static struct { u32 n, tris, draws, refused, uploads; u64 build, wait, copy; } g_st;
+static struct { u32 n, tris, draws, refused, uploads; u64 build, wait, copy, wait_max; } g_st;
 
 static inline float f32at(u32 a) { float v; memcpy(&v, mem_at(a, 4), 4); return v; }
 static inline float bits(u32 u) { float v; memcpy(&v, &u, 4); return v; }
@@ -655,6 +655,7 @@ void w2c_port_gpu_read(struct w2c_port *p, u32 fb, u32 cover)
     for (s32 y = 0; y < g_h; ++y)
         row_read(g_back + (u32)y * (pitch / 4), fb + (u32)(y * g_stride) * 4, cover + (u32)(y * g_stride), (u32)g_w);
     g_st.wait += t1 - t0;
+    if (t1 - t0 > g_st.wait_max) g_st.wait_max = t1 - t0;
     g_st.copy += __gettime() - t1;
     if (g_st.n >= 900) rsx_gx_report();
 }
@@ -667,5 +668,7 @@ void rsx_gx_report(void)
              "%u textures, %.1f MB, %u new; %u pictures refused\n", (unsigned)g_st.n, (unsigned)(g_st.tris / g_st.n),
              (unsigned)(g_st.draws / g_st.n), (double)g_st.build * ms, (double)g_st.wait * ms, (double)g_st.copy * ms,
              (unsigned)g_ntex, g_tex_bytes / 1048576.0, (unsigned)g_st.uploads, (unsigned)g_st.refused);
+    host_log("[rsx] the processor's slowest wait for the chip: %.2f ms (the mean above is the chip's time less what the processor did meanwhile)\n",
+             (double)g_st.wait_max * ms * g_st.n);
     memset(&g_st, 0, sizeof g_st);
 }

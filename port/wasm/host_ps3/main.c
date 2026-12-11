@@ -179,11 +179,13 @@ void host_fatal(const char *fmt, ...)
 }
 
 static void fibers_report(void);
+static void par_report(void);
 
 void host_exit(int code)
 {
     fibers_report();
     rsx_gx_report();
+    par_report();
     u32 left;
     ps3_memory(NULL, &left);
     host_log("[ps3] memory: the program's data and heap came to %u MB; %u MB are free\n", (unsigned)ps3_heap_mb(), (unsigned)(left >> 20));
@@ -335,9 +337,24 @@ static struct {
     int n;
 } g_job;
 
+/* The load meter for the two threads: ticks of the time base that each spent running a job, and ticks the caller
+   spent waiting for the other one to finish. */
+static struct { u64 jobs, run[MAX_WORKERS], wait; } g_par;
+
+static void par_report(void)
+{
+    if (!g_par.jobs) return;
+    double ms = 1000.0 / (double)sysGetTimebaseFrequency() / (double)g_par.jobs;
+    host_log("[ps3] two threads, %u jobs: the caller ran %.2f ms a job, the second thread %.2f ms, the caller waited %.2f ms for it\n",
+             (unsigned)g_par.jobs, (double)g_par.run[0] * ms, (double)g_par.run[1] * ms, (double)g_par.wait * ms);
+}
+
+
 static void job_run(w2c_sm64 *inst, int id)
 {
+    u64 t0 = __gettime();
     ((void (*)(void *, u32, u32, u32))g_job.fn->func)(inst, g_job.ctx, (u32)id, (u32)g_job.n);
+    g_par.run[id] += __gettime() - t0;   /* each thread adds to its own cell */
 }
 
 static int sem_make(sys_sem_t *s)
@@ -400,9 +417,12 @@ void w2c_port_run_parallel(struct w2c_port *p, u32 fn, u32 ctx, u32 n, u32 stack
     __sync_synchronize();
     for (u32 i = 1; i < n; ++i) sysSemPost(g_wk[i].go, 1);
     job_run(&g_inst, 0);
+    u64 w0 = __gettime();
     for (u32 i = 1; i < n; ++i)
         while (sysSemWait(g_wk_done, 0)) {
         }
+    g_par.wait += __gettime() - w0;
+    ++g_par.jobs;
     __sync_synchronize();
 }
 
