@@ -688,7 +688,7 @@ const Row *game_rows(int *n)
 
 /* DISPLAY is built per call: the Frame rate row is there only when this build's settings_live has a FrameRate row (another lane makes it
    live; until then it stays a launcher setting and the note says so) */
-Row g_disp_rows[16];
+Row g_disp_rows[20];
 int g_disp_n;
 const Row *display_rows(int *n)
 {
@@ -709,6 +709,13 @@ const Row *display_rows(int *n)
         if (res_n > 5 && !port_gpu_raster_active())
             g_disp_rows[k++] = Row{ R_NOTE, "1080p and up need the graphics card.", -1, -1, 0, 0, 0 };
     }
+#if defined(PORT_PLATFORM_WASM)
+    {   /* live: tests/walk_window.cpp host_shape_sync */
+        static const char *const SHAPE_LABELS[] = { "4:3 (DS)", "Fit window", "16:9", "16:10", "21:9", "32:9", "1:1", "8:9 (half TV)", "9:16" };
+        static const int SHAPE_VALS[] = { 0, HOST_SHAPE_WINDOW, 1778, 1600, 2333, 3556, 1000, 889, 563 };
+        g_disp_rows[k++] = Row{ R_CHOICE, "Screen shape", SL_SHAPE, -1, 0, SHAPE_LABELS, 9, SHAPE_VALS };
+    }
+#endif
     g_disp_rows[k++] = Row{ R_CHECK, "Minigame screen gap", SL_MINIGAME_GAP, -1, 0, 0, 0 };
     g_disp_rows[k++] = Row{ R_CHOICE, "Gap look", SL_GAP_LOOK, -1, 0, GAPLOOK_LABELS, 3 };
     g_disp_rows[k++] = Row{ R_CHOICE, "Gap color", SL_GAP_COLOR, -1, 0, GAPCOLOR_LABELS, 6 };
@@ -736,7 +743,13 @@ const Row *display_rows(int *n)
     if (has_rate) g_disp_rows[k++] = Row{ R_CHOICE, "Frame rate", fr, -1, 0, RATE_LABELS, (int)(sizeof RATE_VALS / sizeof RATE_VALS[0]), RATE_VALS };
     g_disp_rows[k++] = Row{ R_CHECK, "FPS counter", SL_SHOW_FPS, -1, 0, 0, 0 };
     if (has_rate) {
-        g_disp_rows[k++] = Row{ R_NOTE, "Aspect ratio and the other picture options", -1, -1, 0, 0, 0 };
+        g_disp_rows[k++] = Row{ R_NOTE, 
+#if defined(PORT_PLATFORM_WASM)
+            "The other picture options"
+#else
+            "Aspect ratio and the other picture options"
+#endif
+            , -1, -1, 0, 0, 0 };
         g_disp_rows[k++] = Row{ R_NOTE, "are set in the launcher.", -1, -1, 0, 0, 0 };
     } else {
         g_disp_rows[k++] = Row{ R_NOTE, "Frame rate, aspect ratio and the other picture", -1, -1, 0, 0, 0 };

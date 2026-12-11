@@ -341,6 +341,8 @@ u32 w2c_port_poll_event(P *p, u32 ev)
 {
     (void)p;
     if (!g_sdl_up || !mem_ok(ev, 12)) return 0;
+    int aw, ah;
+    if (g_win && aid_window(&aw, &ah)) SDL_SetWindowSize(g_win, aw, ah);
     u32 amsg, awp, alp;
     if (aid_poll(&amsg, &awp, &alp)) {
         st32(ev, amsg);

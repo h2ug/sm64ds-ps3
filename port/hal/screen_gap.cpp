@@ -358,6 +358,7 @@ const ntr::StackLayout *hal_screen_layout(void)
     const int setgen = host_settings_gen();
 
     const int was_h = g_have ? g_lay.h : 0;
+    const int was_w = g_have ? g_lay.w : 0;     /* PS3 port: the shape can change while the game runs */
     g_raw = want;
     g_head = head;
     g_shift = shift;
@@ -404,7 +405,7 @@ const ntr::StackLayout *hal_screen_layout(void)
        window and re-shapes the DIB header off this counter, and a scene change
        that keeps the same G changes the band's CONTENT and not its size, so
        stepping it there would ask for a resize to the size it already is. */
-    if (g_lay.h != was_h) ++g_gen;
+    if (g_lay.h != was_h || g_lay.w != was_w) ++g_gen;
     {
         /* THE SUFFIX NAMES WHICH OF THE THREE THINGS HAPPENED TO G, and it has
            to, because since the ONE HINGE ruling `want != raw` has two causes

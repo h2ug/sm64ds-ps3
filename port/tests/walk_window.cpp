@@ -5605,6 +5605,10 @@ static void sp_draw(int stacked, uint32_t *stack_img, ntr::Framebuffer &fb)
         hal_sub_screen_stacked_size(&iw, &ih);
         px = stack_img + (size_t)hal_sub_screen_stacked_top_y() * (size_t)iw;
         stride = iw;
+#if defined(PORT_PLATFORM_WASM)
+        /* a tall picture holds both screens in its own height: the page belongs to the upper one */
+        if (ntr::tall) { settings_page_draw(px, stride, ntr::active_w, hal_screen_layout()->top_h); return; }
+#endif
     }
     settings_page_draw(px, stride, ntr::active_w, ntr::active_h);
 }
@@ -12618,10 +12622,49 @@ static void padmenu_feed(int pad_live, const XPad *pad)
 #endif
 }
 
+#if defined(PORT_PLATFORM_WASM)
+/* PS3 port: THE PICTURE'S SHAPE, LIVE. Both frame loops call this after their messages and
+   before anything of the frame is drawn. The buffers have the largest size from the start, so
+   a new shape only moves how much of them is used; everything that draws reads that size
+   afresh. Kept from the last frame and no longer true: the recorded 3D that the pictures
+   between two steps are blended from (its corners are in screen pixels), so the next step
+   shows its own picture only. The stacked layout sees the new size by itself (hal/screen_gap.cpp). */
+static void host_shape_sync(HWND hwnd)
+{
+    static int was = -1, was_w, was_h;
+    const int v = host_setting_shape();
+    int cw = 0, ch = 0;
+    if (v == HOST_SHAPE_WINDOW) {
+        RECT cr;
+        if (!hwnd || !W.GetClientRect_ || !W.GetClientRect_(hwnd, &cr)) return;
+        cw = cr.right - cr.left;
+        ch = cr.bottom - cr.top;
+        if (cw < 64 || ch < 64) return;      /* minimized */
+    }
+    if (v == was && cw == was_w && ch == was_h) return;
+    const int first = was < 0;
+    was = v;
+    was_w = cw;
+    was_h = ch;
+    if (first && v != HOST_SHAPE_WINDOW) return;             /* main() has set it */
+    const double a = v == HOST_SHAPE_WINDOW ? (double)cw / ch : host_setting_aspect();
+    const int ow = ntr::active_w, oh = ntr::active_h;
+    ip_pend_flush();
+    ntr::configure_aspect(a, host_setting_render_scale());
+    if (ntr::active_w == ow && ntr::active_h == oh) return;
+    ntr::gx_interp_invalidate();
+    g_ip_tick_ok = 0;
+    fprintf(stderr, "[shape] the picture is %dx%d now (it was %dx%d)\n", ntr::active_w, ntr::active_h, ow, oh);
+}
+#endif
+
 static int scene_host_input_frame(HWND hwnd, int frame, XPad *pad,
                                   int *focus_was)
 {
     if (pump_messages()) return 1;   /* PAUSE2: a window drag no longer stops this loop */
+#if defined(PORT_PLATFORM_WASM)
+    host_shape_sync(hwnd);
+#endif
     /* the focus edge, read once a frame BEFORE any key is. Coming back,
        every key starts stale; going away needs no work, because key_live
        is already returning released. */
@@ -14902,6 +14945,9 @@ int main(void)
            below, read by the level pass, the player draws and phase 5. */
         int geo_keep = 0;
         if (pump_messages()) { host_settings_save_flush(); return 0; }   /* PAUSE2: a window drag no longer stops this loop */
+#if defined(PORT_PLATFORM_WASM)
+        host_shape_sync(g_present_hwnd);
+#endif
 #ifndef PORT_ROM_CLEAN
         list_click_test_apply(frame);   /* MOUSELOCK1: the proof knob's click lands where a pumped WM_LBUTTONDOWN does */
 #endif

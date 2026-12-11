@@ -405,6 +405,16 @@ const char *host_setting_launcher_nick(void);
    SM64DS_WIDESCREEN still works as the legacy boolean (0 native, anything else
    16:9) and is consulted only when SM64DS_ASPECT is unset. */
 double host_setting_aspect(void);
+#if defined(PORT_PLATFORM_WASM)
+/* PS3 port: THE SHAPE CAN CHANGE WHILE THE GAME RUNS. The settings page's "Screen shape" row
+   stores it in thousandths (0 = the DS's 4:3, 1778 = 16:9, 889 = half of a 16:9 screen), and
+   HOST_SHAPE_WINDOW means "whatever shape the window has" (settings.json: "Aspect": "window").
+   host_setting_aspect answers 0 for that one; tests/walk_window.cpp's host_shape_sync asks
+   here at the top of every frame and calls ntr::configure_aspect again when the answer moved. */
+enum { HOST_SHAPE_WINDOW = 1 };
+int host_setting_shape(void);
+int host_setting_set_shape(int thousandths);
+#endif
 
 
 

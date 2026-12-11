@@ -6,6 +6,8 @@
 
 void aid_init(void);
 uint32_t aid_shown(void);
+/* 1 once when the script asks for another window size */
+int aid_window(int *w, int *h);
 /* Will the picture that comes now be saved? A host that has no copy of it at hand only
    has to make one then. */
 int aid_wants(void);

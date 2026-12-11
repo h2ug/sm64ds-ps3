@@ -29,6 +29,7 @@
  *         300-420:@240,600        hold the touch
  *         300-420:stick=0.5,1     left analog stick (+y is up); this plugs in a virtual pad
  *         300:pad=A               pad button: A B X Y START BACK LB RB UP DOWN LEFT RIGHT
+ *         300:win=640x720         Linux: give the window that size, as a player dragging its edge would
  *
  * Headless on Linux: SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy. */
 #include <stdio.h>
@@ -49,7 +50,7 @@
 
 #define TAP 6
 
-enum Kind { K_KEY, K_TOUCH, K_STICK, K_PAD };
+enum Kind { K_KEY, K_TOUCH, K_STICK, K_PAD, K_WIN };
 typedef struct {
     uint32_t from, to;
     enum Kind kind;
@@ -124,6 +125,8 @@ static void parse(const char *script)
             e.button = pad_bit(what + 4);
             if (!e.button) host_fatal("SM64_HOST_SCRIPT: unknown pad button \"%s\"", what + 4);
             g_has_pad = 1;
+        } else if (sscanf(what, "win=%dx%d", &e.x, &e.y) == 2) {
+            e.kind = K_WIN;
         } else {
             e.kind = K_KEY;
             for (char *c = what; *c; ++c)
@@ -164,6 +167,18 @@ void aid_init(void)
 }
 
 uint32_t aid_shown(void) { return g_shown; }
+
+int aid_window(int *w, int *h)
+{
+    for (int i = 0; i < g_n; ++i) {
+        if (g_e[i].kind != K_WIN || g_e[i].on || g_shown < g_e[i].from) continue;
+        g_e[i].on = 1;
+        *w = g_e[i].x;
+        *h = g_e[i].y;
+        return 1;
+    }
+    return 0;
+}
 
 /* SM64_HOST_BURST */
 #define BURST_MAX 240
@@ -282,6 +297,7 @@ uint32_t aid_present(const uint32_t *px, int w, int h, int pitch)
     for (int i = 0; i < g_n; ++i) {
         Entry *e = &g_e[i];
         int on = g_shown >= e->from && g_shown < e->to;
+        if (e->kind == K_WIN) continue;      /* aid_window */
         if (on == e->on) continue;
         e->on = on;
         uint32_t at = (uint32_t)(uint16_t)e->x | ((uint32_t)(uint16_t)e->y << 16);

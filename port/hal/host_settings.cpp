@@ -864,6 +864,10 @@ int g_peach_jingle = 1;
    the settings read live, a mid-run change cannot take. The only reader is
    walk_window's boot, which calls ntr::configure_aspect(host_setting_aspect()). */
 double g_aspect = 0.0;
+#if defined(PORT_PLATFORM_WASM)
+int g_shape_window = 0;          /* "Aspect": "window" */
+int g_shape_touched = 0;         /* picked on the page: goes before SM64DS_ASPECT from then on */
+#endif
 
 int g_vs_luigi_seconds = 0;
 
@@ -1587,6 +1591,10 @@ void load_once(void)
             if (!json_value(text, "Aspect") && json_bool(text, "Widescreen", 0))
                 a = 16.0 / 9.0;
             g_aspect = aspect_sanitise(a);
+#if defined(PORT_PLATFORM_WASM)
+            char word[16];
+            g_shape_window = json_str(text, "Aspect", word, sizeof word) && !strcmp(word, "window");
+#endif
         }
         {
             char who[24];
@@ -2355,10 +2363,14 @@ extern "C" double host_setting_aspect(void)
             env = (e[0] == '0' && e[1] == 0) ? 0.0 : 16.0 / 9.0;
         }
     }
+#if defined(PORT_PLATFORM_WASM)
+    if (g_shape_touched) return g_aspect;
+#endif
     if (env >= 0.0) return env;
     load_once();
     return g_aspect;
 }
+
 
 
 
@@ -2651,6 +2663,36 @@ extern "C" int host_settings_save_flush(void) { return pending_flush(); }
 extern "C" void host_settings_session_only(void) { g_session_only = 1; g_npend = 0; }
 extern "C" int host_settings_ctl_gen(void) { return g_ctl_gen; }
 extern "C" int host_settings_cam_gen(void) { return g_cam_gen; }
+
+#if defined(PORT_PLATFORM_WASM)
+extern "C" int host_setting_shape(void)
+{
+    const double a = host_setting_aspect();
+    if (g_shape_window && (g_shape_touched || !getenv("SM64DS_ASPECT"))) return HOST_SHAPE_WINDOW;
+    return (int)(a * 1000.0 + 0.5);
+}
+extern "C" int host_setting_set_shape(int v)
+{
+    load_once();
+    g_shape_touched = 1;
+    g_shape_window = v == HOST_SHAPE_WINDOW;
+    if (g_shape_window) {
+        g_aspect = 0.0;
+        queue_word("Aspect", "window");
+        return 1;
+    }
+    /* the usual ratios exactly, not to three places */
+    static const struct { int v; double a; } EXACT[] = {
+        {1778, 16.0 / 9.0}, {2333, 21.0 / 9.0}, {3556, 32.0 / 9.0}, {889, 8.0 / 9.0}, {563, 9.0 / 16.0}};
+    double a = v / 1000.0;
+    for (const auto &e : EXACT) if (e.v == v) a = e.a;
+    g_aspect = aspect_sanitise(a);
+    char b[32];
+    snprintf(b, sizeof b, "%.7f", g_aspect);
+    queue_save("Aspect", b);
+    return 1;
+}
+#endif
 
 /* SETFIX1 (G4): the pause must stay reachable, so Start cannot be unbound on
    the keyboard and the pad at the same time. The reason is kept for the page. */

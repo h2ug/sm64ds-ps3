@@ -103,6 +103,9 @@ static const SlInfo INFO[] = {
     { "CameraStickAccel",       SL_KIND_PERCENT, 0, 10, 0, 0, 1 },    /* SKYCAM1: tenths of a second, 0 instant */
     { "CameraStickDecel",       SL_KIND_PERCENT, 0, 10, 0, 0, 1 },    /* SKYCAM1: tenths of a second, 0 instant */
     { "ShowFps",                SL_KIND_BOOL,    0, 1, 0, 0, 1 },     /* the fps counter (F3) */
+#if defined(PORT_PLATFORM_WASM)
+    { "Aspect",                 SL_KIND_PERCENT, 0, 4000, 0, 0, 1 },  /* host_setting_shape */
+#endif
 };
 
 /* INFO[] is positional: row i describes id i. If a host key or pad is added (HOST_KEY_COUNT / HOST_PAD_COUNT move, for example
@@ -158,6 +161,9 @@ int sl_get(int id)
     case SL_CAMERA_STICK_ACCEL: return host_setting_camera_stick_accel();
     case SL_CAMERA_STICK_DECEL: return host_setting_camera_stick_decel();
     case SL_SHOW_FPS:           return host_setting_show_fps();
+#if defined(PORT_PLATFORM_WASM)
+    case SL_SHAPE:              return host_setting_shape();
+#endif
     case SL_MINIGAME_HIRES:     return host_setting_minigame_hires();
     case SL_MINIGAME_UPSCALE:   return host_setting_minigame_upscale();
     case SL_RENDER_SCALE:       return host_setting_render_scale_saved();
@@ -203,6 +209,9 @@ int sl_set(int id, int v)
     case SL_CAMERA_STICK_ACCEL: return host_setting_set_camera_stick_accel(v);
     case SL_CAMERA_STICK_DECEL: return host_setting_set_camera_stick_decel(v);
     case SL_SHOW_FPS:           return host_setting_set_show_fps(v);
+#if defined(PORT_PLATFORM_WASM)
+    case SL_SHAPE:              return host_setting_set_shape(v);
+#endif
     case SL_MINIGAME_HIRES:     return host_setting_set_minigame_hires(v);
     case SL_MINIGAME_UPSCALE:   return host_setting_set_minigame_upscale(v);
     case SL_RENDER_SCALE:

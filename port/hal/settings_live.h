@@ -64,6 +64,9 @@ enum SlId {
     SL_CAMERA_STICK_ACCEL,      /* int 0..10: CameraStickAccel, tenths of a second for the right stick's camera turn to reach full speed (SKYCAM1); 0 */
     SL_CAMERA_STICK_DECEL,      /* int 0..10: CameraStickDecel, tenths of a second for it to stop after the stick is let go (SKYCAM1); 0 */
     SL_SHOW_FPS,                /* bool: ShowFps, the small fps counter (also F3); off by default */
+#if defined(PORT_PLATFORM_WASM)
+    SL_SHAPE,                   /* int: the picture's shape in thousandths, 0 the DS's, HOST_SHAPE_WINDOW the window's; live */
+#endif
     SL_COUNT
 };
 
