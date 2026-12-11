@@ -127,12 +127,26 @@ struct _gcmCtxData *ps3_rsx(void) { return g_ctx; }
 
 /* Until the last picture is on the screen, its buffer, the chip's commands and g_pic are in
    use. Returns the milliseconds that took. */
+static int g_chip_dead;   /* the chip stopped answering: nothing may wait for it any more */
+static int g_flips, g_fake_hang = -2;   /* SM64_HOST_FAKE_HANG=n: the screen stops refreshing after n swaps (a test of the above) */
+
+void ps3_chip_dead(void)
+{
+    if (!g_chip_dead) host_log("[ps3] the graphics chip does not answer: the program stops waiting for it and ends\n");
+    g_chip_dead = 1;
+}
+
 static double flip_wait(void)
 {
-    if (!g_flipping) return 0;
+    if (!g_flipping || g_chip_dead) return 0;
     double t = now_ms();
-    for (int i = 0; gcmGetFlipStatus() != 0; ++i) {
+    if (g_fake_hang == -2) g_fake_hang = getenv("SM64_HOST_FAKE_HANG") ? atoi(getenv("SM64_HOST_FAKE_HANG")) : -1;
+    for (int i = 0; gcmGetFlipStatus() != 0 || (g_fake_hang >= 0 && g_flips > g_fake_hang); ++i) {
         if (i == 5000) host_log("[ps3] screen: no refresh for a second\n");
+        if (i == 50000) {   /* ten seconds: a refresh takes 17 ms, so it is not coming */
+            ps3_chip_dead();
+            return now_ms() - t;
+        }
         sysUsleep(200);
     }
     gcmResetFlipStatus();
@@ -151,6 +165,7 @@ static void flip(void)
     /* no gcmSetWaitFlip: the chip goes on with the next 3D picture (rsx_gx.c), which touches
        neither screen buffer; the next present waits for this swap (flip_wait) */
     g_flipping = 1;
+    ++g_flips;
     g_back ^= 1;
 }
 
@@ -231,6 +246,7 @@ u32 w2c_port_present(P *p, u32 src, u32 sw, u32 sh, u32 stride_u, u32 dx, u32 dy
         aid = aid_present(NULL, (int)sw, (int)sh, 0);
     }
     double waited = flip_wait();
+    if (g_chip_dead) host_fatal("the screen stopped refreshing, so the program ends instead of hanging");
     ps3_room(512);
     u32 pitch = (sw * 4 + 63) & ~63u;
     for (u32 y = 0; y < sh; ++y) {
@@ -676,11 +692,12 @@ static void on_answer(msgButton button, void *user)
 void ps3_dialog(const char *text)
 {
     /* a test run has nobody to close it; without a screen there is nothing to show it on */
-    if (!g_ctx || host_turbo() || getenv("SM64_HOST_FRAMES")) return;
+    if (!g_ctx || g_chip_dead || host_turbo() || getenv("SM64_HOST_FRAMES")) return;
     if (msgDialogOpen2(MSG_DIALOG_NORMAL | MSG_DIALOG_BTN_TYPE_OK | MSG_DIALOG_DISABLE_CANCEL_ON, text, on_answer, NULL, NULL)) return;
-    while (!g_answer && g_close != 1) {   /* it is drawn at the swaps */
+    while (!g_answer && g_close != 1 && !g_chip_dead) {   /* it is drawn at the swaps */
         system_look();
         flip_wait();
+        if (g_chip_dead) break;
         flip();
     }
 }
@@ -691,10 +708,12 @@ void ps3_shutdown(void)
     if (once++) return;
     w2c_port_audio_close(NULL);
     if (g_pads_on) ioPadEnd();
-    if (g_ctx) {
+    if (g_ctx && !g_chip_dead) {   /* a chip that stopped answering is left alone: waiting for it is how this would never end */
         flip_wait();
-        gcmSetWaitFlip(g_ctx);
-        rsxFinish(g_ctx, 1);
+        if (!g_chip_dead) {
+            gcmSetWaitFlip(g_ctx);
+            rsxFinish(g_ctx, 1);
+        }
     }
     if (g_callback_on) sysUtilUnregisterCallback(SYSUTIL_EVENT_SLOT0);
 }

@@ -19,6 +19,7 @@ struct _gcmCtxData *ps3_rsx(void);       /* the chip's command buffer, NULL with
 int ps3_room(u32 words);                 /* makes room in it; 0: more than it holds */
 void ps3_video_open(void);
 void ps3_dialog(const char *text);       /* shows text until the player closes it */
+void ps3_chip_dead(void);                 /* the chip does not answer: nothing waits for it any more */
 void ps3_shutdown(void);                 /* picture, sound and pads off, in that order */
 
 #endif

@@ -646,6 +646,7 @@ void w2c_port_gpu_read(struct w2c_port *p, u32 fb, u32 cover)
     u64 t0 = __gettime(), t1;
     vu32 *label = (vu32 *)gcmGetLabelAddress(LABEL);
     for (u32 i = 0; *label != g_label; ++i) {
+        if (i == 100000) ps3_chip_dead();
         if (i == 100000) host_fatal("the graphics chip has not finished a picture for seconds (%u, not %u)", (unsigned)*label, (unsigned)g_label);
         sysUsleep(30);
     }
