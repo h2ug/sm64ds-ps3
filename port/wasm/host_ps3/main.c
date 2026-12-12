@@ -81,6 +81,11 @@ void host_console(int fd, const void *text, size_t n)
     say(text, n);
 }
 
+void host_log_sync(void)
+{
+    if (g_log >= 0) fsync(g_log);
+}
+
 /* ---------------------------------------------------------------------- clocks */
 uint64_t host_clock_ns(int realtime)
 {
@@ -95,12 +100,18 @@ uint64_t host_clock_ns(int realtime)
     return t / hz * 1000000000ull + t % hz * 1000000000ull / hz;
 }
 
+static double g_slept;   /* ms, all of them: the speed test takes the game's pacing out of its work */
+
 void host_sleep_ns(uint64_t ns)
 {
+    u64 t = host_clock_ns(0);
     for (; ns >= 1000000000ull; ns -= 1000000000ull) sysUsleep(1000000);
     if (ns >= 1000) sysUsleep((u32)(ns / 1000));
     else sysThreadYield();
+    g_slept += (double)(host_clock_ns(0) - t) / 1e6;
 }
+
+double host_slept_ms(void) { return g_slept; }
 
 /* ------------------------------------------------------------------ end of the run */
 const char *host_place(const void *pc, char *buf, size_t cap)
@@ -153,7 +164,7 @@ static __attribute__((noreturn)) void stop(const char *what)
     if (again++) leave(72);
     backtrace_here();
     if (g_log >= 0) fsync(g_log);
-    ps3_dialog(what);
+    if (!speed_end(what)) ps3_dialog(what);
     leave(71);
 }
 
@@ -190,6 +201,7 @@ void host_exit(int code)
     ps3_memory(NULL, &left);
     host_log("[ps3] memory: the program's data and heap came to %u MB; %u MB are free\n", (unsigned)ps3_heap_mb(), (unsigned)(left >> 20));
     host_log("[ps3] the program ends (%d)\n", code);
+    speed_end(code ? "the game ended with an error" : NULL);
     leave(code);
 }
 
@@ -456,6 +468,34 @@ static void options_read(void)
     }
 }
 
+/* The speed test starts the same way every time (speedtest.c, build.py PACKAGES): SM64_HOST_SETTINGS_FROM=FILE
+   puts that file of the folder over settings.json first (a run may change the settings it saves), and
+   SM64_HOST_FRESH=1 takes the save away. */
+static void fresh_start(void)
+{
+    char a[700], b[700];
+    const char *from = getenv("SM64_HOST_SETTINGS_FROM");
+    if (from && *from) {
+        snprintf(a, sizeof a, "%s/%s", g_ps3_dir, from);
+        snprintf(b, sizeof b, "%s/settings.json", g_ps3_dir);
+        static char text[16384];
+        int f = open(a, O_RDONLY);
+        ssize_t n = f >= 0 ? read(f, text, sizeof text) : -1;
+        if (f >= 0) close(f);
+        int t = n > 0 ? open(b, O_WRONLY | O_CREAT | O_TRUNC, 0666) : -1;
+        if (t >= 0) {
+            if (write(t, text, (size_t)n) != n) n = -1;
+            close(t);
+        }
+        host_log("[ps3] settings.json %s %s\n", t >= 0 && n > 0 ? "made from" : "could not be made from", from);
+    }
+    const char *e = getenv("SM64_HOST_FRESH");
+    if (e && atoi(e)) {
+        snprintf(a, sizeof a, "%s/save/sm64ds.sav", g_ps3_dir);
+        if (!unlink(a)) host_log("[ps3] the save is taken away for a fresh start\n");
+    }
+}
+
 int main(int argc, const char *argv[])
 {
     /* installed: /dev_hdd0/game/<id>/USRDIR; started by itself: the folder it is in */
@@ -465,6 +505,8 @@ int main(int argc, const char *argv[])
     log_open();
     host_log("[ps3] folder %s (started as %s)\n", g_ps3_dir, argc > 0 && argv[0] ? argv[0] : "?");
     options_read();
+    fresh_start();
+    speed_on();   /* says what the speed test's parts are, if this is one */
     g_trace = getenv("SM64_HOST_TRACE") && atoi(getenv("SM64_HOST_TRACE"));
     if (!wasi_init(g_ps3_dir)) host_fatal("The folder %s cannot be read.", g_ps3_dir);
     aid_init();

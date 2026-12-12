@@ -4,7 +4,9 @@
 usage: build.py [--wasm PATH] [--out DIR] [-j N] [--pkg] [--checked]
   --wasm  the linked module (default: build-wasm-ps3/walk_window, from PORT_WASM_PS3=1 port/wasm/build.sh)
   --out   where everything goes (default: build-wasm/ps3)
-  --pkg   also make OUT/sm64ds.pkg, to install on the console or in RPCS3
+  --pkg   also make the packages in OUT/packages, to install on the console or in RPCS3 (PACKAGES below:
+          the game, and the speed tests, each a game of its own), and the same in the other package
+          format in OUT/packages/debug, for a console whose installer refuses the first
   --checked  compare every memory access and function pointer, as the Linux build does. Slow.
 
 OUT/game/ is laid out like the installed game: boot OUT/game/USRDIR/EBOOT.BIN in RPCS3, or
@@ -17,6 +19,7 @@ Needs the PSL1GHT SDK: $PS3DEV, or ~/ps3dev. What is changed in the generated C:
 host_common/w2cgen.py."""
 import argparse
 import glob
+import json
 import os
 import re
 import shutil
@@ -47,6 +50,28 @@ WASM_RT = ["-DWABT_BIG_ENDIAN=1",
            "-DWASM_RT_USE_MMAP=0", "-DWASM_RT_MEMCHECK_BOUNDS_CHECK=1", "-DWASM_RT_MEMCHECK_GUARD_PAGES=0",
            "-DWASM_RT_NONCONFORMING_UNCHECKED_STACK_EXHAUSTION=1"]
 LIBS = ["-lgcm_sys", "-lrsx", "-lsysutil", "-lio", "-laudio", "-lrt", "-llv2", "-lm"]
+
+# What --pkg makes, each a game of its own on the console. The speed tests (speedtest.c) play by themselves,
+# the same way every time: the title, the file select, a jump into the first level, where the camera turns
+# round and round; there the old way of getting the picture to the screen and 60 a second follow. At the
+# end they show a page of numbers to photograph, and put it with the log on a USB stick. The new way comes
+# before and after the old one, so that what changes in the level over time does not decide the comparison.
+# Picture numbers are the test aid's (testaid.c); FRAME_RATE_SCRIPT counts the game's own steps, of which the
+# menus have few: the switch to 60 comes between the last part at 30 and the one at 60 (checked in a run's
+# log: "[fl-script] f2890" falls between "[speed] part 4 ... ends" and "part 5 ... begins").
+SPEED_RUN = ["SM64_HOST_SCRIPT=120:pad=A 760:pad=A 940:pad=A 1400-6600:pad=RB", "SM64DS_LIVE_WARP=1@1200",
+             "SM64DS_FRAME_RATE_SCRIPT=1:30,2890:60", "SM64_HOST_FRAMES=6600",
+             "SM64_HOST_SETTINGS_FROM=speedtest.json", "SM64_HOST_FRESH=1"]
+SPEED_PARTS = ("Menus,60,200,1150;Level,30,1500,2300;Level old way,30,2300,3100,old;Level again,30,3100,3900;"
+               "Level 60,60,4100,6500")
+PACKAGES = [
+    # file, title id, title on the console, settings over settings.json, lines of options.txt
+    ("SM64DS-PS3", TITLE_ID, TITLE, {}, []),
+    ("SM64DS-speedtest-1", "SMDS00002", "SM64DS speed test 1", {"RenderScale": 1, "SmoothMotion": 1},
+     SPEED_RUN + ["SM64_HOST_SPEEDTEST=SM64DS speed test 1;" + SPEED_PARTS]),
+    ("SM64DS-speedtest-2", "SMDS00003", "SM64DS speed test 2 (sharp)", {"RenderScale": 2, "SmoothMotion": 1},
+     SPEED_RUN + ["SM64_HOST_SPEEDTEST=SM64DS speed test 2 (sharp);" + SPEED_PARTS]),
+]
 
 # of build-wasm/root (the folder the module runs in): what is the player's or a run's own stays out
 NOT_SHIPPED = ("save", "cache", "playlog", "sm64ds-crashes", "settings.json", "settings.json.lastgood")
@@ -196,23 +221,94 @@ def stage(game):
     print("game folder: %d files copied" % copied, flush=True)
 
 
-def package(out, elf):
-    """sm64ds.pkg: the game folder with the program signed the way an installed one is."""
+# PSL1GHT's pkg tool (tools/sfo_pkg/pkg.c, version 0.6) takes at most 1024 files, and keeps two lists of
+# 1024 names on the stack for every folder it walks into: with the game's 2500 files it overflowed and
+# crashed. A copy built from its source with room for more, in OUT/tools; the source is $PSL1GHT_SRC or
+# the checkout in ~/ps3dev-src/psl1ght-ref. Only how it gathers the files changes, not what it writes.
+PKG_EDITS = [
+    ("#define MAX_FILES 1024", "#define MAX_FILES 32768"),
+    ("    char files_list[MAX_FILES][512];\n    char dirs_list[MAX_FILES][512];\n",
+     "    char (*files_list)[512] = malloc((size_t)MAX_FILES * 512);\n"
+     "    char (*dirs_list)[512] = malloc((size_t)MAX_FILES * 512);\n"
+     "    if (!files_list || !dirs_list) { fprintf(stderr, \"pkg: no memory\\n\"); exit(1); }\n"),
+    ("        if (S_ISDIR(st.st_mode))\n            snprintf(dirs_list[ndirs++], 512",
+     "        if (ndirs >= MAX_FILES || nfiles >= MAX_FILES) { fprintf(stderr, \"pkg: too many files\\n\"); exit(1); }\n"
+     "        if (S_ISDIR(st.st_mode))\n            snprintf(dirs_list[ndirs++], 512"),
+    ("        collect_dir(dirs_list[i], original);\n    }\n}\n",
+     "        collect_dir(dirs_list[i], original);\n    }\n    free(files_list);\n    free(dirs_list);\n}\n"),
+    ("    get_files(folder, folder);\n\n    int item_count = g_file_count;",
+     "    get_files(folder, folder);\n    if (g_file_count >= MAX_FILES) { fprintf(stderr, \"pkg: too many files\\n\"); exit(1); }\n\n"
+     "    int item_count = g_file_count;"),
+]
+
+
+def pkg_tool(out):
+    tool = os.path.join(out, "tools", "pkg")
+    src = os.path.join(os.environ.get("PSL1GHT_SRC") or os.path.expanduser("~/ps3dev-src/psl1ght-ref"), "tools", "sfo_pkg")
+    if not os.path.exists(os.path.join(src, "pkg.c")):
+        sys.exit("build.py: the pkg tool's source is not in %s (set PSL1GHT_SRC to a PSL1GHT checkout)" % src)
+    with open(os.path.join(src, "pkg.c")) as f:
+        text = f.read()
+    for old, new in PKG_EDITS:
+        if text.count(old) != 1:
+            sys.exit("build.py: %s is not the pkg.c this was made for: %r" % (src, old[:50]))
+        text = text.replace(old, new)
+    os.makedirs(os.path.dirname(tool), exist_ok=True)
+    fixed = tool + ".c"
+    if os.path.exists(tool) and os.path.exists(fixed) and open(fixed).read() == text:
+        return tool
+    with open(fixed, "w") as f:
+        f.write(text)
+    gen.run(["gcc", "-O2", "-o", tool, fixed, os.path.join(src, "sha1.c"), "-I" + src])
+    return tool
+
+
+def package(out, elf, name, title_id, title, settings, options):
+    """OUT/packages/NAME.pkg and OUT/packages/debug/NAME.pkg: the game folder under its own title, with the
+    program signed the way an installed one is. The second is the same before package_finalize, which is
+    the format some installers want instead."""
     tmp = os.path.join(out, "pkg")
     shutil.rmtree(tmp, ignore_errors=True)
-    keep = ("sm64ds.log", "sm64ds.log.old", "options.txt", "shots")
+    keep = ("sm64ds.log", "sm64ds.log.old", "options.txt", "shots", "EBOOT.BIN", "PARAM.SFO", "settings.json")
     shutil.copytree(os.path.join(out, "game"), tmp, copy_function=os.link,
                     ignore=lambda d, names: [n for n in names if n in keep or
                                              os.path.basename(d) in EMPTY_DIRS])
     usr = os.path.join(tmp, "USRDIR")
-    for f in ("EBOOT.BIN", "settings.json"):
-        os.remove(os.path.join(usr, f))
-    shutil.copyfile(os.path.join(HERE, "settings.json"), os.path.join(usr, "settings.json"))
-    gen.run([TOOL + "make_self_npdrm", elf, os.path.join(usr, "EBOOT.BIN"), CONTENT_ID])
-    pkg = os.path.join(out, "sm64ds.pkg")
-    gen.run([TOOL + "pkg", "--contentid", CONTENT_ID, tmp + "/", pkg])
+    with open(os.path.join(HERE, "settings.json")) as f:
+        s = json.load(f)
+    s.update(settings)
+    text = json.dumps(s, indent=2) + "\n"
+    with open(os.path.join(usr, "settings.json"), "w") as f:
+        f.write(text)
+    if options:
+        with open(os.path.join(usr, "speedtest.json"), "w") as f:
+            f.write(text)
+        with open(os.path.join(usr, "options.txt"), "w") as f:
+            f.write("# %s: plays by itself and ends on a page of numbers (port/wasm/host_ps3/speedtest.c)\n" % title +
+                    "\n".join(options) + "\n")
+    # the folder the program falls back to when it is not told where it was started from (main.c): its own
+    home = ("/dev_hdd0/game/%s/USRDIR" % TITLE_ID).encode()
+    with open(elf, "rb") as f:
+        data = f.read()
+    if data.count(home) != 1:
+        sys.exit("build.py: %s is in the program %d times, not once" % (home.decode(), data.count(home)))
+    mine = os.path.join(out, "pkg.elf")
+    with open(mine, "wb") as f:
+        f.write(data.replace(home, ("/dev_hdd0/game/%s/USRDIR" % title_id).encode()))
+    content = "UP0001-%s_00-0000000000000000" % title_id
+    gen.run([TOOL + "make_self_npdrm", mine, os.path.join(usr, "EBOOT.BIN"), content])
+    gen.run([TOOL + "sfo", "--title", title, "--appid", title_id, "-f", os.path.join(PS3DEV, "bin", "sfo.xml"),
+             os.path.join(tmp, "PARAM.SFO")])
+    pkgs = os.path.join(out, "packages")
+    os.makedirs(os.path.join(pkgs, "debug"), exist_ok=True)
+    plain = os.path.join(pkgs, "debug", name + ".pkg")
+    gen.run([pkg_tool(out), "--contentid", content, tmp + "/", plain])
+    final = os.path.join(pkgs, name + ".pkg")
+    shutil.copyfile(plain, final)
+    gen.run([TOOL + "package_finalize", final])
     shutil.rmtree(tmp)
-    print("built %s (%.1f MB)" % (pkg, os.path.getsize(pkg) / 1e6))
+    os.remove(mine)
+    print("built %s (%.1f MB): %s, %s" % (final, os.path.getsize(final) / 1e6, title_id, title))
 
 
 def main():
@@ -254,7 +350,7 @@ def main():
     units = [(src, obj(src), gen_flags, []) for src in gen.parts(w2c)]
     units += [(os.path.join(gen.RT, "wasm-rt-impl.c"), obj("wasm-rt-impl.c"), rt_flags, [])]
     units += [(src, obj(src), host_flags, host_h) for src in
-              [os.path.join(HERE, f) for f in ("main.c", "mem.c", "port_ps3.c", "rsx_gx.c", "fiber.S")] +
+              [os.path.join(HERE, f) for f in ("main.c", "mem.c", "port_ps3.c", "rsx_gx.c", "speedtest.c", "fiber.S")] +
               [os.path.join(COMMON, f) for f in ("wasi.c", "reports.c", "testaid.c")]]
     gen.compile_units([PPU + "gcc"], units, gen.generated_headers(w2c) + [os.path.join(HERE, "w2c_ps3.h")], a.j)
 
@@ -271,7 +367,8 @@ def main():
     gen.run([TOOL + "make_self", ready, os.path.join(game, "USRDIR", "EBOOT.BIN")])
     print("built " + os.path.join(game, "USRDIR", "EBOOT.BIN"))
     if a.pkg:
-        package(a.out, ready)
+        for p in PACKAGES:
+            package(a.out, ready, *p)
 
 
 if __name__ == "__main__":

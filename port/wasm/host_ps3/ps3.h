@@ -6,6 +6,8 @@
 
 /* main.c */
 extern char g_ps3_dir[];                 /* the folder the program was started from */
+double host_slept_ms(void);              /* how long host_sleep_ns has slept in all (the game's pacing) */
+void host_log_sync(void);                /* the log is on the disk */
 
 /* mem.c: the console's memory for programs, in bytes */
 void ps3_memory(u32 *total, u32 *free_now);
@@ -19,6 +21,8 @@ struct _gcmCtxData *ps3_rsx(void);       /* the chip's command buffer, NULL with
 int ps3_room(u32 words);                 /* makes room in it; 0: more than it holds */
 void ps3_video_open(void);
 void ps3_dialog(const char *text);       /* shows text until the player closes it */
+void ps3_page(const char *text, double seconds);   /* the same also in a test run; seconds > 0: closes by itself then */
+u32 ps3_sound_dry(void);                 /* blocks of sound that had nothing to play, so far */
 double ps3_flip_wait(void);               /* waits for the last picture to be on the screen; the milliseconds it took */
 void ps3_show_surface(u32 src_at, u32 pitch, u32 sw, u32 sh, s32 dx, s32 dy, s32 dw, s32 dh, int idle);   /* a picture in chip memory to the screen, and flips */
 void ps3_row_copy(u32 *dst, u32 a, u32 n);   /* n pixels from the module's address a (they lie backwards) into dst */
@@ -26,5 +30,11 @@ void ps3_out_note(double waited);          /* the screen statistics: one more pi
 int ps3_chip_gone(void);                   /* ps3_chip_dead was called */
 void ps3_chip_dead(void);                 /* the chip does not answer: nothing waits for it any more */
 void ps3_shutdown(void);                 /* picture, sound and pads off, in that order */
+
+/* speedtest.c */
+int speed_on(void);                      /* this run is the speed test (SM64_HOST_SPEEDTEST) */
+int speed_old(void);                     /* the picture being made is in a part that compares with the old way */
+void speed_note(double waited);          /* a picture went out, after waiting so long for the display */
+int speed_end(const char *why);          /* the page of numbers: log, USB stick, screen. 0: no speed test */
 
 #endif

@@ -188,6 +188,7 @@ void ps3_row_copy(u32 *dst, u32 a, u32 n)
 
 void ps3_out_note(double waited)
 {
+    speed_note(waited);
     double t = now_ms();
     if (!g_out.t0) g_out.t0 = t;
     ++g_out.n;
@@ -700,18 +701,43 @@ static void on_answer(msgButton button, void *user)
     g_answer = 1;
 }
 
-void ps3_dialog(const char *text)
+static void dialog(const char *text, double seconds)
 {
-    /* a test run has nobody to close it; without a screen there is nothing to show it on */
-    if (!g_ctx || g_chip_dead || host_turbo() || getenv("SM64_HOST_FRAMES")) return;
-    if (msgDialogOpen2(MSG_DIALOG_NORMAL | MSG_DIALOG_BTN_TYPE_OK | MSG_DIALOG_DISABLE_CANCEL_ON, text, on_answer, NULL, NULL)) return;
+    /* without a screen there is nothing to show it on; the system's own wish to end comes first */
+    if (!g_ctx || g_chip_dead || g_close) return;
+    g_answer = 0;
+    if (msgDialogOpen2(MSG_DIALOG_NORMAL | MSG_DIALOG_BTN_TYPE_OK | MSG_DIALOG_DISABLE_CANCEL_ON, text, on_answer, NULL, NULL)) {
+        host_log("[ps3] the system's dialog did not open\n");
+        return;
+    }
+    double end = seconds > 0 ? now_ms() + seconds * 1000.0 : 0;
     while (!g_answer && g_close != 1 && !g_chip_dead) {   /* it is drawn at the swaps */
+        if (end && now_ms() > end) {
+            msgDialogAbort();
+            break;
+        }
         system_look();
         ps3_flip_wait();
         if (g_chip_dead) break;
         flip();
     }
 }
+
+void ps3_dialog(const char *text)
+{
+    /* a test run has nobody to close it */
+    if (host_turbo() || getenv("SM64_HOST_FRAMES")) return;
+    dialog(text, 0);
+}
+
+/* the speed test's page: somebody is there to read it, though the run has a script */
+void ps3_page(const char *text, double seconds)
+{
+    if (host_turbo()) return;
+    dialog(text, seconds);
+}
+
+u32 ps3_sound_dry(void) { return g_dry; }
 
 void ps3_shutdown(void)
 {

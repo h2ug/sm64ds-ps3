@@ -857,7 +857,7 @@ static void verify(u32 fb, s32 stride, s32 w, s32 h, s32 fade, int white)
 u32 w2c_port_gpu_card_ok(struct w2c_port *p)
 {
     const char *e = getenv("SM64_HOST_CARD");
-    if (e && !atoi(e)) return 0;
+    if ((e && !atoi(e)) || speed_old()) return 0;
     return w2c_port_gpu_ready(p);
 }
 

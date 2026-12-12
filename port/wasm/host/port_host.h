@@ -129,7 +129,7 @@ PORT_HOST_IMPORT(gpu_draw) int32_t port_host_gpu_draw(const PortGpuFrame *f);
 PORT_HOST_IMPORT(gpu_read) void port_host_gpu_read(uint32_t *fb, uint8_t *cover);
 
 /* THE PICTURE STAYS ON THE CHIP. gpu_card_ok(): 1 if the host can keep a drawn picture and present it from
-   there (a frame drawn with keep = 1 is answered 2 and written nowhere; the module's 2D then goes into a
+   there; asked for every frame, and its answer changes only between two pictures (a frame drawn with keep = 1 is answered 2 and written nowhere; the module's 2D then goes into a
    framebuffer that is only the overlay: ntr/gx.h GX_OV_*, alpha 0 nothing here, FF in front of the 3D, FE
    behind it where the 3D drew nothing). gpu_present() puts the overlay over the kept 3D on the chip, fades
    it, and shows it in dst (window coordinates) like present(); the kept 3D is not changed by it, so the

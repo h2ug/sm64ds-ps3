@@ -42,11 +42,11 @@ Card g_card;
 int g_kept;                             /* this frame's 3D is held on the chip (drawn with keep, not settled) */
 int g_kept_w, g_kept_h;
 
+/* asked again for every frame: the PS3's speed test turns the chip's part off for a while to compare (host_ps3/speedtest.c);
+   the host's answer changes only between two pictures, so a frame's probe and its draw hear the same */
 int card_ok()
 {
-    static int v = -1;
-    if (v < 0) v = port_host_gpu_card_ok() ? 1 : 0;
-    return v;
+    return port_host_gpu_card_ok() ? 1 : 0;
 }
 
 int backend(const ntr::GxGpuFrame *f)
