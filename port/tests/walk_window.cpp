@@ -19911,6 +19911,13 @@ int main(void)
         pt_mark(PS_RASTER);
         g_ip_snapstage = 0;
         port_gpu_twod_reset();     /* run hunt8, lane TWODGPU1: a new tick's overlay */
+#if defined(PORT_PLATFORM_WASM)
+        /* THE PICTURE STAYS ON THE HOST'S GRAPHICS CHIP (ntr/gx.h) when the host can show it from there: the 3D is drawn
+           there and not read back, the 2D goes into this framebuffer as an overlay, the host puts the two together. Not with
+           SmoothMotion (its snapshots read the 3D pixels) and not in a stacked layout; anything else that reads the 3D
+           asks for a settle, and the frame then goes on as an ordinary one. */
+        ntr::gx_card_present_allow(g_ip_on <= 0 && !g_present_stack && port_gpu_present_enabled());
+#endif
         ntr::gx_clear_fill(fb);
         
         ntr::gx_render(fb);

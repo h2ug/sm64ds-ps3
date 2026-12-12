@@ -126,7 +126,7 @@ def shaders(objd):
     """rsx_shaders.h: gx.vcg, and gx.fcg once for every way to draw (rsx_gx.c, Prog). cgcomp needs
     NVIDIA's libCg.so: $CGLIB (a folder), or the one that comes with Steam's runtime."""
     out = os.path.join(objd, "rsx_shaders.h")
-    src = [os.path.join(HERE, f) for f in ("gx.vcg", "gx.fcg")]
+    src = [os.path.join(HERE, f) for f in ("gx.vcg", "gx.fcg", "comp.fcg")]
     if os.path.exists(out) and all(os.path.getmtime(out) > os.path.getmtime(f) for f in src + [__file__]):
         return
     lib = os.environ.get("CGLIB")
@@ -160,6 +160,13 @@ def shaders(objd):
                 text += make("-f", "#define PASS %d\n#define TOON %d\n#define SMOOTH %d\n#define FOG %d\n" % (p, toon, smooth, f) + fcg, name)
                 rows.append(name)
     text += "static const unsigned char *const gx_fpo[4][5][2] = {%s};\n" % ", ".join(rows)
+    comp = open(src[2]).read()
+    crows = []
+    for m in range(3):
+        name = "gx_cfpo_%d" % m
+        text += make("-f", "#define MODE %d\n" % m + comp, name)
+        crows.append(name)
+    text += "static const unsigned char *const gx_cfpo[3] = {%s};\n" % ", ".join(crows)
     open(out, "w").write(text)
 
 

@@ -1,0 +1,24 @@
+/* The 2D over the 3D picture that stayed on the chip (rsx_gx.c, compose_draw; the model is hal/gpu_raster.hlsl, comp_ps).
+ * The overlay's alpha is ntr/gx.h's verdict: 0 no 2D here, FF a 2D pixel in front of the 3D, FE a 2D pixel behind it.
+ *   MODE 0  the pixels in front: written as they are
+ *   MODE 1  the pixels behind: drawn with a blend that takes them only where the target's alpha says the 3D drew nothing
+ *   MODE 2  white (the fade: the blend takes it, or not, by its constant alpha) */
+float4 main(float2 uv : TEXCOORD0
+#if MODE != 2
+            , uniform sampler2D ov : TEXUNIT0
+#endif
+            ) : COLOR
+{
+#if MODE == 2
+    return float4(1.0, 1.0, 1.0, 1.0);
+#else
+    float4 t = tex2D(ov, uv);
+    float a = floor(t.a * 255.0 + 0.5);
+#if MODE == 0
+    if (a < 254.5) discard;
+#else
+    if (a < 253.5 || a > 254.5) discard;
+#endif
+    return float4(t.rgb, 1.0);
+#endif
+}

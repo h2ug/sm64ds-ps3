@@ -1635,6 +1635,16 @@ static int dib_rows(const BITMAPINFO *bmi, const void *bits, const unsigned char
 /* How long the pictures handed over so far waited for the display, in milliseconds. */
 static long long g_present_wait_us;
 extern "C" double port_wasm_present_waited_ms(void) { return (double)g_present_wait_us / 1000.0; }
+/* A picture kept on the host's graphics chip, shown from there (port_host.h, gpu_present): 1 when it went up, 0 when the host could
+   not and the caller has to settle the frame and present it the ordinary way. */
+extern "C" int port_wasm_present_card(const PortGpuCard *c)
+{
+    wave_pump();
+    const int r = port_host_gpu_present(c);
+    if (r < 0) return 0;
+    g_present_wait_us += r;
+    return 1;
+}
 
 int WINAPI StretchDIBits(HDC dc, int dx, int dy, int dw, int dh, int sx, int sy, int sw, int sh,
                          const void *bits, const BITMAPINFO *bmi, UINT, DWORD)

@@ -122,10 +122,42 @@ typedef struct PortGpuFrame {
     const int *fog_tab;          /* 34 */
     const uint32_t *retired;     /* textures that won't be used again */
     int32_t nretired;
+    int32_t keep;                /* 1: leave the picture on the chip (see PortGpuCard); nothing is written to fb or cover */
 } PortGpuFrame;
 PORT_HOST_IMPORT(gpu_ready) int32_t port_host_gpu_ready(void);
 PORT_HOST_IMPORT(gpu_draw) int32_t port_host_gpu_draw(const PortGpuFrame *f);
 PORT_HOST_IMPORT(gpu_read) void port_host_gpu_read(uint32_t *fb, uint8_t *cover);
+
+/* THE PICTURE STAYS ON THE CHIP. gpu_card_ok(): 1 if the host can keep a drawn picture and present it from
+   there (a frame drawn with keep = 1 is answered 2 and written nowhere; the module's 2D then goes into a
+   framebuffer that is only the overlay: ntr/gx.h GX_OV_*, alpha 0 nothing here, FF in front of the 3D, FE
+   behind it where the 3D drew nothing). gpu_present() puts the overlay over the kept picture on the chip,
+   fades it, and shows it in dst (window coordinates) like present(); it returns the microseconds it
+   waited, or -1 if it could not (the module then settles the frame, below, and presents it as usual).
+   gpu_settle() makes the kept picture an ordinary one in place: fb gets the finished picture (3D under the
+   overlay, then the fade), cover the 3D's coverage plane (the same rules as hal/gpu_raster.cpp cp_combine,
+   cp_fade and the brightness mask). Returns 1 or 0. */
+typedef struct PortGpuCard {
+    const uint32_t *fb;          /* the overlay, stride pixels to a row (the first pixel's address; rows go on in memory) */
+    int32_t stride, w, h;
+    int32_t dst[4];              /* x, y, w, h in window coordinates */
+    int32_t fade;                /* 0..4096 in 1/4096 steps (EVY * 256): 0 none */
+    int32_t white;               /* the fade goes to white */
+    int32_t behind;              /* the overlay has pixels behind the 3D (FE) */
+} PortGpuCard;
+typedef struct PortGpuSettle {
+    uint32_t *fb;
+    uint8_t *cover;
+    int32_t stride, w, h;
+    int32_t rect[4];             /* the present rectangle: x, y, w, h */
+    uint32_t outside_argb;       /* what lies outside it */
+    int32_t fade, white;
+    const uint8_t *mask;         /* the brightness mask, or null */
+    int32_t mask_stride, shown3d, clear_opaque;
+} PortGpuSettle;
+PORT_HOST_IMPORT(gpu_card_ok) int32_t port_host_gpu_card_ok(void);
+PORT_HOST_IMPORT(gpu_present) int32_t port_host_gpu_present(const PortGpuCard *c);
+PORT_HOST_IMPORT(gpu_settle) int32_t port_host_gpu_settle(const PortGpuSettle *s);
 
 /* ---- two players ------------------------------------------------------------------- */
 /* op 0, at the top of every frame; n = 1 in a level where player 2 could join now.

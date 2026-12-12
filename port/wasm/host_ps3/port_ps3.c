@@ -136,7 +136,7 @@ void ps3_chip_dead(void)
     g_chip_dead = 1;
 }
 
-static double flip_wait(void)
+double ps3_flip_wait(void)
 {
     if (!g_flipping || g_chip_dead) return 0;
     double t = now_ms();
@@ -170,7 +170,7 @@ static void flip(void)
 }
 
 /* One picture row: n pixels from the module's address a (hostmem.h: they lie backwards). */
-static void row_copy(u32 *dst, u32 a, u32 n)
+void ps3_row_copy(u32 *dst, u32 a, u32 n)
 {
     const u32 *s = (const u32 *)(const void *)mem_at(a, 4);
     u32 x = 0;
@@ -184,7 +184,7 @@ static void row_copy(u32 *dst, u32 a, u32 n)
     for (; x < n; ++x) dst[x] = s[-(s32)x];
 }
 
-static void out_note(double waited)
+void ps3_out_note(double waited)
 {
     double t = now_ms();
     if (!g_out.t0) g_out.t0 = t;
@@ -222,39 +222,10 @@ void w2c_port_window_size(P *p, u32 pw, u32 ph)
 
 static s32 scale_to(s32 v, s32 from, s32 to) { return (s32)((s64)v * to / from); }
 
-u32 w2c_port_present(P *p, u32 src, u32 sw, u32 sh, u32 stride_u, u32 dx, u32 dy, u32 dw, u32 dh)
+/* A finished picture in the chip's memory (src_at, pitch; sw x sh) goes to the screen in the window's rectangle dx, dy, dw, dh and is
+   flipped to. idle: the chip's 3D engine drew it, and has to be done before the transfer engine reads it. */
+void ps3_show_surface(u32 src_at, u32 pitch, u32 sw, u32 sh, s32 dx, s32 dy, s32 dw, s32 dh, int idle)
 {
-    (void)p;
-    s32 stride = (s32)stride_u;
-    if (!g_ctx || !sw || !sh || (s32)dw <= 0 || (s32)dh <= 0) return 0;
-    if (sw > PIC_W - 2 || sh > PIC_H) {
-        static int said;
-        if (!said++) host_log("[ps3] screen: a picture of %ux%u is more than this host shows\n", (unsigned)sw, (unsigned)sh);
-        return 0;
-    }
-    uint32_t aid = 0;
-    if (aid_wants()) {
-        u32 *copy = memalign(16, sw * sh * 4);
-        for (u32 y = 0; copy && y < sh; ++y) {
-            int64_t row = (int64_t)src + (int64_t)y * stride;
-            if (row >= 0 && mem_ok((u32)row, 4ull * sw)) row_copy(copy + y * sw, (u32)row, sw);
-            else memset(copy + y * sw, 0, sw * 4);
-        }
-        aid = aid_present(copy, (int)sw, (int)sh, (int)sw * 4);
-        free(copy);
-    } else {
-        aid = aid_present(NULL, (int)sw, (int)sh, 0);
-    }
-    double waited = flip_wait();
-    if (g_chip_dead) host_fatal("the screen stopped refreshing, so the program ends instead of hanging");
-    ps3_room(512);
-    u32 pitch = (sw * 4 + 63) & ~63u;
-    for (u32 y = 0; y < sh; ++y) {
-        int64_t row = (int64_t)src + (int64_t)y * stride;   /* stride < 0: bottom-up rows */
-        u32 *dst = g_pic + y * (pitch / 4);
-        if (row < 0 || !mem_ok((u32)row, 4ull * sw)) memset(dst, 0, 4u * sw);
-        else row_copy(dst, (u32)row, sw);
-    }
     s32 d[4] = {scale_to((s32)dx, g_win_w, (s32)g_sw), scale_to((s32)dy, g_win_h, (s32)g_sh),
                 scale_to((s32)dw, g_win_w, (s32)g_sw), scale_to((s32)dh, g_win_h, (s32)g_sh)};
     if (memcmp(g_dst[g_back], d, sizeof d)) {
@@ -281,15 +252,52 @@ u32 w2c_port_present(P *p, u32 src, u32 sw, u32 sh, u32 stride_u, u32 dx, u32 dy
     s.ratioY = (s32)(((s64)sh << 20) / d[3]);
     s.inW = (u16)(sw & ~1u);
     s.inH = (u16)sh;
-    s.offset = g_pic_at;
+    s.offset = src_at;
     s.pitch = (u16)pitch;
     to.format = GCM_TRANSFER_SURFACE_FORMAT_A8R8G8B8;
     to.pitch = (u16)(g_sw * 4);
     to.offset = g_screen_at[g_back];
+    if (idle) rsxSetWaitForIdle(g_ctx);   /* the 3D engine is done with the picture before the transfer engine reads it */
     rsxSetTransferScaleMode(g_ctx, GCM_TRANSFER_LOCAL_TO_LOCAL, GCM_TRANSFER_SURFACE);
     rsxSetTransferScaleSurface(g_ctx, &s, &to);
     flip();
-    out_note(waited);
+}
+
+u32 w2c_port_present(P *p, u32 src, u32 sw, u32 sh, u32 stride_u, u32 dx, u32 dy, u32 dw, u32 dh)
+{
+    (void)p;
+    s32 stride = (s32)stride_u;
+    if (!g_ctx || !sw || !sh || (s32)dw <= 0 || (s32)dh <= 0) return 0;
+    if (sw > PIC_W - 2 || sh > PIC_H) {
+        static int said;
+        if (!said++) host_log("[ps3] screen: a picture of %ux%u is more than this host shows\n", (unsigned)sw, (unsigned)sh);
+        return 0;
+    }
+    uint32_t aid = 0;
+    if (aid_wants()) {
+        u32 *copy = memalign(16, sw * sh * 4);
+        for (u32 y = 0; copy && y < sh; ++y) {
+            int64_t row = (int64_t)src + (int64_t)y * stride;
+            if (row >= 0 && mem_ok((u32)row, 4ull * sw)) ps3_row_copy(copy + y * sw, (u32)row, sw);
+            else memset(copy + y * sw, 0, sw * 4);
+        }
+        aid = aid_present(copy, (int)sw, (int)sh, (int)sw * 4);
+        free(copy);
+    } else {
+        aid = aid_present(NULL, (int)sw, (int)sh, 0);
+    }
+    double waited = ps3_flip_wait();
+    if (g_chip_dead) host_fatal("the screen stopped refreshing, so the program ends instead of hanging");
+    ps3_room(512);
+    u32 pitch = (sw * 4 + 63) & ~63u;
+    for (u32 y = 0; y < sh; ++y) {
+        int64_t row = (int64_t)src + (int64_t)y * stride;   /* stride < 0: bottom-up rows */
+        u32 *dst = g_pic + y * (pitch / 4);
+        if (row < 0 || !mem_ok((u32)row, 4ull * sw)) memset(dst, 0, 4u * sw);
+        else ps3_row_copy(dst, (u32)row, sw);
+    }
+    ps3_show_surface(g_pic_at, pitch, sw, sh, (s32)dx, (s32)dy, (s32)dw, (s32)dh, 0);
+    ps3_out_note(waited);
     return host_turbo() ? aid : aid + (u32)(waited * 1000.0);   /* on a made-up clock the real wait did not happen */
 }
 
@@ -696,7 +704,7 @@ void ps3_dialog(const char *text)
     if (msgDialogOpen2(MSG_DIALOG_NORMAL | MSG_DIALOG_BTN_TYPE_OK | MSG_DIALOG_DISABLE_CANCEL_ON, text, on_answer, NULL, NULL)) return;
     while (!g_answer && g_close != 1 && !g_chip_dead) {   /* it is drawn at the swaps */
         system_look();
-        flip_wait();
+        ps3_flip_wait();
         if (g_chip_dead) break;
         flip();
     }
@@ -709,7 +717,7 @@ void ps3_shutdown(void)
     w2c_port_audio_close(NULL);
     if (g_pads_on) ioPadEnd();
     if (g_ctx && !g_chip_dead) {   /* a chip that stopped answering is left alone: waiting for it is how this would never end */
-        flip_wait();
+        ps3_flip_wait();
         if (!g_chip_dead) {
             gcmSetWaitFlip(g_ctx);
             rsxFinish(g_ctx, 1);

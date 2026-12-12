@@ -37,10 +37,8 @@ int port_gpu_timer_totals(double *card_ms, double *opaque_ms, double *present_ms
 void port_gpu_device_address_rows(const char *, int) {}
 
 /* hal/gpu_present.cpp */
-int port_gpu_present_enabled(void) { return 0; }
 int port_gpu_present_offscreen_mode(void) { return 0; }
 int port_gpu_present_frame(void *, const void *, int, int, int, int, int, int, int, int, int, double, int) { return 0; }
-int port_gpu_present_card_frame(void *, const void *, int, int, int, int, int, int, int, int, int, double, int) { return 0; }
 int port_gpu_present_retained_frame(void *, const void *, int, int, int, int, int, int, int, int, double, int) { return 0; }
 int port_gpu_present_retained_offscreen(const void *, int, int) { return 0; }
 int port_gpu_present_card_offscreen(const void *, int, int, int) { return 0; }
@@ -52,15 +50,11 @@ int port_gpu_present_repeat_skip(int, int) { return 0; }
 int port_gpu_raster_active(void) { return 0; }
 int port_gpu_card_held(void) { return 0; }
 void port_gpu_raster_present_down(void) {}
-void port_gpu_card_set_fade(int, int) {}
-void port_gpu_card_set_mask(const unsigned char *, int, int, int) {}
 void *port_gpu_card_compose(const unsigned int *, int) { return 0; }
 void *port_gpu_card_retained_view(int) { return 0; }
 void *port_gpu_card_compose_inter(const unsigned int *, int) { return 0; }
-int port_gpu_card_fade_recorded(void) { return 0; }
 void port_gpu_card_inter_fade(int, int) {}
 void port_gpu_card_inter_fade256(int, int) {}
-void port_gpu_card_set_fade256(int, int) {}
 void port_gpu_card_inter_fade_off(void) {}
 void port_gpu_card_inter_cut(const int *, const int *) {}
 void port_gpu_card_inter_cut_closing(int) {}
