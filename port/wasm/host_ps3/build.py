@@ -123,7 +123,7 @@ def linear_colour(obj):
 
 
 def shaders(objd):
-    """rsx_shaders.h: gx.vcg, and gx.fcg once for every way to draw (rsx_gx.c, Prog). cgcomp needs
+    """rsx_shaders.h: gx.vcg, gx.fcg once for every way to draw (rsx_gx.c, Prog) and comp.fcg. cgcomp needs
     NVIDIA's libCg.so: $CGLIB (a folder), or the one that comes with Steam's runtime."""
     out = os.path.join(objd, "rsx_shaders.h")
     src = [os.path.join(HERE, f) for f in ("gx.vcg", "gx.fcg", "comp.fcg")]
@@ -160,13 +160,7 @@ def shaders(objd):
                 text += make("-f", "#define PASS %d\n#define TOON %d\n#define SMOOTH %d\n#define FOG %d\n" % (p, toon, smooth, f) + fcg, name)
                 rows.append(name)
     text += "static const unsigned char *const gx_fpo[4][5][2] = {%s};\n" % ", ".join(rows)
-    comp = open(src[2]).read()
-    crows = []
-    for m in range(3):
-        name = "gx_cfpo_%d" % m
-        text += make("-f", "#define MODE %d\n" % m + comp, name)
-        crows.append(name)
-    text += "static const unsigned char *const gx_cfpo[3] = {%s};\n" % ", ".join(crows)
+    text += make("-f", open(src[2]).read(), "gx_cfpo")
     open(out, "w").write(text)
 
 

@@ -83,12 +83,13 @@ static void *g_vp_code;
 static Tex g_tex[TEX_MAX];
 static u32 g_ntex, g_gen, g_tex_bytes;
 static u32 g_label, g_frame;
-/* THE PICTURE KEPT ON THE CHIP (port_host.h, PortGpuCard). on: the 3D of the last picture lies in the target and nothing was copied back;
-   done: the 2D was drawn over it, the target is the finished picture. */
-static struct { int on, done; s32 w, h; u32 clear; } g_keep;
+/* THE PICTURE KEPT ON THE CHIP (port_host.h, PortGpuCard). on: the 3D of the last picture lies in the target, nothing was copied back,
+   and the target stays as it was drawn until the next picture: every present composes from it again, and a settle reads it. */
+static struct { int on; s32 w, h; u32 clear; } g_keep;
 static int g_pending;              /* the last picture's label has not been waited for */
 static u32 *g_ovl, g_ovl_at;       /* the overlay the module's 2D made, in the chip's memory */
-static Prog g_comp[3];             /* the overlay in front, behind the 3D, the fade */
+static u32 g_cmp_at;               /* the finished picture (comp.fcg), the same size and pitch as the 3D target */
+static Prog g_comp;
 static s32 g_w, g_h, g_stride;
 static struct { u32 n, tris, draws, refused, uploads; u64 build, wait, copy, wait_max, compose; u32 kept, settled, composed_n; } g_st;
 
@@ -132,11 +133,12 @@ static int start(void)
     g_back = (u32 *)(mem + VERTS * sizeof(Vert));
     g_back_at = io_at + VERTS * sizeof(Vert);
     g_ovl = rsxMemalign(128, ((MAX_W * 4 + 63) & ~63u) * MAX_H);
-    if (!g_ovl) return 0;
+    void *cmp = rsxMemalign(128, g_pitch * MAX_H);
+    if (!g_ovl || !cmp) return 0;
     rsxAddressToOffset(g_ovl, &g_ovl_at);
+    rsxAddressToOffset(cmp, &g_cmp_at);
     rsxVertexProgramGetUCode((const rsxVertexProgram *)gx_vpo, &g_vp_code, &size);
-    for (int m = 0; m < 3; ++m)
-        if (!prog_load(&g_comp[m], gx_cfpo[m])) return 0;
+    if (!prog_load(&g_comp, gx_cfpo)) return 0;
     for (int p = 0; p < 4; ++p)
         for (int t = 0; t < 5; ++t)
             for (int f = 0; f < 2; ++f)
@@ -281,7 +283,7 @@ static void prog_use(const Frame *f, Prog *p)
     rsxLoadFragmentProgramLocation(c, p->fp, p->off, GCM_LOCATION_RSX);
 }
 
-static void surface_set(s32 w, s32 h, int wdepth)
+static void surface_set(u32 col_at, s32 w, s32 h, int wdepth)
 {
     gcmSurface s;
     memset(&s, 0, sizeof s);
@@ -291,7 +293,7 @@ static void surface_set(s32 w, s32 h, int wdepth)
         s.colorLocation[i] = GCM_LOCATION_RSX;
         s.colorPitch[i] = i ? 64 : g_pitch;
     }
-    s.colorOffset[0] = g_col_at;
+    s.colorOffset[0] = col_at;
     s.depthFormat = GCM_SURFACE_ZETA_Z24S8;
     s.depthLocation = GCM_LOCATION_RSX;
     s.depthOffset = g_zs_at;
@@ -323,7 +325,7 @@ static void surface_set(s32 w, s32 h, int wdepth)
 
 static void target_set(const Frame *f)
 {
-    surface_set(f->w, f->h, f->wdepth);
+    surface_set(g_col_at, f->w, f->h, f->wdepth);
     rsxSetColorMask(c, GCM_COLOR_MASK_R | GCM_COLOR_MASK_G | GCM_COLOR_MASK_B | GCM_COLOR_MASK_A);
     rsxSetDepthWriteEnable(c, GCM_TRUE);
     rsxSetStencilMask(c, 0xFF);
@@ -600,7 +602,7 @@ u32 w2c_port_gpu_draw(struct w2c_port *p, u32 at)
     u64 t0 = __gettime();
     if (g_state <= 0 || !mem_ok(at, sizeof f)) return 0;
     for (u32 i = 0; i < sizeof f / 4; ++i) ((u32 *)&f)[i] = ld32(at + 4 * i);
-    g_keep.on = g_keep.done = 0;   /* whatever was held is dropped by a new picture */
+    g_keep.on = 0;   /* whatever was held is dropped by a new picture */
     if (f.w <= 0 || f.h <= 0 || f.w > MAX_W || f.h > MAX_H) return refuse("its size");
     if (f.filter) return refuse("texture filtering");
     if (!mem_ok(f.tris, (u64)f.count * TRI)) return refuse("its list");
@@ -630,6 +632,8 @@ u32 w2c_port_gpu_draw(struct w2c_port *p, u32 at)
                      (unsigned)(d->t ? d->t->w : 0), (unsigned)(d->t ? d->t->h : 0), (double)v->x, (double)v->y, (double)v->z, (double)v->w, v->r, v->g, v->b, v->a);
         }
     tables_set(&f);
+    /* the last picture's compose and the transfer to the screen read the 3D target: they are over before it is cleared */
+    rsxSetWaitForIdle(c);
     target_set(&f);
     rsxSetBlendEnable(c, GCM_FALSE);
     rsxSetStencilTestEnable(c, GCM_FALSE);
@@ -710,13 +714,14 @@ void w2c_port_gpu_read(struct w2c_port *p, u32 fb, u32 cover)
 
 
 /* ============================================================== the picture kept on the chip */
-/* The 3D picture and the finished picture are the same size, so the 2D goes straight over the 3D in its own target: the module's overlay
-   (port_host.h, PortGpuCard) is uploaded as a texture and drawn over it in two passes (pixels in front: alpha FF; pixels behind the 3D: alpha
-   FE, where the 3D drew nothing, which the blend takes from the target's alpha), then the fade as a flat colour over everything. The rules are
-   hal/gpu_raster.cpp's cp_combine and cp_fade, which the settle below runs on the processor; SM64_HOST_CARD_VERIFY=1 compares the two. */
+/* The frame's 3D stays in its target. A present uploads the module's overlay (port_host.h, PortGpuCard) and draws the finished picture
+   into a target of its own in one pass (comp.fcg), which then goes to the screen like any picture; a present of the same frame again
+   composes again. A settle reads the 3D target back and puts the picture together on the processor (comp_px, the same rule).
+   SM64_HOST_CARD_VERIFY=1 compares what the chip made with comp_px on every present. */
 #define OV_PITCH(w) ((((u32)(w)) * 4 + 63) & ~63u)
 
-static void quad_set(void)
+/* two triangles over the whole picture; the fade rides in their colour (comp.fcg) */
+static void quad_set(s32 fade, int white)
 {
     static const float xy[6][2] = {{-1, 1}, {-1, -1}, {1, -1}, {-1, 1}, {1, -1}, {1, 1}};
     static const float uv[6][2] = {{0, 0}, {0, 1}, {1, 1}, {0, 0}, {1, 1}, {1, 0}};
@@ -728,14 +733,19 @@ static void quad_set(void)
         q[i].w = 1;
         q[i].u = uv[i][0];
         q[i].v = uv[i][1];
-        q[i].r = q[i].g = q[i].b = q[i].a = 255;
+        q[i].r = (u8)(fade & 255);
+        q[i].g = (u8)(fade >> 8);
+        q[i].b = white ? 255 : 0;
+        q[i].a = 255;
     }
 }
 
-static void compose_draw(s32 w, s32 h, int behind, s32 fade, int white)
+static void compose_draw(s32 w, s32 h, s32 fade, int white)
 {
-    quad_set();
-    surface_set(w, h, 0);
+    ps3_room(1024);
+    quad_set(fade < 0 ? 0 : (fade > 4096 ? 4096 : fade), white);
+    rsxSetWaitForIdle(c);   /* the 3D is all in its target before it is read as a texture */
+    surface_set(g_cmp_at, w, h, 0);
     rsxSetColorMask(c, ALL_COLOURS);
     rsxSetDepthTestEnable(c, GCM_FALSE);
     rsxSetDepthWriteEnable(c, GCM_FALSE);
@@ -748,33 +758,18 @@ static void compose_draw(s32 w, s32 h, int behind, s32 fade, int white)
     rsxBindVertexArrayAttrib(c, GCM_VERTEX_ATTRIB_TEX0, 0, g_vtx_at + 16, sizeof(Vert), 2, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_CELL);
     rsxBindVertexArrayAttrib(c, GCM_VERTEX_ATTRIB_COLOR0, 0, g_vtx_at + 24, sizeof(Vert), 4, GCM_VERTEX_DATA_TYPE_U8, GCM_LOCATION_CELL);
     tex_bind_p(0, g_ovl_at, (u32)w, (u32)h, 0, GCM_TEXTURE_CLAMP_TO_EDGE, GCM_TEXTURE_CLAMP_TO_EDGE, GCM_TEXTURE_NEAREST, OV_PITCH(w));
-    rsxLoadFragmentProgramLocation(c, g_comp[0].fp, g_comp[0].off, GCM_LOCATION_RSX);
+    tex_bind_p(1, g_col_at, (u32)w, (u32)h, 0, GCM_TEXTURE_CLAMP_TO_EDGE, GCM_TEXTURE_CLAMP_TO_EDGE, GCM_TEXTURE_NEAREST, g_pitch);
+    rsxLoadFragmentProgramLocation(c, g_comp.fp, g_comp.off, GCM_LOCATION_RSX);
     rsxDrawVertexArray(c, GCM_TYPE_TRIANGLES, QUAD, 6);
-    if (behind) {
-        rsxSetBlendFunc(c, GCM_ONE_MINUS_DST_ALPHA, GCM_DST_ALPHA, GCM_ONE, GCM_ZERO);
-        rsxSetBlendEnable(c, GCM_TRUE);
-        rsxLoadFragmentProgramLocation(c, g_comp[1].fp, g_comp[1].off, GCM_LOCATION_RSX);
-        rsxDrawVertexArray(c, GCM_TYPE_TRIANGLES, QUAD, 6);
-    }
-    if (fade > 0) {
-        /* white: dst + (1 - dst) * e; black: dst - dst * e; e is the blend's constant alpha */
-        u32 e = (u32)((fade * 255 + 2048) >> 12);
-        rsxSetBlendColor(c, e << 24, e << 24);
-        rsxSetBlendFunc(c, white ? GCM_CONSTANT_ALPHA : GCM_ZERO, GCM_ONE_MINUS_CONSTANT_ALPHA, GCM_ZERO, GCM_ONE);
-        rsxSetBlendEnable(c, GCM_TRUE);
-        rsxLoadFragmentProgramLocation(c, g_comp[2].fp, g_comp[2].off, GCM_LOCATION_RSX);
-        rsxDrawVertexArray(c, GCM_TYPE_TRIANGLES, QUAD, 6);
-    }
-    rsxSetBlendEnable(c, GCM_FALSE);
-    g_st.draws += 1 + (behind != 0) + (fade > 0);
+    ++g_st.draws;
 }
 
-/* the target's picture in main memory (g_back), once the chip has got there */
-static const u32 *target_read(s32 w, s32 h)
+/* a target's picture (at, pitch) in main memory (g_back, rows OV_PITCH(w) apart), once the chip has got there */
+static const u32 *target_read(u32 at, u32 pitch, s32 w, s32 h)
 {
-    u32 pitch = OV_PITCH(w);
+    ps3_room(64);
     rsxSetWaitForIdle(c);
-    rsxSetTransferImage(c, GCM_TRANSFER_LOCAL_TO_MAIN, g_back_at, pitch, 0, 0, g_col_at, g_pitch, 0, 0, (u32)w, (u32)h, 4);
+    rsxSetTransferImage(c, GCM_TRANSFER_LOCAL_TO_MAIN, g_back_at, OV_PITCH(w), 0, 0, at, pitch, 0, 0, (u32)w, (u32)h, 4);
     rsxSetWriteBackendLabel(c, LABEL, ++g_label);
     rsxFlushBuffer(c);
     g_pending = 1;
@@ -782,7 +777,8 @@ static const u32 *target_read(s32 w, s32 h)
     return g_back;
 }
 
-/* THE RULE on the processor: cp_combine, the brightness mask's take, cp_fade (hal/gpu_raster.cpp). code: the mask's byte, or -1 for none */
+/* THE RULE on the processor: cp_combine, the brightness mask's take, cp_fade (hal/gpu_raster.cpp); comp.fcg is the same without the
+   mask. o: the overlay pixel; src: the 3D target's; base: what shows where neither does. code: the mask's byte, or -1 for none. */
 static inline u32 comp_px(u32 o, u32 src, u32 base, int fade, int white, int code, int shown3d, int clear_opaque, int *cov)
 {
     const int cv = (src >> 24) != 0;
@@ -819,44 +815,43 @@ static inline u32 comp_px(u32 o, u32 src, u32 base, int fade, int white, int cod
     return p;
 }
 
-/* SM64_HOST_CARD_VERIFY=1: what the chip made, against the rule above on the same 3D and the same overlay */
-static struct { u32 n, bad, close; int worst; } g_ver;
+/* SM64_HOST_CARD_VERIFY=1: the chip's finished picture against comp_px on the same 3D and the same overlay */
+static struct { u32 n, bad, shown; int worst; } g_ver;
 
-static void verify(const u32 *three, u32 fb, s32 stride, s32 w, s32 h, s32 fade, int white, int behind, const u32 *chip)
+static void verify(u32 fb, s32 stride, s32 w, s32 h, s32 fade, int white)
 {
-    ++g_ver.n;
+    const size_t n4 = OV_PITCH(w) / 4;
+    u32 *three = malloc(n4 * 4 * (size_t)h);
+    if (!three) return;
+    memcpy(three, target_read(g_col_at, g_pitch, w, h), n4 * 4 * (size_t)h);
+    const u32 *chip = target_read(g_cmp_at, g_pitch, w, h);
     u32 bad_here = 0;
-    static int shown;
+    ++g_ver.n;
     for (s32 y = 0; y < h; ++y) {
         const u32 *o = (const u32 *)(const void *)mem_at(fb + (u32)(y * stride) * 4, 4);
         for (s32 x = 0; x < w; ++x) {
             int cov;
-            u32 want = comp_px(o[-x], three[(size_t)y * (OV_PITCH(w) / 4) + x], 0xFF000000u | g_keep.clear, fade, white, -1, 0, 0, &cov);
-            u32 got = chip[(size_t)y * (OV_PITCH(w) / 4) + x];
+            const u32 want = comp_px(o[-x], three[(size_t)y * n4 + x], 0xFF000000u | g_keep.clear, fade, white, -1, 0, 0, &cov);
+            const u32 got = chip[(size_t)y * n4 + x];
             int d = 0;
             for (int sh = 0; sh < 24; sh += 8) {
                 int k = (int)((want >> sh) & 255) - (int)((got >> sh) & 255);
                 if (k < 0) k = -k;
                 if (k > d) d = k;
             }
+            if (!d) continue;
             if (d > g_ver.worst) g_ver.worst = d;
-            if (d > 2) {
-                ++g_ver.bad;
-                ++bad_here;
-                if (bad_here <= 2 && shown < 12) {
-                    ++shown;
-                    host_log("[card] verify: picture %u pixel %d,%d overlay %08x 3D %08x want %08x got %08x (fade %d white %d behind %d)\n", (unsigned)g_ver.n, x, y,
-                             o[-x], three[(size_t)y * (OV_PITCH(w) / 4) + x], want, got, fade, white, behind);
-                }
+            ++g_ver.bad;
+            if (++bad_here <= 2 && g_ver.shown < 12) {
+                ++g_ver.shown;
+                host_log("[card] verify: picture %u pixel %d,%d overlay %08x 3D %08x want %08x got %08x (fade %d white %d)\n", (unsigned)g_ver.n, x, y,
+                         o[-x], three[(size_t)y * n4 + x], want, got, fade, white);
             }
-            else if (d) ++g_ver.close;
         }
     }
-    if (fade > 0 && g_ver.n < 40) host_log("[card] verify: picture %u fade %d white %d: %u pixels off by more than 2 here\n", (unsigned)g_ver.n, fade, white, bad_here);
-    if (g_ver.n % 100 == 1) {
-        host_log("[card] verify: %u pictures, %u pixels differ by more than 2, %u by 1 or 2, the worst by %d\n", (unsigned)g_ver.n,
-                 (unsigned)g_ver.bad, (unsigned)g_ver.close, g_ver.worst);
-    }
+    free(three);
+    if (g_ver.n % 100 == 1 || (bad_here && g_ver.n < 40))
+        host_log("[card] verify: %u pictures, %u pixels differ, the worst by %d\n", (unsigned)g_ver.n, (unsigned)g_ver.bad, g_ver.worst);
 }
 
 u32 w2c_port_gpu_card_ok(struct w2c_port *p)
@@ -870,49 +865,41 @@ u32 w2c_port_gpu_card_ok(struct w2c_port *p)
 u32 w2c_port_gpu_present(struct w2c_port *p, u32 at)
 {
     (void)p;
-    u32 a[11];
+    u32 a[10];
     if (g_state <= 0 || !g_keep.on || !mem_ok(at, sizeof a)) return (u32)-1;
-    for (u32 i = 0; i < 11; ++i) a[i] = ld32(at + 4 * i);
+    for (u32 i = 0; i < 10; ++i) a[i] = ld32(at + 4 * i);
+    const u32 fb = a[0], stride = a[1];
     const s32 w = (s32)a[2], h = (s32)a[3];
-    if (w != g_keep.w || h != g_keep.h || w <= 0 || h <= 0 || (u32)w > MAX_W || (u32)h > MAX_H) return (u32)-1;
-    if (a[0] ? g_keep.done : !g_keep.done) return (u32)-1;   /* a repeat shows what is finished; the first has an overlay */
+    if (w != g_keep.w || h != g_keep.h || w <= 0 || h <= 0 || !fb || !mem_ok(fb, 4ull * stride * (u32)h)) return (u32)-1;
     static int verify_on = -1;
     if (verify_on < 0) verify_on = getenv("SM64_HOST_CARD_VERIFY") ? 1 : 0;
-    const double waited = ps3_flip_wait();
-    u64 t0 = __gettime();
-    if (a[0]) {
-        if (!mem_ok(a[0], 4ull * (u32)a[1] * (u32)h)) return (u32)-1;
-        u32 pitch = OV_PITCH(w);
-        u32 *three = NULL;
-        if (verify_on && (three = malloc((size_t)pitch * h))) {
-            memcpy(three, target_read(w, h), (size_t)pitch * h);
-        }
-        for (s32 y = 0; y < h; ++y) ps3_row_copy(g_ovl + (size_t)y * (pitch / 4), a[0] + (u32)(y * (s32)a[1]) * 4, (u32)w);
-        compose_draw(w, h, (s32)a[10], (s32)a[8], (int)a[9]);
-        g_keep.done = 1;
-        ++g_st.composed_n;
-        if (three) {
-            verify(three, a[0], (s32)a[1], w, h, (s32)a[8], (int)a[9], (int)a[10], target_read(w, h));
-            free(three);
-        }
-    }
+    const double waited = ps3_flip_wait();   /* the last picture is up: the overlay, the composite and the quad are free */
+    if (ps3_chip_gone()) host_fatal("the screen stopped refreshing, so the program ends instead of hanging");
+    const u64 t0 = __gettime();
+    const u32 pitch = OV_PITCH(w);
+    for (s32 y = 0; y < h; ++y) ps3_row_copy(g_ovl + (size_t)y * (pitch / 4), fb + (u32)y * stride * 4, (u32)w);
+    compose_draw(w, h, (s32)a[8], (int)a[9]);
+    ++g_st.composed_n;
+    if (verify_on) verify(fb, (s32)stride, w, h, (s32)a[8], (int)a[9]);
     uint32_t aid;
     if (aid_wants()) {
-        const u32 *fin = target_read(w, h);
+        const u32 *fin = target_read(g_cmp_at, g_pitch, w, h);
         u32 *copy = memalign(16, (size_t)w * h * 4);
-        if (copy) for (s32 y = 0; y < h; ++y) memcpy(copy + (size_t)y * w, fin + (size_t)y * (OV_PITCH(w) / 4), (size_t)w * 4);
+        if (copy)
+            for (s32 y = 0; y < h; ++y) memcpy(copy + (size_t)y * w, fin + (size_t)y * (pitch / 4), (size_t)w * 4);
         aid = aid_present(copy, w, h, w * 4);
         free(copy);
     } else {
         aid = aid_present(NULL, w, h, 0);
     }
-    ps3_show_surface(g_col_at, g_pitch, (u32)w, (u32)h, (s32)a[4], (s32)a[5], (s32)a[6], (s32)a[7], 1);
+    ps3_show_surface(g_cmp_at, g_pitch, (u32)w, (u32)h, (s32)a[4], (s32)a[5], (s32)a[6], (s32)a[7], 1);
     ps3_out_note(waited);
     g_st.compose += __gettime() - t0;
     return host_turbo() ? aid : aid + (u32)(waited * 1000.0);
 }
 
-/* port_host.h, gpu_settle: the finished picture into the module's framebuffer, the 3D's coverage into its plane */
+/* port_host.h, gpu_settle: the finished picture into the module's framebuffer (which holds the overlay), the 3D's coverage into its
+   plane. The 3D target is as it was drawn whether or not the frame was presented. */
 u32 w2c_port_gpu_settle(struct w2c_port *p, u32 at)
 {
     (void)p;
@@ -922,28 +909,16 @@ u32 w2c_port_gpu_settle(struct w2c_port *p, u32 at)
     const u32 fb = a[0], cover = a[1], stride = a[2];
     const s32 w = (s32)a[3], h = (s32)a[4];
     if (w != g_keep.w || h != g_keep.h || !mem_ok(fb, 4ull * stride * (u32)h) || (cover && !mem_ok(cover, (u64)stride * (u32)h))) return 0;
-    const u32 pitch4 = OV_PITCH(w) / 4;
-    const u32 *src = target_read(w, h);
-    ++g_st.settled;
-    if (g_keep.done) {
-        /* the 2D is already in it: the finished picture goes to the framebuffer as it is (its 3D coverage is not known any more) */
-        for (s32 y = 0; y < h; ++y) {
-            u32 *d = (u32 *)(void *)mem_at(fb + y * stride * 4, 4);
-            u8 *cv = cover ? mem_at(cover + y * stride, 1) : NULL;
-            for (s32 x = 0; x < w; ++x) {
-                d[-x] = 0xFF000000u | (src[(size_t)y * pitch4 + x] & 0x00FFFFFFu);
-                if (cv) cv[-x] = 0;
-            }
-        }
-        g_keep.on = 0;
-        return 1;
-    }
     const s32 rx = (s32)a[5], ry = (s32)a[6], rw = (s32)a[7], rh = (s32)a[8];
     const u32 outside = a[9];
-    const s32 fade = (s32)a[10];
+    const s32 fade = (s32)a[10] < 0 ? 0 : ((s32)a[10] > 4096 ? 4096 : (s32)a[10]);
     const int white = (int)a[11];
     const u32 mask = a[12], mstride = a[13];
     const int shown3d = (int)a[14], clear_opaque = (int)a[15];
+    if (mask && !mem_ok(mask, (u64)mstride * (u32)h)) return 0;
+    const u32 pitch4 = OV_PITCH(w) / 4;
+    const u32 *src = target_read(g_col_at, g_pitch, w, h);
+    ++g_st.settled;
     for (s32 y = 0; y < h; ++y) {
         u32 *d = (u32 *)(void *)mem_at(fb + y * stride * 4, 4);
         u8 *cv = cover ? mem_at(cover + y * stride, 1) : NULL;

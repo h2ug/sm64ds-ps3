@@ -1,24 +1,23 @@
-/* The 2D over the 3D picture that stayed on the chip (rsx_gx.c, compose_draw; the model is hal/gpu_raster.hlsl, comp_ps).
- * The overlay's alpha is ntr/gx.h's verdict: 0 no 2D here, FF a 2D pixel in front of the 3D, FE a 2D pixel behind it.
- *   MODE 0  the pixels in front: written as they are
- *   MODE 1  the pixels behind: drawn with a blend that takes them only where the target's alpha says the 3D drew nothing
- *   MODE 2  white (the fade: the blend takes it, or not, by its constant alpha) */
-float4 main(float2 uv : TEXCOORD0
-#if MODE != 2
-            , uniform sampler2D ov : TEXUNIT0
-#endif
-            ) : COLOR
+/* The finished picture of a frame that stayed on the chip (rsx_gx.c, compose_draw), drawn into a target of its own so the 3D
+ * target stays as it was drawn. The rule is hal/gpu_raster.cpp's cp_combine and cp_fade (the model is hal/gpu_raster.hlsl,
+ * comp_ps); rsx_gx.c comp_px is the same rule on the processor, for the settle and for SM64_HOST_CARD_VERIFY.
+ *   ov  the overlay the module's 2D made. Its alpha is ntr/gx.h's verdict: 0 no 2D here, FF a 2D pixel in front of the 3D,
+ *       FE a 2D pixel behind it, which shows only where the 3D drew nothing.
+ *   td  the 3D picture. Alpha 0 where the 3D drew nothing, and there it holds the clear colour; anything else where it drew.
+ *   cz  the quad's vertex colour, 0..255 (gx.vcg): the fade as EVY * 256 in a low and a high byte, and 255 for a fade to white.
+ * Everything is whole numbers 0..255, as the processor has them, and the result is written as (n + 0.25) / 255 so that a chip
+ * that rounds and a chip that cuts off both store n. */
+float4 main(float2 uv : TEXCOORD0, float4 cz : TEXCOORD1,
+            uniform sampler2D ov : TEXUNIT0, uniform sampler2D td : TEXUNIT1) : COLOR
 {
-#if MODE == 2
-    return float4(1.0, 1.0, 1.0, 1.0);
-#else
-    float4 t = tex2D(ov, uv);
-    float a = floor(t.a * 255.0 + 0.5);
-#if MODE == 0
-    if (a < 254.5) discard;
-#else
-    if (a < 253.5 || a > 254.5) discard;
-#endif
-    return float4(t.rgb, 1.0);
-#endif
+    float4 o = tex2D(ov, uv);
+    float4 t = tex2D(td, uv);
+    float oa = floor(o.a * 255.0 + 0.5);
+    float cov = floor(t.a * 255.0 + 0.5);
+    float3 p = t.rgb;
+    if (oa > 254.5 || (oa > 253.5 && cov < 0.5)) p = o.rgb;
+    float3 v = floor(p * 255.0 + 0.5);
+    float e = floor(cz.r + 0.5) + 256.0 * floor(cz.g + 0.5);
+    float3 f = cz.b > 127.5 ? v + floor((255.0 - v) * e / 4096.0) : v - floor(v * e / 4096.0);
+    return float4((f + 0.25) / 255.0, 1.0);
 }

@@ -39,8 +39,7 @@ struct Card {
     int mask_stride, shown3d, clear_opaque;
 };
 Card g_card;
-int g_kept;                             /* a picture is held on the chip (drawn with keep, not yet shown) */
-int g_composed;                         /* ... and it was shown: the chip's target is the finished picture now */
+int g_kept;                             /* this frame's 3D is held on the chip (drawn with keep, not settled) */
 int g_kept_w, g_kept_h;
 
 int card_ok()
@@ -55,7 +54,7 @@ int backend(const ntr::GxGpuFrame *f)
     if (!f) return 0;
     if (f->settle == 1) {
         /* the overlay is in fb: make it the finished picture, in place */
-        if (!g_kept && !g_composed) return 0;
+        if (!g_kept) return 0;
         PortGpuSettle s;
         std::memset(&s, 0, sizeof s);
         s.fb = f->fb;
@@ -72,7 +71,7 @@ int backend(const ntr::GxGpuFrame *f)
         s.shown3d = g_card.shown3d;
         s.clear_opaque = g_card.clear_opaque;
         const int ok = port_host_gpu_settle(&s);
-        g_kept = g_composed = 0;
+        g_kept = 0;
         std::memset(&g_card, 0, sizeof g_card);
         if (f->out) f->out->pre_valid = 0;
         return ok ? 1 : 0;
@@ -81,7 +80,8 @@ int backend(const ntr::GxGpuFrame *f)
     if (f->planes || f->settle || f->finish || f->probe_grids || f->probe_defer) return 0;
     if (f->probe) {
         if (!f->full_ok) return 0;
-        return (f->keep && card_ok()) ? 3 : 2;
+        /* yes to keeping only a frame the draw below keeps (ntr/gx.cpp clear_fill_impl fills in what the frame will be) */
+        return (f->keep && card_ok() && !f->aa_mode && f->px0 == 0 && f->py0 == 0 && f->pw == f->cw && f->ph == f->ch) ? 3 : 2;
     }
     if (!f->full_ok || f->ngrids) return 0;
     if (f->keep) {
@@ -94,7 +94,7 @@ int backend(const ntr::GxGpuFrame *f)
             return 0;
         }
     }
-    g_kept = g_composed = 0;
+    g_kept = 0;
     std::memset(&g_card, 0, sizeof g_card);
 
     static uint32_t retired[256];
@@ -179,29 +179,21 @@ extern "C" void port_gpu_card_set_mask(const unsigned char *mask, int stride, in
 
 extern "C" int port_gpu_card_fade_recorded(void) { return g_kept && g_card.e256 > 0 ? 1 : 0; }
 
-/* the held picture, shown: 1 when it went up, 0 when it could not (the caller settles it and presents it as usual) */
+/* the held picture with this overlay, shown: 1 when it went up, 0 when it could not (the caller settles it and presents it as
+   usual). The frame stays held: a second present of it composes again, a settle still has the 3D and the fade recorded for it. */
 extern "C" int port_gpu_present_card_frame(void *, const void *fb, int stride, int w, int h, int dx, int dy, int dw, int dh, int, int,
                                            double, int)
 {
-    if (!g_kept && !g_composed) return 0;
+    /* a brightness mask limits the fade pixel by pixel: that is the processor's work */
+    if (!g_kept || !fb || w != g_kept_w || h != g_kept_h || g_card.mask) return 0;
     PortGpuCard c;
     std::memset(&c, 0, sizeof c);
+    c.fb = (const uint32_t *)fb;
     c.stride = stride;
     c.w = w;
     c.h = h;
     c.dst[0] = dx; c.dst[1] = dy; c.dst[2] = dw; c.dst[3] = dh;
-    if (g_kept) {
-        /* a brightness mask limits the fade pixel by pixel: that is the processor's work */
-        if (w != g_kept_w || h != g_kept_h || g_card.mask) return 0;
-        c.fb = (const uint32_t *)fb;
-        c.fade = g_card.e256;
-        c.white = g_card.white;
-        c.behind = ntr::gx_card_behind_seen();
-    } else {
-        c.fb = nullptr;      /* the same picture once more: the chip still holds it finished */
-    }
-    if (!port_wasm_present_card(&c)) return 0;
-    if (g_kept) { g_kept = 0; g_composed = 1; }
-    std::memset(&g_card, 0, sizeof g_card);
-    return 1;
+    c.fade = g_card.e256;
+    c.white = g_card.white;
+    return port_wasm_present_card(&c);
 }

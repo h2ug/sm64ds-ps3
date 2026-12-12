@@ -136,6 +136,8 @@ void ps3_chip_dead(void)
     g_chip_dead = 1;
 }
 
+int ps3_chip_gone(void) { return g_chip_dead; }
+
 double ps3_flip_wait(void)
 {
     if (!g_flipping || g_chip_dead) return 0;
@@ -226,6 +228,7 @@ static s32 scale_to(s32 v, s32 from, s32 to) { return (s32)((s64)v * to / from);
    flipped to. idle: the chip's 3D engine drew it, and has to be done before the transfer engine reads it. */
 void ps3_show_surface(u32 src_at, u32 pitch, u32 sw, u32 sh, s32 dx, s32 dy, s32 dw, s32 dh, int idle)
 {
+    ps3_room(128);
     s32 d[4] = {scale_to((s32)dx, g_win_w, (s32)g_sw), scale_to((s32)dy, g_win_h, (s32)g_sh),
                 scale_to((s32)dw, g_win_w, (s32)g_sw), scale_to((s32)dh, g_win_h, (s32)g_sh)};
     if (memcmp(g_dst[g_back], d, sizeof d)) {

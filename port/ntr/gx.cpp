@@ -5225,6 +5225,15 @@ static void clear_fill_impl(Framebuffer &fb, bool wipe)
         f.probe = 1;
         f.full_ok = 2;
         f.keep = 1;
+        /* what gx_render will offer, for a backend that keeps only some frames: if it says yes here and no to the frame, the frame
+           is drawn by the processor */
+        f.cw = active_w > 0 ? (active_w < SCREEN_W ? active_w : SCREEN_W) : 0;
+        f.ch = active_h > 0 ? (active_h < SCREEN_H ? active_h : SCREEN_H) : 0;
+        f.px0 = present_x();
+        f.py0 = present_y();
+        f.pw = present_w();
+        f.ph = present_h();
+        f.aa_mode = g_aa_mode ? 1 : 0;
         if (g_gpu_opaque(&f) == 3) {
             /* THE TRANSPARENT FILL: alpha 0 everywhere, which says "no 2D
                here". The clear colour is the card's to draw. */

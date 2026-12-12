@@ -5603,6 +5603,9 @@ static void menu_b_swallow_spend(int pad_live, XPad *pad)
 static void sp_draw(int stacked, uint32_t *stack_img, ntr::Framebuffer &fb)
 {
     if (!settings_page_open()) return;
+    /* the page dims the picture under it: a frame held on the graphics chip comes back first (the stacked image was made from a
+       settled frame already) */
+    if (!stacked) ntr::gx_card_settle_because("the settings page");
     uint32_t *px = &fb.px[0][0];
     int stride = ntr::SCREEN_W;
     if (stacked && stack_img) {
@@ -12945,6 +12948,8 @@ static void scene_host_present_frame(HWND hwnd, int stacked,
 {
     /* MGINTERP1: the gap band's memory before this tick's compose, which the pictures after it compose from */
     if (stacked && g_ip_on > 0) port_compose_state_save(0);
+    /* the stacked image is made from fb: a frame held on the graphics chip (the tick the layout turned stacked) comes back first */
+    if (stacked) ntr::gx_card_settle_because("the stacked layout");
     uint32_t *stack_img = stacked
             ? hal_sub_screen_stacked_image(&fb.px[0][0]) : 0;
     const int host_ui = (settings_page_open() || hal_padptr_on()) ? 1 : 0;   /* PADMENUS1: the pad pointer's arrow is host UI too */
@@ -19914,9 +19919,11 @@ int main(void)
 #if defined(PORT_PLATFORM_WASM)
         /* THE PICTURE STAYS ON THE HOST'S GRAPHICS CHIP (ntr/gx.h) when the host can show it from there: the 3D is drawn
            there and not read back, the 2D goes into this framebuffer as an overlay, the host puts the two together. Not with
-           SmoothMotion (its snapshots read the 3D pixels) and not in a stacked layout; anything else that reads the 3D
-           asks for a settle, and the frame then goes on as an ordinary one. */
-        ntr::gx_card_present_allow(g_ip_on <= 0 && !g_present_stack && port_gpu_present_enabled());
+           SmoothMotion (its snapshots read the 3D pixels), not in a stacked layout, and not under the settings page or the
+           pad pointer (they draw over the picture and dim it); anything else that reads the 3D asks for a settle, and the
+           frame then goes on as an ordinary one. */
+        ntr::gx_card_present_allow(g_ip_on <= 0 && !g_present_stack && !settings_page_open() && !hal_padptr_on() &&
+                                   port_gpu_present_enabled());
 #endif
         ntr::gx_clear_fill(fb);
         
@@ -20310,6 +20317,8 @@ int main(void)
            SM64DS_OVERLAY=1 loses is the overlay inside the 512x384 fb BMP; it
            is in the STACKED capture instead, which is the picture that run is
            actually presenting. */
+        /* the stacked image is made from fb: a tick held on the graphics chip (the one the layout turned stacked) comes back first */
+        if (stacked) ntr::gx_card_settle_because("the stacked layout");
         uint32_t *stack_img = stacked
                 ? hal_sub_screen_stacked_image(&fb.px[0][0]) : 0;
         sp_draw(stacked, stack_img, fb);
