@@ -1646,6 +1646,16 @@ extern "C" int port_wasm_present_card(const PortGpuCard *c)
     return 1;
 }
 
+/* a held picture on the chip to the screen (gpu_host.cpp, SmoothMotion on the chip): 1, or 0 if the host could not */
+extern "C" int port_wasm_present_held(const PortGpuShow *sh)
+{
+    wave_pump();
+    const int r = port_host_gpu_show(sh);
+    if (r < 0) return 0;
+    g_present_wait_us += r;
+    return 1;
+}
+
 int WINAPI StretchDIBits(HDC dc, int dx, int dy, int dw, int dh, int sx, int sy, int sw, int sh,
                          const void *bits, const BITMAPINFO *bmi, UINT, DWORD)
 {

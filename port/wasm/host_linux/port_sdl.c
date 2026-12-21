@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "coop.h"
 #include "host.h"
@@ -706,5 +707,25 @@ u32 w2c_port_gpu_ready(struct w2c_port *p) { (void)p; return 0; }
 u32 w2c_port_gpu_draw(struct w2c_port *p, u32 f) { (void)p; (void)f; return 0; }
 void w2c_port_gpu_read(struct w2c_port *p, u32 fb, u32 cover) { (void)p; (void)fb; (void)cover; }
 u32 w2c_port_gpu_card_ok(struct w2c_port *p) { (void)p; return 0; }
+u32 w2c_port_spu_mix(struct w2c_port *p, u32 at, u32 n, u32 s) { (void)p; (void)at; (void)n; (void)s; return 0; }
+u32 w2c_port_spu_sub(struct w2c_port *p, u32 at, u32 n) { (void)p; (void)at; (void)n; return 0; }
+u32 w2c_port_core_meter(struct w2c_port *p, u32 at, u32 n) { (void)p; (void)at; (void)n; return 0; }   /* no meter here */
+/* no SPUs here. SM64_HOST_FAKE_SUB_START=1 takes the job anyway and then says the processors gave up, so the module draws
+   the rows in ppu_scanout_sub_finish: the late half of the early bottom screen, run on this machine (the same pictures) */
+u32 w2c_port_spu_sub_start(struct w2c_port *p, u32 at, u32 n)
+{
+    static int fake = -1;
+    (void)p; (void)at; (void)n;
+    if (fake < 0) { const char *e = getenv("SM64_HOST_FAKE_SUB_START"); fake = e && *e == '1'; }
+    return (u32)fake;
+}
+u32 w2c_port_spu_sub_wait(struct w2c_port *p) { (void)p; return 0; }
+u32 w2c_port_screen_size(struct w2c_port *p) { (void)p; return 0; }
+u64 w2c_port_tb(struct w2c_port *p) { (void)p; struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (u64)t.tv_sec * 1000000000ull + (u64)t.tv_nsec; }
+u64 w2c_port_tb_hz(struct w2c_port *p) { (void)p; return 1000000000ull; }
+u32 w2c_port_present_repeat_skip(struct w2c_port *p) { (void)p; return 0; }   /* every picture is handed over, as before */   /* a window, not a television: not shown */
+u32 w2c_port_spu_blit(struct w2c_port *p, u32 at, u32 n) { (void)p; (void)at; (void)n; return 0; }
 u32 w2c_port_gpu_present(struct w2c_port *p, u32 c) { (void)p; (void)c; return (u32)-1; }
 u32 w2c_port_gpu_settle(struct w2c_port *p, u32 s) { (void)p; (void)s; return 0; }
+u32 w2c_port_gpu_compose(struct w2c_port *p, u32 c) { (void)p; (void)c; return 0; }
+u32 w2c_port_gpu_show(struct w2c_port *p, u32 s) { (void)p; (void)s; return (u32)-1; }

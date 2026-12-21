@@ -309,6 +309,13 @@ int host_setting_set_minigame_gap(int on);
 /* ShowFps: 1 draws the small fps counter over every picture (tests/walk_window.cpp, fps_draw). F3 and the settings page switch it. Default 0. */
 int host_setting_show_fps(void);
 int host_setting_set_show_fps(int on);
+/* ShowCoreMeter: under the fps counter, how busy each of the host's processors is (port_core_meter; the PS3 measures its
+   PPU threads, SPUs and RSX). Drawn even with the counter off. Default 0. */
+int host_setting_show_core_meter(void);
+int host_setting_set_show_core_meter(int on);
+/* ScreenMargin: percent of the screen left black at each edge, for a CRT that draws past its glass (overscan). 0..10, default 0. */
+int host_setting_screen_margin(void);
+int host_setting_set_screen_margin(int pct);
 int host_setting_gap_look(void);
 int host_setting_set_gap_look(int look);
 int host_setting_set_gap_color(unsigned rgb);

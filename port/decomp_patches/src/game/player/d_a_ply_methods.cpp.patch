@@ -66,7 +66,44 @@ diff --git a/src/game/player/d_a_ply_methods.cpp b/src/game/player/d_a_ply_metho
  PlayerFreeCleanupTarget data_ov002_0210a47c = {func_ov002_020e1e70};
  AnimScriptStep data_ov002_0210a4bc[] = {{191, 0}};
  
-@@ -5928,7 +5945,7 @@
+@@ -1136,6 +1153,16 @@
+     }
+     val |= data_0209f498[gActivePlayerSlot].held;
+     data_0209f498[this->mPlayerNo].held = val;
++    /* PORT, playtest 2026-12-12: the other way round from func_ov002_020bd4e0's walk. This press writes the struct,
++       and the player code also reads held and pressed through the separate objects at mPlayerNo * 0x18; on the DS
++       they are the same two words. */
++    {
++        extern unsigned char data_0209f49c[];
++        extern unsigned char data_0209f49e[];
++        const int o = this->mPlayerNo * 0x18;
++        *(unsigned short *)(data_0209f49e + o) = data_0209f498[this->mPlayerNo].pressed;
++        *(unsigned short *)(data_0209f49c + o) = val;
++    }
+     return 1;
+ }
+ 
+@@ -1200,7 +1227,18 @@
+         int pi = this->mPlayerNo * 0x18;
+         *(u8*)(data_0209f4ac + pi) = 1;
+         }
+-        *(unsigned short*)(data_0209f49c + this->mPlayerNo * 0x18) = *(unsigned short*)(data_0209f49c + gActivePlayerSlot * 0x18) | 0x800;
++        *(unsigned short*)(data_0209f49c + this->mPlayerNo * 0x18) = data_0209f498[gActivePlayerSlot].held | 0x800;
++        /* PORT, playtest 2026-12-12 (intro: Wario punched the air, Luigi was knocked down from where he stood). On
++           the DS the four fields above are interior addresses of Ctrl, data_0209f498, so this one write is what every
++           reader sees. The port hosts them as separate objects, and 37 player-code reads of the walk strength go
++           through the struct instead -- func_ov002_020d22ec, the wait state's "start walking" check, among them.
++           So a script character standing still never saw the walk: Wario stayed where he was, and Luigi stood still
++           through his two dodges. The same values go into the struct here, and the held word above is read from it,
++           the copy CheckInput wrote this frame. */
++        data_0209f498[this->mPlayerNo].ang = ang;
++        data_0209f498[this->mPlayerNo].mag = v6;
++        data_0209f498[this->mPlayerNo].touching = 1;
++        data_0209f498[this->mPlayerNo].held = *(unsigned short*)(data_0209f49c + this->mPlayerNo * 0x18);
+         return 1;
+     }
+ }
+@@ -5928,7 +5966,7 @@
  /* recovered: shared common types, declarations from a shared header */
  /* recovered: shared common types */
  extern "C" {
@@ -75,7 +112,7 @@ diff --git a/src/game/player/d_a_ply_methods.cpp b/src/game/player/d_a_ply_metho
  {
      unsigned char* r4 = (unsigned char*)thisptr;
      daPly_c *player = (daPly_c *)r4;
-@@ -7257,7 +7274,7 @@
+@@ -7257,7 +7295,7 @@
  }
  
  extern "C" {
@@ -84,7 +121,7 @@ diff --git a/src/game/player/d_a_ply_methods.cpp b/src/game/player/d_a_ply_metho
      ((daPly_c *)(c))->func_ov002_020bdd9c();
      ((daPly_c *)(c))->func_ov002_020bdef0();
      ((daPly_c *)(c))->func_ov002_020bdd2c();
-@@ -9023,6 +9040,10 @@
+@@ -9023,6 +9061,10 @@
  
  int daPly_c::St_Swim_Main() {
      extern int *func_02037dc4(int);
@@ -95,7 +132,7 @@ diff --git a/src/game/player/d_a_ply_methods.cpp b/src/game/player/d_a_ply_metho
      extern ControllerInput data_0209f498[];
      /* Raw on purpose: data_0209ee90 (untyped arm9 .bss, 8 TUs) has no recovered layout. */
      extern char data_0209ee90[];
-@@ -9852,7 +9873,11 @@
+@@ -9852,7 +9894,11 @@
  
  int daPly_c::St_OnWall_Main() {
      extern ControllerInput data_0209f498[];
@@ -107,7 +144,7 @@ diff --git a/src/game/player/d_a_ply_methods.cpp b/src/game/player/d_a_ply_metho
      u16 f = mStateFlags;
      u16 b0 = f & 1;
      if (b0 != 0) {
-@@ -17156,7 +17181,11 @@
+@@ -17156,7 +17202,11 @@
   */
  
  int daPly_c::St_GroundPound_Main() {
@@ -119,7 +156,7 @@ diff --git a/src/game/player/d_a_ply_methods.cpp b/src/game/player/d_a_ply_metho
      void PlayerNewSimpleHold14(unsigned int id, int x, int y, int z);
      extern dCamera_c *gCamera;
      extern char data_0209f4a0[];
-@@ -19200,7 +19229,7 @@
+@@ -19200,7 +19250,7 @@
  }
  
  extern "C" {
@@ -128,7 +165,7 @@ diff --git a/src/game/player/d_a_ply_methods.cpp b/src/game/player/d_a_ply_metho
      extern unsigned char data_0209f49c[];
      daPly_c *player = (daPly_c *)c;
      player->mVertAccel = -0x4000;
-@@ -19234,7 +19263,7 @@
+@@ -19234,7 +19284,7 @@
  }
  
  extern "C" {
@@ -137,7 +174,7 @@ diff --git a/src/game/player/d_a_ply_methods.cpp b/src/game/player/d_a_ply_metho
      extern unsigned char data_0209f49c[];
      daPly_c *player = (daPly_c *)c;
      player->mVertAccel = player->func_ov002_020bf27c(-0x4000);
-@@ -19939,7 +19968,16 @@
+@@ -19939,7 +19989,16 @@
      }
      {
          if (mTrailPos != 0)

@@ -25,6 +25,7 @@
 #include <sys/systime.h>
 #include <sys/thread.h>
 #include <sys/tty.h>
+#include <sysutil/sysutil.h>
 
 #include "host.h"
 #include "ps3.h"
@@ -105,9 +106,11 @@ static double g_slept;   /* ms, all of them: the speed test takes the game's pac
 void host_sleep_ns(uint64_t ns)
 {
     u64 t = host_clock_ns(0);
+    meter_wait_begin();
     for (; ns >= 1000000000ull; ns -= 1000000000ull) sysUsleep(1000000);
     if (ns >= 1000) sysUsleep((u32)(ns / 1000));
     else sysThreadYield();
+    meter_wait_end();
     g_slept += (double)(host_clock_ns(0) - t) / 1e6;
 }
 
@@ -202,6 +205,7 @@ void host_exit(int code)
     host_log("[ps3] memory: the program's data and heap came to %u MB; %u MB are free\n", (unsigned)ps3_heap_mb(), (unsigned)(left >> 20));
     host_log("[ps3] the program ends (%d)\n", code);
     speed_end(code ? "the game ended with an error" : NULL);
+    ps3_spu_stop();
     leave(code);
 }
 
@@ -388,7 +392,9 @@ static void worker_main(void *arg)
         u32 sp = g_job.stacks + (u32)w->id * g_job.stack_size;   /* it grows down */
         w->inst.w2c_0x5F_stack_pointer = sp;
         module_registers(sp);
+        const u64 t0 = __gettime();
         job_run(&w->inst, w->id);
+        meter_work(METER_RASTER, t0, __gettime());
         __sync_synchronize();
         sysSemPost(g_wk_done, 1);
     }
@@ -430,9 +436,11 @@ void w2c_port_run_parallel(struct w2c_port *p, u32 fn, u32 ctx, u32 n, u32 stack
     for (u32 i = 1; i < n; ++i) sysSemPost(g_wk[i].go, 1);
     job_run(&g_inst, 0);
     u64 w0 = __gettime();
+    meter_wait_begin();
     for (u32 i = 1; i < n; ++i)
         while (sysSemWait(g_wk_done, 0)) {
         }
+    meter_wait_end();
     g_par.wait += __gettime() - w0;
     ++g_par.jobs;
     __sync_synchronize();
@@ -445,11 +453,24 @@ u32 w2c_port_atomic_add(struct w2c_port *p, u32 counter, u32 step)
 }
 
 /* -------------------------------------------------------------------------- main */
+/* The game speaks the console's language where the cartridge has it; anything else gets English (its default).
+   options.txt may say SM64DS_LANGUAGE=eng|frn|gmn|itl|spn over this. */
+static void language_read(void)
+{
+    s32 lang = -1;
+    if (sysUtilGetSystemParamInt(SYSUTIL_SYSTEMPARAM_ID_LANG, &lang) != 0) return;
+    const char *v = lang == SYSUTIL_LANG_SPANISH ? "spn" : lang == SYSUTIL_LANG_FRENCH ? "frn" :
+                    lang == SYSUTIL_LANG_GERMAN ? "gmn" : lang == SYSUTIL_LANG_ITALIAN ? "itl" : "eng";
+    setenv("SM64DS_SYSTEM_LANGUAGE", v, 1);
+    host_log("[ps3] system language %d: %s\n", (int)lang, v);
+}
+
 static void options_read(void)
 {
     /* At the DS's own resolution the port's corner map covers the character: the small one. */
     setenv("SM64DS_IMPROVED_MINIMAP", "0", 1);
     setenv("SM64DS_SUB_SCALE", "4", 1);
+    language_read();
     char path[600];
     snprintf(path, sizeof path, "%s/options.txt", g_ps3_dir);
     int f = open(path, O_RDONLY);
@@ -505,6 +526,7 @@ int main(int argc, const char *argv[])
     log_open();
     host_log("[ps3] folder %s (started as %s)\n", g_ps3_dir, argc > 0 && argv[0] ? argv[0] : "?");
     options_read();
+    ps3_spu_start();
     fresh_start();
     speed_on();   /* says what the speed test's parts are, if this is one */
     g_trace = getenv("SM64_HOST_TRACE") && atoi(getenv("SM64_HOST_TRACE"));

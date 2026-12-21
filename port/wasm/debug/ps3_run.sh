@@ -11,6 +11,8 @@
 #        (hidden_x.py), and what is on that screen goes to NAME/screen_NNN.png every 5 seconds
 #   PS3_PROF=SECONDS@PICTURE   from that picture on (one that SHOT_EVERY saves), note where the
 #                       program is for so many seconds; NAME.prof lists the functions (ps3_prof.c)
+#   PS3_ASPECT=4:3      the console's 720x480 4:3 screen instead of the player's RPCS3 setting
+#   PS3_BUILT=DIR       another build.py --out folder than build-wasm/ps3
 #   PS3_LIMIT=SECONDS   give up after this long (default 900; the first run after a change to the
 #                       module has 15 MB of code to translate, which takes minutes)
 #
@@ -23,7 +25,7 @@ while getopts rdfw o; do case $o in r) turbo=0;; d) turbo=2;; f) fps=1;; w) show
 shift $((OPTIND - 1))
 [ $# -ge 4 ] || { sed -n '2,23p' "$0"; exit 2; }
 here=$(cd "$(dirname "$0")" && pwd); repo=$(cd "$here/../../.." && pwd)
-ps3=$repo/build-wasm/ps3; rp=$ps3/rpcs3; cfg=$rp/config/rpcs3
+ps3=$repo/build-wasm/ps3; built=${PS3_BUILT:-$ps3}; rp=$ps3/rpcs3; cfg=$rp/config/rpcs3
 out=${SM64_OUT:-${TMPDIR:-/tmp}/sm64ds-ps3}
 name=$1 frames=$2 every=$3 script=$4; shift 4
 id=SMDS00001; game=$cfg/dev_hdd0/game/$id; usr=$game/USRDIR; inside=/dev_hdd0/game/$id/USRDIR
@@ -45,12 +47,14 @@ sed -E '/^Video:/,/^[A-Z]/s/^  Renderer: .*/  Renderer: '"$draw"'/
         s/^  Internet enabled: .*/  Internet enabled: Disconnected/; s/^  PSN status: .*/  PSN status: Disconnected/
         s/^  Exit RPCS3 when process finishes: .*/  Exit RPCS3 when process finishes: true/' \
     "$player/config.yml" > "$cfg/config.yml"
+# PS3_ASPECT=4:3: the console's own screen (720x480, 4:3), as the user's PS3 runs it
+[ "${PS3_ASPECT:-}" != 4:3 ] || sed -i -E 's/^  Resolution: .*/  Resolution: 720x480/; s/^  Aspect ratio: .*/  Aspect ratio: 4:3/' "$cfg/config.yml"
 mkdir -p "$cfg/GuiConfigs"    # no welcome box, no look for updates
 printf '[main_window]\ninfoBoxEnabledWelcome=false\ncheckUpdateStart=false\n' > "$cfg/GuiConfigs/CurrentSettings.ini"
 printf 'Player 1 Input:\n  Handler: "Null"\n  Device: "Null"\n' > "$cfg/input_configs/global/Default.yml"
 
 # a fresh copy of the game each time: no save, default settings
-rsync -a --delete --exclude /USRDIR/sm64ds.log\* "$ps3/game/" "$game/"
+rsync -a --delete --exclude /USRDIR/sm64ds.log\* "$built/game/" "$game/"
 [ $fps = 1 ] || sed -i 's/"ShowFps": true/"ShowFps": false/' "$usr/settings.json"
 mkdir -p "$usr/shots"; rm -f "$usr/sm64ds.log"
 { echo "SM64_HOST_TURBO=$turbo"; echo "SM64_HOST_FRAMES=$frames"; echo "SM64_HOST_SCRIPT=$script"

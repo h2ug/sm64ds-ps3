@@ -18,5 +18,6 @@ float ui_text_cap_height(float em_px);                           /* the height o
 /* draw s with its pen at (x, baseline_y); rgb = 0xRRGGBB, alpha 0..255; clip = {x0, y0, x1, y1} (exclusive) or null for the surface.
    Returns the pen's x after the string. */
 float ui_text_draw(const UiSurface *dst, float x, float baseline_y, const char *s, float em_px, uint32_t rgb, int alpha, const int *clip);
+void  ui_text_set_spanish(int on);       /* the port's own strings come out in Spanish (ui_text_es.inc) */
 int   ui_text_cache_count(void);                                 /* glyph bitmaps cached (for the cost line) */
 #endif

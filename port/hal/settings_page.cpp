@@ -688,7 +688,7 @@ const Row *game_rows(int *n)
 
 /* DISPLAY is built per call: the Frame rate row is there only when this build's settings_live has a FrameRate row (another lane makes it
    live; until then it stays a launcher setting and the note says so) */
-Row g_disp_rows[20];
+Row g_disp_rows[24];
 int g_disp_n;
 const Row *display_rows(int *n)
 {
@@ -744,6 +744,10 @@ const Row *display_rows(int *n)
     const bool has_rate = fi && fi->live;           /* the row exists in this build (another lane makes the frame rate live): the drop-down shows */
     if (has_rate) g_disp_rows[k++] = Row{ R_CHOICE, "Frame rate", fr, -1, 0, RATE_LABELS, (int)(sizeof RATE_VALS / sizeof RATE_VALS[0]), RATE_VALS };
     g_disp_rows[k++] = Row{ R_CHECK, "FPS counter", SL_SHOW_FPS, -1, 0, 0, 0 };
+#if defined(PORT_PLATFORM_WASM)
+    g_disp_rows[k++] = Row{ R_CHECK, "Core meter", SL_SHOW_CORE_METER, -1, 0, 0, 0 };
+    g_disp_rows[k++] = Row{ R_SLIDER, "Screen margin", SL_SCREEN_MARGIN, -1, 1, 0, 0 };   /* CRT overscan, percent per edge */
+#endif
     if (has_rate) {
         g_disp_rows[k++] = Row{ R_NOTE, 
 #if defined(PORT_PLATFORM_WASM)

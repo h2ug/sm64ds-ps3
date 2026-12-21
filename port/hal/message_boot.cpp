@@ -91,30 +91,41 @@ static int port_message_asset_for_language(void)
 /* HOST COPY of LoadMessageBankForLanguage (_ZN7Message8LoadTextEv) +
    ParseMessageBankSections (_ZN7Message14SetTextGlobalsEv). Loads the real bank and pins the
    section pointers. Returns 1 on success, 0 if the file did not load. */
-/* SM64DS_LANGUAGE=<eng|frn|gmn|itl|spn> (or the ROM's own number 0, 2..5): writes the owner-language byte the ROM
-   reads (GetOwnerLanguage -> data_020a0f00, host memory, zero by default) BEFORE the bank is chosen, so every later
-   language-dependent read (the message bank, the title and menu BG maps) comes from that language. A test and
-   support knob for the menu overhaul (hit boxes and strings change width per language); unset it changes nothing. */
+/* THE GAME'S LANGUAGE, chosen once before the message bank loads. SM64DS_LANGUAGE=<eng|frn|gmn|itl|spn> (or the
+   ROM's own number 0, 2..5) wins; without it, SM64DS_SYSTEM_LANGUAGE (same values), which a console host sets from
+   the console's own system language; without either, English.
+
+   The ROM reads it from TWO places and both are written here. GetOwnerLanguage (data_020a0f00, host memory) picks the
+   message bank, the pause and HUD art and the minigames' art. OS_GetOwnerInfo (the firmware's user settings in the
+   system work, language in bits 0..2 of 0x027ffce4) is what the title and file menu read. */
 extern "C" unsigned char data_020a0f00[4];
+void ui_text_set_spanish(int on);          /* hal/ui_text.h */
+
+static int port_language_value(const char *e)
+{
+    if (!e || !*e) return -1;
+    if (!strcmp(e, "eng") || !strcmp(e, "0")) return 0;
+    if (!strcmp(e, "frn") || !strcmp(e, "2")) return 2;
+    if (!strcmp(e, "gmn") || !strcmp(e, "3")) return 3;
+    if (!strcmp(e, "itl") || !strcmp(e, "4")) return 4;
+    if (!strcmp(e, "spn") || !strcmp(e, "5")) return 5;
+    std::fprintf(stderr, "[msg] language %s is not eng, frn, gmn, itl or spn; ignored\n", e);
+    return -1;
+}
+
 static void port_language_knob(void)
 {
     static int done;
     if (done) return;
     done = 1;
-    const char *e = std::getenv("SM64DS_LANGUAGE");
-    if (!e || !*e) return;
-    int v = -1;
-    if (!strcmp(e, "eng") || !strcmp(e, "0")) v = 0;
-    else if (!strcmp(e, "frn") || !strcmp(e, "2")) v = 2;
-    else if (!strcmp(e, "gmn") || !strcmp(e, "3")) v = 3;
-    else if (!strcmp(e, "itl") || !strcmp(e, "4")) v = 4;
-    else if (!strcmp(e, "spn") || !strcmp(e, "5")) v = 5;
-    if (v < 0) {
-        std::fprintf(stderr, "[msg] SM64DS_LANGUAGE=%s is not eng, frn, gmn, itl or spn; ignored\n", e);
-        return;
-    }
+    int v = port_language_value(std::getenv("SM64DS_LANGUAGE"));
+    if (v < 0) v = port_language_value(std::getenv("SM64DS_SYSTEM_LANGUAGE"));
+    if (v < 0) return;
     data_020a0f00[0] = (unsigned char)v;
-    std::fprintf(stderr, "[msg] SM64DS_LANGUAGE=%s: owner language byte set to %d\n", e, v);
+    volatile unsigned short *fw = (volatile unsigned short *)0x027ffce4u;
+    *fw = (unsigned short)((*fw & ~7u) | (v ? v : 1));     /* the firmware's own numbering: 1 is English */
+    ui_text_set_spanish(v == 5);
+    std::fprintf(stderr, "[msg] language: %d\n", v);
 }
 
 extern "C" int port_message_bank_load(void)

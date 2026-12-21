@@ -104,7 +104,9 @@ static const SlInfo INFO[] = {
     { "CameraStickDecel",       SL_KIND_PERCENT, 0, 10, 0, 0, 1 },    /* SKYCAM1: tenths of a second, 0 instant */
     { "ShowFps",                SL_KIND_BOOL,    0, 1, 0, 0, 1 },     /* the fps counter (F3) */
 #if defined(PORT_PLATFORM_WASM)
+    { "ScreenMargin",           SL_KIND_PERCENT, 0, 10, 0, 0, 1 },    /* CRT overscan */
     { "Aspect",                 SL_KIND_PERCENT, 0, 4000, 0, 0, 1 },  /* host_setting_shape */
+    { "ShowCoreMeter",          SL_KIND_BOOL,    0, 1, 0, 0, 1 },     /* the core meter under the fps counter */
 #endif
 };
 
@@ -162,7 +164,9 @@ int sl_get(int id)
     case SL_CAMERA_STICK_DECEL: return host_setting_camera_stick_decel();
     case SL_SHOW_FPS:           return host_setting_show_fps();
 #if defined(PORT_PLATFORM_WASM)
+    case SL_SCREEN_MARGIN:      return host_setting_screen_margin();
     case SL_SHAPE:              return host_setting_shape();
+    case SL_SHOW_CORE_METER:    return host_setting_show_core_meter();
 #endif
     case SL_MINIGAME_HIRES:     return host_setting_minigame_hires();
     case SL_MINIGAME_UPSCALE:   return host_setting_minigame_upscale();
@@ -210,7 +214,9 @@ int sl_set(int id, int v)
     case SL_CAMERA_STICK_DECEL: return host_setting_set_camera_stick_decel(v);
     case SL_SHOW_FPS:           return host_setting_set_show_fps(v);
 #if defined(PORT_PLATFORM_WASM)
+    case SL_SCREEN_MARGIN:      return host_setting_set_screen_margin(v);
     case SL_SHAPE:              return host_setting_set_shape(v);
+    case SL_SHOW_CORE_METER:    return host_setting_set_show_core_meter(v);
 #endif
     case SL_MINIGAME_HIRES:     return host_setting_set_minigame_hires(v);
     case SL_MINIGAME_UPSCALE:   return host_setting_set_minigame_upscale(v);

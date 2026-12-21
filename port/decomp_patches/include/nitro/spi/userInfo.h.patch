@@ -1,0 +1,21 @@
+diff --git a/include/nitro/spi/userInfo.h b/include/nitro/spi/userInfo.h
+--- a/include/nitro/spi/userInfo.h
++++ b/include/nitro/spi/userInfo.h
+@@ -61,6 +61,9 @@
+     u8 dy2;               /* 0x0b */
+ } NVRAMConfigTpCalibData; /* 0x0c */
+ 
++/* rtcOffset is 4-aligned on the DS (mwccarm). A host compiler aligns it to 8, which pushes option, and the language
++ * in it, four bytes past where the firmware data has it. */
++#pragma pack(push, 4)
+ typedef struct NVRAMConfigOption {
+     u16 language : 3; /* 0x00 */
+     u16 agbLcd : 1;
+@@ -92,5 +95,7 @@
+     u16 saveCount;       /* 0x70 */
+     u16 crc16;           /* 0x72 */
+ } NVRAMConfig;           /* 0x74 */
++#pragma pack(pop)
++typedef char NVRAMConfig_option_must_be_at_0x64[sizeof(NVRAMConfigData) == 0x70 ? 1 : -1];
+ 
+ #endif /* NITRO_SPI_USERINFO_H */

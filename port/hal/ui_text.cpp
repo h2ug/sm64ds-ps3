@@ -88,8 +88,40 @@ const Glyph *glyph_at(int ch, int em)
     return &G;
 }
 
+#include "ui_text_es.inc"
+
+int g_spanish;
+
+const char *translated(const char *s)
+{
+    if (g_spanish)
+        for (const auto &e : kSpanish)
+            if (!strcmp(e.en, s)) return e.es;
+    return s;
+}
+
+/* The atlas holds printable ASCII only. A Spanish letter is an ASCII one with its mark drawn here: read the next
+   character of UTF-8 text into the letter to draw and the mark it wants. */
+enum Mark { M_NONE, M_ACUTE, M_TILDE, M_FLIP };
+int next_char(const char *&s, Mark &mark)
+{
+    const unsigned char c = (unsigned char)*s++;
+    mark = M_NONE;
+    if ((c != 0xC2 && c != 0xC3) || !*s) return c;
+    const unsigned char d = (unsigned char)*s++;
+    if (c == 0xC2) { mark = M_FLIP; return d == 0xBF ? '?' : d == 0xA1 ? '!' : ' '; }
+    mark = d == 0xB1 || d == 0x91 ? M_TILDE : M_ACUTE;
+    switch (d) {
+    case 0xA1: return 'a'; case 0xA9: return 'e'; case 0xAD: return 'i'; case 0xB3: return 'o'; case 0xBA: return 'u'; case 0xB1: return 'n';
+    case 0x81: return 'A'; case 0x89: return 'E'; case 0x8D: return 'I'; case 0x93: return 'O'; case 0x9A: return 'U'; case 0x91: return 'N';
+    }
+    mark = M_NONE;
+    return '?';
+}
+
 }  // namespace
 
+void ui_text_set_spanish(int on) { g_spanish = on; }
 
 float ui_text_width(const char *s, float em_px)
 {
@@ -98,7 +130,9 @@ float ui_text_width(const char *s, float em_px)
     if (em < 4) em = 4;
     const float k = (float)em / g_em;
     float w = 0;
-    for (; *s; ++s) w += src_of((unsigned char)*s)->adv * k;
+    s = translated(s);
+    Mark mark;
+    while (*s) w += src_of(next_char(s, mark))->adv * k;
     return w;
 }
 
@@ -116,26 +150,47 @@ float ui_text_draw(const UiSurface *dst, float x, float by, const char *s, float
     if (clip) { cx0 = clip[0] > cx0 ? clip[0] : cx0; cy0 = clip[1] > cy0 ? clip[1] : cy0; cx1 = clip[2] < cx1 ? clip[2] : cx1; cy1 = clip[3] < cy1 ? clip[3] : cy1; }
     const int R = (rgb >> 16) & 255, G8 = (rgb >> 8) & 255, B = rgb & 255;
     const int iby = (int)floorf(by + 0.5f);
-    for (; *s; ++s) {
-        const int ch = (unsigned char)*s;
+    s = translated(s);
+    auto blend = [&](int xx, int yy, int v) {
+        if (xx < cx0 || xx >= cx1 || yy < cy0 || yy >= cy1 || !v) return;
+        v = v * alpha / 255;
+        uint32_t *p = dst->px + (size_t)yy * dst->stride + xx;
+        const uint32_t d = *p;
+        const int dr = (d >> 16) & 255, dg = (d >> 8) & 255, db = d & 255;
+        *p = 0xFF000000u | (uint32_t)((dr + (R - dr) * v / 255) << 16) | (uint32_t)((dg + (G8 - dg) * v / 255) << 8) | (uint32_t)(db + (B - db) * v / 255);
+    };
+    auto stroke = [&](float ax, float ay, float bx, float byy) {
+        const int t = (int)(em * 0.10f + 0.5f) > 1 ? (int)(em * 0.10f + 0.5f) : 1;
+        const int n = (int)(fabsf(bx - ax) + fabsf(byy - ay)) * 2 + 1;
+        for (int i = 0; i <= n; ++i) {
+            const int px = (int)floorf(ax + (bx - ax) * i / n), py = (int)floorf(ay + (byy - ay) * i / n);
+            for (int v = 0; v < t; ++v)
+                for (int u = 0; u < t; ++u) blend(px + u, py + v, 255);
+        }
+    };
+    while (*s) {
+        Mark mark;
+        const int ch = next_char(s, mark);
         const UiGlyphSrc *gs = src_of(ch);
         const int px0 = (int)floorf(x + 0.5f);
         if (gs->w) {
             const Glyph *g = glyph_at(ch, em);
+            const int xh = (int)(em * 0.5f + 0.5f);
             for (int j = 0; j < g->h; ++j) {
-                const int yy = iby + g->oy + j;
-                if (yy < cy0 || yy >= cy1) continue;
-                uint32_t *row = dst->px + (size_t)yy * dst->stride;
+                const int yy = mark == M_FLIP ? iby - xh + (g->h - 1 - j) : iby + g->oy + j;
+                if (mark == M_ACUTE && ch == 'i' && yy < iby - xh) continue;
                 const uint8_t *a = &g->a[(size_t)j * g->w];
-                for (int i = 0; i < g->w; ++i) {
-                    const int xx = px0 + g->ox + i;
-                    if (xx < cx0 || xx >= cx1) continue;
-                    int v = a[i];
-                    if (!v) continue;
-                    v = v * alpha / 255;
-                    const uint32_t d = row[xx];
-                    const int dr = (d >> 16) & 255, dg = (d >> 8) & 255, db = d & 255;
-                    row[xx] = 0xFF000000u | (uint32_t)((dr + (R - dr) * v / 255) << 16) | (uint32_t)((dg + (G8 - dg) * v / 255) << 8) | (uint32_t)(db + (B - db) * v / 255);
+                for (int i = 0; i < g->w; ++i) blend(px0 + g->ox + i, yy, a[i]);
+            }
+            if (mark == M_ACUTE || mark == M_TILDE) {
+                const float mid = px0 + g->ox + g->w * 0.5f;
+                const float top = (float)(ch == 'i' ? iby - xh : iby + g->oy);
+                const float lo = top - em * 0.12f, hi = top - em * 0.24f;
+                if (mark == M_ACUTE) stroke(mid - em * 0.05f, lo, mid + em * 0.09f, hi);
+                else {
+                    stroke(mid - em * 0.20f, lo, mid - em * 0.09f, hi);
+                    stroke(mid - em * 0.09f, hi, mid + em * 0.05f, lo);
+                    stroke(mid + em * 0.05f, lo, mid + em * 0.16f, hi);
                 }
             }
         }

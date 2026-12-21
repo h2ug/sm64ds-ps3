@@ -306,6 +306,11 @@ struct SubFramebuffer {
 // master brightness, all resolved together by priority. No BLDCNT blending, no
 // bitmap OBJs, no bitmap BGs, no mosaic.
 void ppu_scanout_sub(SubFramebuffer &fb);
+/* ppu_scanout_sub, but on a host whose own processors draw the rows (the PS3's SPUs) it may return with them still on their way;
+   ppu_scanout_sub_finish waits for them and does what follows a scan-out. Until then nothing may read fb or change engine B's
+   registers, memory or OAM. Any other scan-out finishes it first. Elsewhere it is ppu_scanout_sub. */
+void ppu_scanout_sub_start(SubFramebuffer &fb);
+void ppu_scanout_sub_finish(void);
 
 bool ppu_write_bmp_sub(const char *path, const SubFramebuffer &fb);
 
@@ -401,6 +406,7 @@ void ppu_capture_counters(unsigned long long &performed,
 // VBlank, the capture happens during the frame, and the scan-out reads what the
 // mapping made visible.
 void ppu_vram_publish(void);
+bool ppu_capture_quiet(void);   /* nothing captured or capturing: the top screen cannot reach engine B this frame */
 
 // Blit the bottom screen into a dst_w x dst_h ARGB buffer at (x0, y0), with a
 // one-pixel frame around it.

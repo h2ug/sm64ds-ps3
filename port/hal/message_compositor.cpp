@@ -137,6 +137,26 @@ struct CaZones {
     std::chrono::steady_clock::time_point t;
     int live = 0;
     static void report();
+    double was[2][10] = {};
+    unsigned long long was_n[2] = {};
+    unsigned long long hits[2] = {}, was_hits[2] = {};   /* cells the blit drew */
+    /* every 600 frames, what those frames cost: the screens differ too much for one mean over a run */
+    void stretch() {
+        if (on <= 0 || (n[0] + n[1]) % 600 != 0) return;
+        for (int l = 0; l < 2; ++l) {
+            if (n[l] == was_n[l]) continue;
+            const double d = (double)(n[l] - was_n[l]);
+            double all = 0;
+            for (int z = 0; z < 9; ++z) all += acc[l][z] - was[l][z];
+            std::fprintf(stderr, "[compa] to frame %llu lift=%d mean ms: clear %.3f bg %.3f obj %.3f to_blit %.3f blit %.3f all %.3f;"
+                         " cells drawn %.0f; a bare scan of the cells %.3f (not in all)\n", n[0] + n[1], l, (acc[l][7] - was[l][7]) / d, (acc[l][8] - was[l][8]) / d,
+                         (acc[l][3] - was[l][3]) / d, (acc[l][4] - was[l][4]) / d, (acc[l][5] - was[l][5]) / d, all / d,
+                         (double)(hits[l] - was_hits[l]) / d, (acc[l][9] - was[l][9]) / d);
+            was_hits[l] = hits[l];
+            for (int z = 0; z < 10; ++z) was[l][z] = acc[l][z];
+            was_n[l] = n[l];
+        }
+    }
     void begin() {
         if (on < 0) {
             const char *e = std::getenv("SM64DS_COMPA_ZONES");
@@ -154,11 +174,11 @@ struct CaZones {
 };
 CaZones g_cz;
 void CaZones::report() {
-    static const char *nm[10] = {"h1_decide", "settle", "regs_to_default", "bg_loop_obj", "to_blit", "blit", "tail", "", "", ""};
+    static const char *nm[10] = {"h1_decide", "settle", "regs_to_default", "obj", "to_blit", "blit", "tail", "clear", "bg", ""};
     for (int l = 0; l < 2; ++l) {
         if (!g_cz.n[l]) continue;
         std::fprintf(stderr, "[compa] lift=%d frames %llu mean ms:", l, g_cz.n[l]);
-        for (int z = 0; z < 7; ++z) std::fprintf(stderr, " %s %.3f", nm[z], g_cz.acc[l][z] / (double)g_cz.n[l]);
+        for (int z = 0; z < 9; ++z) std::fprintf(stderr, " %s %.3f", nm[z], g_cz.acc[l][z] / (double)g_cz.n[l]);
         std::fprintf(stderr, "\n");
     }
 }
@@ -974,7 +994,7 @@ struct Cell { uint32_t color; bool hit; uint8_t owner; uint8_t prio;
 /* msgcur rides in what was the struct's tail padding, so the buffer did not
    grow for it. */
 static_assert(sizeof(Cell) == 8, "Cell grew");
-Cell g_a[192][256];
+alignas(16) Cell g_a[192][256];   /* 16: the SPU blit copies it line for line (spu_blit) */
 
 // Owner ids: 0-3 are BG0..BG3 and 4 is the sprite layer. The same numbering is
 // the bit position in the layer switch below, so a mask and an attribution row
@@ -3403,7 +3423,7 @@ static void rabbit_rank_refresh(void)
 static int g_mc_replay;
 static const uint32_t *g_mc_dirty_final;   /* MGINTERP1: the tick's finished picture, for a replay that redraws only what moved */
 static uint32_t *g_mc_pre_blit;
-static Cell g_a_tick[192][256];
+alignas(16) static Cell g_a_tick[192][256];
 static unsigned char g_mc_regs_drawn[0x40], g_mc_oam_drawn[0x400];
 
 /* ---- MGHIRES1: ENGINE A's TURNED AND SUB-PIXEL SPRITES AT RENDER SCALE (run after093) ------------------------
@@ -3871,6 +3891,90 @@ static void mghr_a_end(ntr::Framebuffer &fb, uint32_t dispcnt, const Windows &wi
 }
 extern "C" const unsigned char *port_message_engine_a_regs_drawn(void) { return g_mc_regs_drawn; }
 extern "C" const unsigned char *port_message_engine_a_oam_drawn(void) { return g_mc_oam_drawn; }
+extern "C" void hal_sub_screen_early_run(void);
+
+/* THE FINAL BLIT ON THE SPUs (the PS3's; port/wasm/host_ps3/spu/blit.c). With the 3D held on the graphics chip, the blit
+   writes each drawn cell into the picture as a block of pixels marked in front of or behind the 3D (and into the brightness
+   mask), and copies the plane for the pictures between minigame ticks: a walk over 393 KB of cells, a 393 KB copy and the
+   blocks, made at the speed of the main processor's memory (2.3 ms on the console). The SPUs make the same writes, each its
+   own DS rows (whose host rows no other DS row touches). Only the plain case: the caller checks that nothing else this
+   frame would change what a cell writes. SM64DS_SPU_BLIT=0: never; =2: the SPUs' picture and mask are kept, the main
+   processor's loop draws its own and they are compared (spu_blit_check). */
+#if defined(PORT_PLATFORM_WASM)
+#include "wasm/host/port_host.h"   /* PORT_HOST_IMPORT */
+extern "C" PORT_HOST_IMPORT(spu_blit) unsigned port_spu_blit(const uint32_t *words, unsigned nwords);
+alignas(16) static int32_t g_sb_rowy[196];
+alignas(16) static uint32_t g_sb_counts[8][4];
+static int spu_blit_knob(void)
+{
+    static int on = -2;
+    if (on == -2) { const char *e = std::getenv("SM64DS_SPU_BLIT"); on = (e && *e == '0') ? 0 : (e && *e == '2') ? 2 : 1; }
+    return on;
+}
+/* SM64DS_SPU_BLIT=2: the SPUs' picture and mask, kept while the processor's loop draws over a copy of what was there before */
+static uint32_t *g_sb_pic, *g_sb_before;
+static unsigned char *g_sb_bm, *g_sb_bm_before;
+static void spu_blit_check(const ntr::Framebuffer &fb, bool bm_on)
+{
+    static unsigned long ticks, wrong;
+    ++ticks;
+    const size_t px = (size_t)ntr::SCREEN_W * ntr::SCREEN_H;
+    long dots = 0, first = -1, mdots = 0;
+    for (size_t i = 0; i < px; ++i)
+        if (g_sb_pic[i] != (&fb.px[0][0])[i]) { if (first < 0) first = (long)i; ++dots; }
+    if (bm_on && g_bm)
+        for (size_t i = 0; i < px; ++i) mdots += g_sb_bm[i] != g_bm[i];
+    if ((dots || mdots) && ++wrong <= 20)
+        std::fprintf(stderr, "[spublit] tick %lu: %ld pixels and %ld mask bytes differ, the first at %ld,%ld: %08x, not %08x\n", ticks, dots,
+                     mdots, first < 0 ? -1 : first % ntr::SCREEN_W, first < 0 ? -1 : first / ntr::SCREEN_W,
+                     first < 0 ? 0u : (unsigned)g_sb_pic[first], first < 0 ? 0u : (unsigned)(&fb.px[0][0])[first]);
+    if (ticks == 1 || ticks % 100 == 0)
+        std::fprintf(stderr, "[spublit] checked %lu ticks of the top screen's blit: %lu differ\n", ticks, wrong);
+}
+static bool spu_blit(ntr::Framebuffer &fb, int sx, const int *rowy, bool honour3d, int p3d, bool bm_on, unsigned first, bool tick)
+{
+    const int on = spu_blit_knob();
+    if (!on || (bm_on && !g_bm)) return false;
+    const size_t px = (size_t)ntr::SCREEN_W * ntr::SCREEN_H;
+    if (on == 2) {                     /* what the picture and mask were, for the processor's own go */
+        if (!g_sb_pic) g_sb_pic = static_cast<uint32_t *>(std::malloc(px * 4));
+        if (!g_sb_before) g_sb_before = static_cast<uint32_t *>(std::malloc(px * 4));
+        if (!g_sb_bm) g_sb_bm = static_cast<unsigned char *>(std::malloc(px));
+        if (!g_sb_bm_before) g_sb_bm_before = static_cast<unsigned char *>(std::malloc(px));
+        if (!g_sb_pic || !g_sb_before || !g_sb_bm || !g_sb_bm_before) return false;
+        std::memcpy(g_sb_before, &fb.px[0][0], px * 4);
+        if (bm_on) std::memcpy(g_sb_bm_before, g_bm, px);
+    }
+    for (int i = 0; i <= 192; ++i) g_sb_rowy[i] = rowy[i];
+    uint32_t w[14];
+    unsigned n = 0;
+    w[n++] = (uint32_t)reinterpret_cast<uintptr_t>(&g_a[0][0]);
+    w[n++] = tick ? (uint32_t)reinterpret_cast<uintptr_t>(&g_a_tick[0][0]) : 0;
+    w[n++] = (uint32_t)reinterpret_cast<uintptr_t>(&fb.px[0][0]);
+    w[n++] = (uint32_t)ntr::SCREEN_W;
+    w[n++] = bm_on ? (uint32_t)reinterpret_cast<uintptr_t>(g_bm) : 0;
+    w[n++] = (uint32_t)reinterpret_cast<uintptr_t>(g_sb_rowy);
+    w[n++] = (uint32_t)reinterpret_cast<uintptr_t>(&g_sb_counts[0][0]);
+    w[n++] = (uint32_t)sx; w[n++] = honour3d ? 1u : 0u; w[n++] = (uint32_t)p3d; w[n++] = first;
+    w[n++] = (uint32_t)kOwnerObj; w[n++] = GX_OV_FRONT; w[n++] = GX_OV_BEHIND;
+    const unsigned parts = port_spu_blit(w, n);
+    if (!parts || parts > 8) return false;
+    unsigned hits = 0, behind = 0;
+    for (unsigned p = 0; p < parts; ++p) {
+        hits += g_sb_counts[p][0];
+        behind |= g_sb_counts[p][1];
+    }
+    if (behind) ntr::gx_card_note_behind();
+    if (g_cz.on > 0) g_cz.hits[g_cz.live] += hits;
+    if (on == 2) {                     /* keep the SPUs' result, put back what was there, let the loop draw */
+        std::memcpy(g_sb_pic, &fb.px[0][0], px * 4);
+        std::memcpy(&fb.px[0][0], g_sb_before, px * 4);
+        if (bm_on) { std::memcpy(g_sb_bm, g_bm, px); std::memcpy(g_bm, g_sb_bm_before, px); }
+    }
+    return true;
+}
+#endif
+
 extern "C" void port_message_composite_engine_a(void *fbp)
 {
     ntr::Framebuffer &fb = *reinterpret_cast<ntr::Framebuffer *>(fbp);
@@ -3893,6 +3997,7 @@ extern "C" void port_message_composite_engine_a(void *fbp)
     g_cz.live = (lc_ov.live || lc_ov.top_live) ? 1 : 0;
     g_cz.mark(0);
     ++g_cz.n[g_cz.live];
+    g_cz.stretch();
     }   /* !g_mc_replay */
     /* and the brightness mask's: off until this frame builds one */
     g_bm_live = false;
@@ -4025,6 +4130,8 @@ extern "C" void port_message_composite_engine_a(void *fbp)
         std::memcpy(g_mc_regs_drawn, reinterpret_cast<const void *>(kRegBase), sizeof g_mc_regs_drawn);
         std::memcpy(g_mc_oam_drawn, reinterpret_cast<const void *>(kOamBase), sizeof g_mc_oam_drawn);
     }
+    /* the bottom screen may start now, its inputs all set (hal/sub_screen.cpp, THE BOTTOM SCREEN STARTED EARLY) */
+    if (!g_mc_replay) hal_sub_screen_early_run();
 
     const uint32_t dispcnt = rd32(kRegBase);
     const unsigned disp_mode = (dispcnt >> 16) & 3;
@@ -4212,6 +4319,7 @@ extern "C" void port_message_composite_engine_a(void *fbp)
     // it wins), honouring the per-pixel window mask.
     for (int y = 0; y < 192; ++y)
         for (int x = 0; x < 256; ++x) g_a[y][x].hit = false;
+    g_cz.mark(7);
 
     const unsigned lmask = layer_mask_env();
     const Blend bl = read_blend();
@@ -4268,6 +4376,7 @@ extern "C" void port_message_composite_engine_a(void *fbp)
         }
     }
     if (verify_a) twod_verify_a_end(bgs, win, lmask, bl, dispcnt);
+    g_cz.mark(8);
 
     mghr_a_bg_snapshot();   /* MGHIRES1: the cells before the sprites */
     if (obj_on && (lmask & (1u << kOwnerObj)))
@@ -4644,12 +4753,20 @@ extern "C" void port_message_composite_engine_a(void *fbp)
     uint32_t kept = 0, buried = 0;
     mghr_a_under(fb, pre, margin);   /* MGHIRES1: the picture under the 2D, over the sensitive box */
     g_cz.mark(4);
+    if (g_cz.on > 0) {   /* the probe: what only finding the drawn cells costs, timed apart and taken out of the blit's zone */
+        volatile unsigned found = 0;
+        unsigned k = 0;
+        for (int y = 0; y < 192; ++y)
+            for (int x = 0; x < 256; ++x) k += g_a[y][x].hit;
+        found = k;
+        (void)found;
+        g_cz.mark(9);
+    }
     /* MGINTERP1: a replay with the tick's finished picture to start from (port_message_engine_a_replay_dirty) redraws only the
        DS cells whose resolved pixel differs from the tick's: the picture as it stands before this blit is kept aside (a cell
        that is no longer drawn takes it back), the tick's finished picture is put in, and the cells the tick drew identically
        are left as they are. Native presentation only, where a cell's place does not depend on what is in it. */
     const bool mc_dirty = g_mc_replay && g_mc_dirty_final && ntr::present_native();
-    if (!g_mc_replay) std::memcpy(g_a_tick, g_a, sizeof g_a_tick);
     if (mc_dirty) {
         if (!g_mc_pre_blit) g_mc_pre_blit = static_cast<uint32_t *>(std::malloc(sizeof(uint32_t) * (size_t)ntr::SCREEN_W * ntr::SCREEN_H));
         for (int y = 0; g_mc_pre_blit && y < ntr::active_h; ++y) {
@@ -4665,8 +4782,27 @@ extern "C" void port_message_composite_engine_a(void *fbp)
     const int mc_half = tall_half();
     for (int i = 0; i <= 256; ++i) mc_col_x0[i] = ds_col_x0(i);
     for (int i = 0; i <= 192; ++i) mc_row_y0[i] = ds_row_y0(i);
+    bool spu_blit_done = false;
+#if defined(PORT_PLATFORM_WASM)
+    /* the plain card tick (see spu_blit): no picture between ticks, no moved coin block, 4:3 and not tall, no lifted layer,
+       a brightness verdict that needs no window, and not the check that compares with the processor's own loops */
+    if (ovl3d && !gpu_blit && !mc_dirty && !g_hud_row_live && !g_hud_erase && !ntr::widescreen && !mc_tall && !lc_ov.live &&
+        !lc_ov.top_live && !(bm_on && win.any))
+        spu_blit_done = spu_blit(fb, sx, mc_row_y0, honour3d, p3d, bm_on, rd16(kRegBase + 0x50) & 0x3F, !g_mc_replay);
+    if (!spu_blit_done && spu_blit_knob() == 2) {   /* the check: say why the SPUs did not take it (the first few, then every 600th) */
+        static unsigned long refused;
+        if (++refused <= 5 || refused % 600 == 0)
+            std::fprintf(stderr, "[spublit] not taken (%lu): gpu_blit %d tw_took %d ovl3d %d check %d dirty %d hud_row %d hud_erase %d wide %d "
+                         "tall %d lift %d/%d bm %d win %d\n", refused, gpu_blit, tw_took, ovl3d, tw_chk, mc_dirty, g_hud_row_live,
+                         g_hud_erase, ntr::widescreen, mc_tall, lc_ov.live, lc_ov.top_live, bm_on, win.any);
+    }
+    const bool spu_blit_checking = spu_blit_done && spu_blit_knob() == 2;
+    if (spu_blit_checking) spu_blit_done = false;   /* the loop draws too; spu_blit_check compares */
+#endif
+    if (!g_mc_replay && !spu_blit_done) std::memcpy(g_a_tick, g_a, sizeof g_a_tick);
     for (int pass = 0; pass < 2; ++pass) {
     if (pass && !g_hud_row_live) break;
+    if (!pass && spu_blit_done) continue;
     /* pass 0 = the DS plane, pass 1 = the moved coin block's own plane (drawn after, so it covers what is under it) */
     for (int y = 0; y < 192; ++y) {
         for (int x = 0; x < 256; ++x) {
@@ -4685,6 +4821,7 @@ extern "C" void port_message_composite_engine_a(void *fbp)
                 }
             }
             if (!gc.hit) continue;
+            if (g_cz.on > 0) ++g_cz.hits[g_cz.live];
             if (pass && !g_hud_row[y][x]) continue;   /* g_hud_cells is not cleared per frame: only this frame's moved cells */
             if (!pass && g_hud_erase && g_hud_row_live && g_hud_row[y][x]) continue;
             const uint32_t c = gc.color;
@@ -4932,6 +5069,9 @@ extern "C" void port_message_composite_engine_a(void *fbp)
     if (!g_mghr_inner && mc_native && !shown3d && !gpu_blit && !ovl3d && !bm_on && !lc_ov.live && !lc_ov.top_live && !g_hud_row_live &&
         (port_mghr_policy() & 2))
         mghr_a_upscale(fb, pre, margin);
+#if defined(PORT_PLATFORM_WASM)
+    if (spu_blit_checking) spu_blit_check(fb, bm_on);
+#endif
     g_cz.mark(5);
     if (gpu_blit) {
         port_gpu_twod_rects(g_tw_inst, g_tw_n);

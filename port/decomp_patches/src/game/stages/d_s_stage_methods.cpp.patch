@@ -435,3 +435,22 @@ diff --git a/src/game/stages/d_s_stage_methods.cpp b/src/game/stages/d_s_stage_m
      do {
          sum = (sum + *p);
          i++;
+@@ -3327,12 +3567,18 @@
+    copy at data_0209caa0+0x42 (FileSaveData::controllerMode, include/SaveBlock.h). */
+ void InitControllerMode(int idx, u8 val) {
+     data_0209f4ae[idx * 0x18] = val;
++    /* PORT, 2026-12-12: on the DS this byte is data_0209f498[idx].mode (+0x16). The port hosts them as two
++       objects, and the camera and CheckInput read the struct, so it is written too. */
++    data_0209f498[idx].mode = val;
+     if (idx == gActivePlayerSlot)
+         data_0209caa0.file.controllerMode = val;
+ }
+ 
+ void SetControllerMode(unsigned char mode) {
+     data_0209f4ae[gActivePlayerSlot * 0x18] = mode;
++    /* PORT, 2026-12-12: on the DS this byte is data_0209f498[idx].mode (+0x16). The port hosts them as two
++       objects, and the camera and CheckInput read the struct, so it is written too. */
++    data_0209f498[gActivePlayerSlot].mode = mode;
+     data_0209caa0.file.controllerMode = mode;
+ }
+ 

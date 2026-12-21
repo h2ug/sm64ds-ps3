@@ -159,6 +159,28 @@ PORT_HOST_IMPORT(gpu_card_ok) int32_t port_host_gpu_card_ok(void);
 PORT_HOST_IMPORT(gpu_present) int32_t port_host_gpu_present(const PortGpuCard *c);
 PORT_HOST_IMPORT(gpu_settle) int32_t port_host_gpu_settle(const PortGpuSettle *s);
 
+/* SMOOTHMOTION ON THE CHIP (2026-12-20). gpu_compose() puts the overlay over the kept 3D as gpu_present() does, but into the held
+   target `slot` (1 the tick's finished picture, 2 a picture between two ticks) instead of onto the screen; the kept 3D is not
+   changed, and the target keeps the picture until the next compose into the same slot. Returns 1, or 0 if it could not (the module
+   then does it on the processor). gpu_show() puts held target `slot` on the screen in dst like present(): the microseconds it
+   waited, or -1 if that slot holds nothing of this size. A host without them says 0 to gpu_compose(). */
+typedef struct PortGpuCompose {
+    const uint32_t *fb;          /* the overlay, as PortGpuCard */
+    int32_t stride, w, h;
+    int32_t fade, white;         /* as PortGpuCard */
+    int32_t slot;                /* 1 or 2 */
+} PortGpuCompose;
+typedef struct PortGpuShow {
+    int32_t slot, w, h;
+    int32_t dst[4];              /* x, y, w, h in window coordinates */
+} PortGpuShow;
+PORT_HOST_IMPORT(gpu_compose) int32_t port_host_gpu_compose(const PortGpuCompose *c);
+PORT_HOST_IMPORT(gpu_show) int32_t port_host_gpu_show(const PortGpuShow *s);
+/* the host's raw clock (the PS3's timebase), for timing small pieces of work: no conversion, as cheap as it gets; its ticks a second
+   from tb_hz. Measuring only (SM64DS_GX_ZONES). */
+PORT_HOST_IMPORT(tb) uint64_t port_host_tb(void);
+PORT_HOST_IMPORT(tb_hz) uint64_t port_host_tb_hz(void);
+
 /* ---- two players ------------------------------------------------------------------- */
 /* op 0, at the top of every frame; n = 1 in a level where player 2 could join now.
         0: one player. 1 or 2: there are two, and this game is that player's.

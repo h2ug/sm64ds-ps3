@@ -342,6 +342,7 @@ enum {
     SMOOTH_COUNT_DEMAND
 };
 void smooth_count(int which, uint64_t n);
+void smooth_count_inout();   // one triangle in and the same one out: SMOOTH_COUNT_IN and _OUT by one each
 
 // ---------------------------------------------------------------------------
 // THE BUDGET (SM64DS_SMOOTH_BUDGET, in sub-triangles per picture; 0 is off).

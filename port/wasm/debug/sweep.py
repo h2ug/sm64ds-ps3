@@ -105,7 +105,7 @@ def run_one(job):
     env = B.selftest_env(n) if kind == "level" else B.scene_env(n)
     env["SM64DS_WINDOW_SELFTEST" if kind == "level" else "SM64DS_SCENE_FRAMES"] = str(frames)
     env.update(SDL_VIDEODRIVER="dummy", SDL_AUDIODRIVER="dummy", SM64_HOST_TURBO="2",
-               SM64_HOST_SHOTS=os.path.join(d, "shots") + ":60")
+               SM64_HOST_SHOTS=os.path.join(d, "shots") + ":" + os.environ.get("SWEEP_SHOT_EVERY", "60"))   # an odd number catches pictures between ticks too
     if kind == "scene":                   # a scene run presents nothing; it can write its last frame
         env["SM64DS_SCENE_BMP"], env["SM64DS_SCENE_BMP_STACKED"] = "main.bmp", "both.bmp"
     t = time.time()

@@ -64,13 +64,47 @@ SPEED_RUN = ["SM64_HOST_SCRIPT=120:pad=A 760:pad=A 940:pad=A 1400-6600:pad=RB", 
              "SM64_HOST_SETTINGS_FROM=speedtest.json", "SM64_HOST_FRESH=1"]
 SPEED_PARTS = ("Menus,60,200,1150;Level,30,1500,2300;Level old way,30,2300,3100,old;Level again,30,3100,3900;"
                "Level 60,60,4100,6500")
+# The measuring run (2026-12-12): plays by itself like the speed tests, through the places that were slowest on the real
+# console: the title and file select, the whole opening, the castle grounds after it and Bob-omb Battlefield, with a
+# "[tpsect]" line every 60 steps that says where a step's time goes (tests/perf_trace.inc). No page at the end: it goes back
+# to the home menu and the log is fetched over FTP (port/wasm/debug/ps3_console.sh). LIVE_WARP counts the game's own
+# steps (the opening ends at about step 2400); the script counts pictures (level step 0 is about picture 1050). The A
+# presses from 4050 take the star select, wherever it lands; later ones only make Yoshi jump.
+MEASURE_RUN = ["SM64_HOST_SCRIPT=120:pad=A 760:pad=A 940:pad=A " +
+               " ".join("%d:pad=A" % p for p in range(4050, 5000, 30)) +
+               " 5000-5600:stick=0,1 5600-5900:stick=1,0.3 5900-6500:stick=0,1 6500-7100:pad=RB",
+               "SM64DS_LIVE_WARP=6@3000", "SM64_HOST_FRAMES=7200",
+               "SM64_HOST_SETTINGS_FROM=speedtest.json", "SM64_HOST_FRESH=1", "SM64DS_TP_SECT=60", "SM64DS_AUDIO_STATS=1",
+               "SM64DS_COMPA_ZONES=1", "SM64DS_SUB_ZONES=1"]
+
+# The measuring run at 60: the menus and the opening take more pictures there (Bob-omb Battlefield comes up at about picture
+# 7150, measured 2026-12-20), so it runs longer and walks about in that level too.
+MEASURE60_RUN = [o if not o.startswith(("SM64_HOST_SCRIPT=", "SM64_HOST_FRAMES=")) else
+                 (o + "".join(" %d:pad=A" % f for f in range(7150, 7450, 30)) + " 7500-8400:stick=0,1 8400-8800:stick=1,0.3 8800-9800:stick=0,1" if o.startswith("SM64_HOST_SCRIPT=")
+                  else "SM64_HOST_FRAMES=10000") for o in MEASURE_RUN]
+
 PACKAGES = [
     # file, title id, title on the console, settings over settings.json, lines of options.txt
     ("SM64DS-PS3", TITLE_ID, TITLE, {}, []),
+    # the game at 60 pictures a second (a level's in-between pictures drawn by SmoothMotion), beside the player's own
+    ("SM64DS-60fps", "SMDS00005", "SM64DS 60 fps (prueba)", {"FrameRate": 60, "SmoothMotion": 1, "ShowCoreMeter": True}, []),
     ("SM64DS-speedtest-1", "SMDS00002", "SM64DS speed test 1", {"RenderScale": 1, "SmoothMotion": 1},
      SPEED_RUN + ["SM64_HOST_SPEEDTEST=SM64DS speed test 1;" + SPEED_PARTS]),
     ("SM64DS-speedtest-2", "SMDS00003", "SM64DS speed test 2 (sharp)", {"RenderScale": 2, "SmoothMotion": 1},
      SPEED_RUN + ["SM64_HOST_SPEEDTEST=SM64DS speed test 2 (sharp);" + SPEED_PARTS]),
+    ("SM64DS-measure", "SMDS00004", "SM64DS measuring run", {"ShowFps": False}, MEASURE_RUN),
+    # the same at 60 pictures a second with SmoothMotion (2026-12-20: where a tick's extra 9 ms at 60 goes)
+    ("SM64DS-measure60", "SMDS00004", "SM64DS measuring run 60", {"ShowFps": False, "FrameRate": 60, "SmoothMotion": 1}, MEASURE60_RUN),
+    # the same with every picture the chip composes compared against the processor's rule (its timings mean nothing)
+    ("SM64DS-check60", "SMDS00004", "SM64DS check run 60", {"ShowFps": False, "FrameRate": 60, "SmoothMotion": 1}, MEASURE60_RUN + ["SM64_HOST_CARD_VERIFY=1"]),
+    # the measuring run at 60 with the geometry engine's time by kind of command, tick and replay apart (SM64DS_GX_ZONES)
+    ("SM64DS-zones60", "SMDS00004", "SM64DS zones run 60", {"ShowFps": False, "FrameRate": 60, "SmoothMotion": 1}, MEASURE60_RUN + ["SM64DS_GX_ZONES=1", "SM64DS_INTERP_TRACE=1"]),
+    # the measuring run with every SPU result compared against the processor's (its timings mean nothing)
+    ("SM64DS-check", "SMDS00004", "SM64DS check run", {"ShowFps": False}, MEASURE_RUN + ["SM64DS_SPU_VERIFY=1", "SM64DS_SPU_BLIT=2"]),
+    # build it with --profile and its own --out: the title, then the file select, each function timed (prof.c)
+    ("SM64DS-profile", "SMDS00004", "SM64DS profile run", {"ShowFps": False},
+     ["SM64_HOST_SCRIPT=120:pad=A 760:pad=A", "SM64_HOST_FRAMES=1800", "SM64DS_PS3_PROF=title:450-750,file:950-1750",
+      "SM64_HOST_SETTINGS_FROM=speedtest.json", "SM64_HOST_FRESH=1", "SM64DS_TP_SECT=60"]),
 ]
 
 # of build-wasm/root (the folder the module runs in): what is the player's or a run's own stays out
@@ -128,6 +162,48 @@ def gates(objd, module_objs):
     o = os.path.join(objd, "gates.o")
     gen.compile_units([PPU + "gcc"], [(src, o, ["-mcpu=cell"], [])], [], 1)
     return o, ["-Wl,--wrap=" + n for n in names]
+
+
+def number_functions(out, w2c):
+    """--profile: gives every function of the module a number at the marks wasm2c leaves at its start and end
+    (prof.c counts by the number), and writes the names to prof_names.txt for port/wasm/debug/prof_report.py."""
+    names = []
+    head = re.compile(r"^(?:static )?[\w ]+?\*? (w2c_\w+)\(.*\{$")
+    for p in gen.parts(w2c):
+        lines = open(p).read().split("\n")
+        last = None
+        for n, line in enumerate(lines):
+            m = head.match(line)
+            if m:
+                last = m.group(1)
+            elif line == "  FUNC_PROLOGUE;":
+                lines[n] = "  FUNC_PROLOGUE; const unsigned prof_up = ps3_prof_in(%du);" % len(names)
+                names.append(last)
+            elif line == "  FUNC_EPILOGUE;":
+                lines[n] = "  FUNC_EPILOGUE; ps3_prof_out(prof_up);"
+        with open(p, "w") as f:
+            f.write("unsigned ps3_prof_in(unsigned fn); void ps3_prof_out(unsigned up);\n" + "\n".join(lines))
+    with open(os.path.join(out, "prof_names.txt"), "w") as f:
+        f.write("\n".join(map(str, names)) + "\n")
+
+
+def spu_program(objd):
+    """The SPUs' program (spu/*.c) built with their own compiler and laid into an assembly file the PS3 program
+    links as data (spu_kernels_elf, spu_pool.c). Made again only when a source is newer."""
+    spu = os.path.join(HERE, "spu")
+    srcs = [os.path.join(spu, f) for f in sorted(os.listdir(spu)) if f.endswith(".c")]
+    deps = [os.path.join(spu, f) for f in os.listdir(spu)]
+    elf, out = os.path.join(objd, "spu_kernels.elf"), os.path.join(objd, "spu_kernels.s")
+    if not os.path.exists(out) or os.path.getmtime(out) < max(map(os.path.getmtime, deps)):
+        gen.run([os.path.join(PS3DEV, "spu", "bin", "spu-gcc"), "-O3", "-Wall", "-ffp-contract=off", "-ffunction-sections", "-I" + spu,
+                 "-I" + os.path.join(PS3DEV, "spu", "include"), "-o", elf] + srcs + ["-Wl,--gc-sections"])
+        # an SPU has 256 KB for the program, its tables and its stack; an overflow hangs it without a word
+        used = int(gen.run([os.path.join(PS3DEV, "spu", "bin", "spu-size"), elf]).stdout.split("\n")[1].split()[3])
+        if used > 256 * 1024 - 32 * 1024:
+            raise SystemExit("spu_kernels.elf takes %d bytes of an SPU's 262144: less than 32 KB left for its stack" % used)
+        with open(out, "w") as f:
+            f.write(gen.run([TOOL + "bin2s", "-a", "128", elf]).stdout)
+    return out
 
 
 def linear_colour(obj):
@@ -284,7 +360,7 @@ def package(out, elf, name, title_id, title, settings, options):
         with open(os.path.join(usr, "speedtest.json"), "w") as f:
             f.write(text)
         with open(os.path.join(usr, "options.txt"), "w") as f:
-            f.write("# %s: plays by itself and ends on a page of numbers (port/wasm/host_ps3/speedtest.c)\n" % title +
+            f.write("# %s: plays by itself (port/wasm/host_ps3/build.py, PACKAGES)\n" % title +
                     "\n".join(options) + "\n")
     # the folder the program falls back to when it is not told where it was started from (main.c): its own
     home = ("/dev_hdd0/game/%s/USRDIR" % TITLE_ID).encode()
@@ -317,7 +393,9 @@ def main():
     ap.add_argument("--out", default=os.path.join(gen.REPO, "build-wasm", "ps3"))
     ap.add_argument("-j", type=int, default=os.cpu_count() or 4)
     ap.add_argument("--pkg", action="store_true")
+    ap.add_argument("--only", action="append", default=[], help="with --pkg: only this package (its file name); repeatable")
     ap.add_argument("--checked", action="store_true")
+    ap.add_argument("--profile", action="store_true", help="time every function of the module (prof.c); use its own --out")
     a = ap.parse_args()
     if not os.path.exists(PPU + "gcc"):
         sys.exit("build.py: no PS3 compiler at %sgcc; set PS3DEV" % PPU)
@@ -325,6 +403,8 @@ def main():
     objd = os.path.join(a.out, "obj")
     os.makedirs(objd, exist_ok=True)
     kind = os.path.join(w2c, ".checked")
+    if a.profile:                            # numbered below: always from fresh C
+        shutil.rmtree(w2c, ignore_errors=True)
     if os.path.exists(kind) != a.checked:    # the other kind is there: make it again
         shutil.rmtree(w2c, ignore_errors=True)
     gen.generate(a.wasm, w2c, None if a.checked else fast)
@@ -337,7 +417,8 @@ def main():
            "-I" + os.path.join(PS3DEV, "ppu", "include")]
     common = CPU + WASM_RT + ["-DHOST_PS3=1", '-DPS3_HOME="/dev_hdd0/game/%s/USRDIR"' % TITLE_ID] + inc
     # nothing unwinds through it, and the tables for that would take 2.6 MB of the console's memory
-    gen_flags = ["-O2", "-w", "-ffunction-sections", "-fno-asynchronous-unwind-tables"] + common
+    gen_flags = [os.environ.get("PS3_GEN_OPT", "-O2"), "-w",   # PS3_GEN_OPT: an experiment with the module C's optimisation (2026-12-20: -Os for the 32 KB instruction cache)
+                  "-ffunction-sections", "-fno-asynchronous-unwind-tables"] + common
     # in the order they are written, and so all of it after the module's (gates())
     host_order = ["-fno-reorder-functions"]
     rt_flags = ["-O2", "-g", "-w", "-DWASM_RT_TRAP_HANDLER=host_trap"] + host_order + common
@@ -347,11 +428,17 @@ def main():
     def obj(src):
         return os.path.join(objd, os.path.splitext(os.path.basename(src))[0] + ".o")
 
+    extra = []
+    if a.profile:
+        host_flags = host_flags + ["-DPS3_PROFILE=1"]
+        extra = [os.path.join(HERE, "prof.c")]
+        number_functions(a.out, w2c)
     units = [(src, obj(src), gen_flags, []) for src in gen.parts(w2c)]
     units += [(os.path.join(gen.RT, "wasm-rt-impl.c"), obj("wasm-rt-impl.c"), rt_flags, [])]
     units += [(src, obj(src), host_flags, host_h) for src in
-              [os.path.join(HERE, f) for f in ("main.c", "mem.c", "port_ps3.c", "rsx_gx.c", "speedtest.c", "fiber.S")] +
+              [os.path.join(HERE, f) for f in ("main.c", "mem.c", "port_ps3.c", "rsx_gx.c", "speedtest.c", "spu_pool.c", "meter.c", "fiber.S")] + extra +
               [os.path.join(COMMON, f) for f in ("wasi.c", "reports.c", "testaid.c")]]
+    units += [(spu_program(objd), obj("spu_kernels.s"), ["-mcpu=cell"], [])]
     gen.compile_units([PPU + "gcc"], units, gen.generated_headers(w2c) + [os.path.join(HERE, "w2c_ps3.h")], a.j)
 
     gate, wraps = gates(objd, [obj(src) for src in gen.parts(w2c)])
@@ -368,7 +455,8 @@ def main():
     print("built " + os.path.join(game, "USRDIR", "EBOOT.BIN"))
     if a.pkg:
         for p in PACKAGES:
-            package(a.out, ready, *p)
+            if not a.only or p[0] in a.only:
+                package(a.out, ready, *p)
 
 
 if __name__ == "__main__":

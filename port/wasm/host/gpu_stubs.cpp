@@ -8,6 +8,9 @@
 #include "hal/gpu_present.h"
 #include "hal/gpu_raster.h"
 #include "hal/presenter.h"
+#include "wasm/host/port_host.h"
+
+extern "C" PORT_HOST_IMPORT(present_repeat_skip) unsigned port_present_repeat_skip(void);
 
 extern "C" {
 
@@ -39,29 +42,20 @@ void port_gpu_device_address_rows(const char *, int) {}
 /* hal/gpu_present.cpp */
 int port_gpu_present_offscreen_mode(void) { return 0; }
 int port_gpu_present_frame(void *, const void *, int, int, int, int, int, int, int, int, int, double, int) { return 0; }
-int port_gpu_present_retained_frame(void *, const void *, int, int, int, int, int, int, int, int, double, int) { return 0; }
 int port_gpu_present_retained_offscreen(const void *, int, int) { return 0; }
 int port_gpu_present_card_offscreen(const void *, int, int, int) { return 0; }
 void port_gpu_present_offscreen_frame(const void *, int, int, int) {}
 void port_gpu_present_set_repeat(int) {}
-int port_gpu_present_repeat_skip(int, int) { return 0; }
+/* A repeat of the picture already on the screen: the host may leave the screen as it is instead of being handed the same
+   picture again (the PS3: no wait for the last flip, no copy of the picture, no flip; 3 to 5 ms of every tick at 60). The
+   host says whether it can; the Linux host says no, so its pictures and test runs are what they were. */
+int port_gpu_present_repeat_skip(int, int) { return port_present_repeat_skip() ? 1 : 0; }
 
-/* hal/gpu_raster.cpp */
+/* hal/gpu_raster.cpp (the held pictures of SmoothMotion are in wasm/host/gpu_host.cpp) */
 int port_gpu_raster_active(void) { return 0; }
 int port_gpu_card_held(void) { return 0; }
 void port_gpu_raster_present_down(void) {}
-void *port_gpu_card_compose(const unsigned int *, int) { return 0; }
-void *port_gpu_card_retained_view(int) { return 0; }
-void *port_gpu_card_compose_inter(const unsigned int *, int) { return 0; }
-void port_gpu_card_inter_fade(int, int) {}
-void port_gpu_card_inter_fade256(int, int) {}
-void port_gpu_card_inter_fade_off(void) {}
-void port_gpu_card_inter_cut(const int *, const int *) {}
-void port_gpu_card_inter_cut_closing(int) {}
-void port_gpu_card_inter_glide(int, const int *, const int *, const int *, const int *, const int *) {}
-void port_gpu_card_inter_tick(unsigned) {}
 long long port_gpu_card_glide_pics(void) { return 0; }
-void port_gpu_card_inter_scroll(const int *, int) {}
 double port_gpu_raster_readback_ms(void) { return 0.0; }
 int port_gpu_twod_ready(void) { return 0; }
 void port_gpu_twod_reset(void) {}

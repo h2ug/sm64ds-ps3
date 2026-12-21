@@ -41,6 +41,10 @@
 #endif
 
 #include "sd_audio.h"
+#if defined(PORT_PLATFORM_WASM)
+#include "../../wasm/host/port_host.h"
+#include "ntr/gx.h"   /* gx_parallel_rows: the mix on two threads */
+#endif
 
 // ---- the voice trace ----------------------------------------------------
 //
@@ -943,6 +947,193 @@ void stat_report(void)
 static void (*g_pre_volume_render)(sd_s16 *, int, int);
 void sd_mix_set_pre_volume_render(void (*fn)(sd_s16 *dst, int frames, int rate)) { g_pre_volume_render = fn; }
 
+#if defined(PORT_PLATFORM_WASM)
+/* ---- the "hq" voices on the two raster threads (PS3 playtest 2026-12-12: the mix was 19% of one processor) -------------
+   Split by TIME, not by voice: every band mixes all the sounding voices, in the same order, into its own stretch of dst,
+   so each output sample gets the same adds and clamps as on one thread and the sound is the same to the bit. A band that
+   starts late steps the voice's position up to its first frame with the same additions and loop wraps. The bands only
+   read the channels; the positions and the ended flags are written afterwards, on the caller. */
+namespace {
+struct MixVoice { Channel *c; double gl, gr, pos, endPos; bool ended; };
+struct MixJob { MixVoice v[SD_CHANNELS]; int nv, n; sd_s16 *o; };
+
+/* false when a voice without a loop runs out */
+inline bool mix_pos_ok(const Channel &c, double &pos, sd_u32 &idx)
+{
+    idx = (sd_u32)pos;
+    if (idx < c.total) return true;
+    if (!c.loop || c.total <= c.loopStart) return false;
+    pos = c.loopStart + fmod(pos - c.loopStart, (double)(c.total - c.loopStart));
+    idx = (sd_u32)pos;
+    return true;
+}
+
+void mix_band(void *ctx, int k0, int k1)
+{
+    MixJob &j = *static_cast<MixJob *>(ctx);
+    for (int i = 0; i < j.nv; ++i) {
+        MixVoice &v = j.v[i];
+        const Channel &c = *v.c;
+        const sd_s16 *const pcm = c.pcm;
+        const sd_u32 ctotal = c.total;
+        const bool hold = c.hold != 0;
+        const double stp = c.step, gl = v.gl, gr = v.gr;
+        double pos = v.pos;
+        sd_u32 idx;
+        bool live = true;
+        for (int k = 0; k < k0 && live; ++k)
+            if ((live = mix_pos_ok(c, pos, idx))) pos += stp;
+        sd_s16 *o = j.o + k0 * 2;
+        for (int k = k0; k < k1 && live; ++k, o += 2) {
+            if (!(live = mix_pos_ok(c, pos, idx))) break;
+            double s;
+            if (hold) {
+                s = (double)pcm[idx];
+            } else {
+                const float f = (float)(pos - (double)idx);
+                float ym1, y0, y1, y2;
+                if (idx >= 1 && idx + 2 < ctotal) {
+                    ym1 = (float)pcm[idx - 1]; y0 = (float)pcm[idx];
+                    y1 = (float)pcm[idx + 1];  y2 = (float)pcm[idx + 2];
+                } else {
+                    ym1 = pcm_at(c, (long long)idx - 1); y0 = pcm_at(c, idx);
+                    y1 = pcm_at(c, (long long)idx + 1);  y2 = pcm_at(c, (long long)idx + 2);
+                }
+                s = (double)sd_hermite(ym1, y0, y1, y2, f);
+            }
+            sd_s32 l = (sd_s32)(o[0] + s * gl);
+            sd_s32 r = (sd_s32)(o[1] + s * gr);
+            o[0] = (sd_s16)(l < -32768 ? -32768 : (l > 32767 ? 32767 : l));
+            o[1] = (sd_s16)(r < -32768 ? -32768 : (r > 32767 ? 32767 : r));
+            pos += stp;
+        }
+        if (k1 == j.n) { v.endPos = pos; v.ended = !live; }   /* the band with the last frame: one writer per voice */
+    }
+}
+
+/* The stretches on the host's own processors for them (the PS3's SPUs, port/wasm/host_ps3/spu/mix.c): the voices
+   as words, gathered over a render call and sent together, as a round trip costs more than a short stretch.
+   nwords = 0 asks whether there are such processors. 0: there are none, or they did not do it. */
+extern "C" PORT_HOST_IMPORT(spu_mix) unsigned port_spu_mix(const uint32_t *words, unsigned nwords, unsigned stretches);
+
+enum { SPU_MIX_WORDS = 6256, SPU_MIX_STRETCH = 3 + SD_CHANNELS * 12 };
+uint32_t g_spu_w[SPU_MIX_WORDS];
+unsigned g_spu_n, g_spu_stretches;
+
+/* SM64DS_SPU_VERIFY=1: each gathered stretch is also mixed here into a buffer of its own, and the two are compared
+   once the SPUs' job is back, so what is checked is the job as the game sends it. */
+struct SpuRef { const sd_s16 *got; const sd_s16 *want; int n; };
+SpuRef g_spu_ref[64];
+sd_s16 g_spu_want[8192 * 2];
+int g_spu_nref, g_spu_nwant;
+
+void mix_spu_flush(void)
+{
+    const bool done = g_spu_n && port_spu_mix(g_spu_w, g_spu_n, g_spu_stretches);
+    g_spu_n = g_spu_stretches = 0;
+    static unsigned long stretches, wrong, samples, off, most;
+    for (int r = 0; done && r < g_spu_nref; ++r) {
+        const SpuRef &f = g_spu_ref[r];
+        int worst = 0, count = 0;
+        for (int i = 0; i < f.n * 2; ++i)
+            if (f.got[i] != f.want[i]) { ++count; const int d = f.got[i] > f.want[i] ? f.got[i] - f.want[i] : f.want[i] - f.got[i]; if (d > worst) worst = d; }
+        ++stretches;
+        samples += f.n * 2;
+        off += count;
+        if ((unsigned long)worst > most) most = worst;
+        if (count && ++wrong <= 3)
+            std::fprintf(stderr, "[spu] mix stretch %lu: %d samples of %d differ, by %d at most\n", stretches, count, f.n * 2, worst);
+        if (stretches == 1 || stretches % 1000 == 0)
+            std::fprintf(stderr, "[spu] checked %lu stretches of sound: %lu differ (%lu of %lu samples, by %lu at most)\n",
+                         stretches, wrong, off, samples, most);
+    }
+    g_spu_nref = g_spu_nwant = 0;
+}
+
+bool mix_on_spu(const MixJob &j)
+{
+    static_assert(SD_CHANNELS <= 32, "the SPU's job holds 32 voices");
+    if (j.n > 1024 || !port_spu_mix(g_spu_w, 0, 0)) return false;
+    if (g_spu_n + SPU_MIX_STRETCH > SPU_MIX_WORDS) mix_spu_flush();
+    uint32_t *const w = g_spu_w;
+    unsigned &n = g_spu_n;
+    auto put = [&](uint32_t v) { w[n++] = v; };
+    auto putd = [&](double d) { uint64_t u; std::memcpy(&u, &d, 8); put((uint32_t)(u >> 32)); put((uint32_t)u); };
+    put((uint32_t)(uintptr_t)j.o); put((uint32_t)j.n); put((uint32_t)j.nv);
+    for (int i = 0; i < j.nv; ++i) {
+        const MixVoice &v = j.v[i];
+        const Channel &c = *v.c;
+        put((uint32_t)(uintptr_t)c.pcm); put(c.total); put(c.loopStart);
+        put((c.loop ? 1u : 0u) | (c.hold ? 2u : 0u));
+        putd(c.step); putd(v.gl); putd(v.gr); putd(v.pos);
+    }
+    ++g_spu_stretches;
+    return true;
+}
+
+/* where each voice stands after the stretch: the same additions and loop wraps the band with the last frame makes */
+void mix_advance(MixJob &j)
+{
+    for (int i = 0; i < j.nv; ++i) {
+        MixVoice &v = j.v[i];
+        double pos = v.pos;
+        sd_u32 idx;
+        bool live = true;
+        for (int k = 0; k < j.n && live; ++k)
+            if ((live = mix_pos_ok(*v.c, pos, idx))) pos += v.c->step;
+        v.endPos = pos;
+        v.ended = !live;
+    }
+}
+
+/* one stretch between two sequencer ticks: the same voices, gains and end rules as the loop in sd_mix_render_body */
+void mix_hq_split(sd_s16 *o, int n)
+{
+    static MixJob j;
+    j.nv = 0; j.n = n; j.o = o;
+    for (int i = 0; i < SD_CHANNELS; i++) {
+        Channel &c = g_ch[i];
+        if (!c.active || !c.pcm || c.ended || c.muted) continue;
+        int total = (c.ampl >> 7) + c.volDb10 + c.lfoDb10;
+        if (total < -723) total = -723;
+        const double g = db10_to_gain(total);
+        if (g <= 0.0) continue;
+        int pan = c.pan + c.lfoPan;
+        if (pan < 0) pan = 0;
+        if (pan > 127) pan = 127;
+        j.v[j.nv++] = MixVoice{ &c, g * (127 - pan) / 127.0, g * pan / 127.0, c.pos, c.pos, false };
+    }
+    if (!j.nv) return;
+    static int par = -2;
+    if (par == -2) par = ntr::gx_menu_knob_value("SM64DS_MIX_PAR");   /* =0: one thread, for a before / after */
+    static int spu = -2, check = -2;
+    if (spu == -2) spu = ntr::gx_menu_knob_value("SM64DS_SPU");
+    /* =1: both, and compare. Off unless asked for: gx_menu_knob_value answers "on" for a setting that is not there */
+    if (check == -2) { const char *e = getenv("SM64DS_SPU_VERIFY"); check = e && *e && *e != '0' ? 1 : 0; }
+    bool done = false;
+    if (spu != 0) {
+        const bool compare = check == 1 && n <= 1024;
+        if (compare && (g_spu_nref == 64 || g_spu_nwant + n * 2 > 8192 * 2)) mix_spu_flush();
+        done = mix_on_spu(j);
+        if (done) mix_advance(j);
+        if (done && compare) {
+            sd_s16 *const want = g_spu_want + g_spu_nwant;
+            std::memset(want, 0, (size_t)n * 4);   /* the mix is the first thing into dst: it starts from silence */
+            j.o = want;
+            ntr::gx_parallel_rows(n, 48, mix_band, &j, par);
+            g_spu_ref[g_spu_nref++] = SpuRef{ o, want, n };
+            g_spu_nwant += n * 2;
+        }
+    }
+    if (!done) ntr::gx_parallel_rows(n, 48, mix_band, &j, par);
+    for (int i = 0; i < j.nv; ++i) {
+        j.v[i].c->pos = j.v[i].endPos;
+        if (j.v[i].ended) j.v[i].c->ended = 1;   /* quiet from here; the shadow clock frees it */
+    }
+}
+}  // namespace
+#endif
+
 static void sd_mix_render_body(sd_s16 *dst, int frames);
 
 void sd_mix_render(sd_s16 *dst, int frames)
@@ -996,7 +1187,15 @@ static void sd_mix_render_body(sd_s16 *dst, int frames)
         int n = frames - done;
         if (n > need) n = need;
 
-        for (int i = 0; i < SD_CHANNELS; i++) {
+        int first = 0;
+#if defined(PORT_PLATFORM_WASM)
+        bool traced = false;
+#ifndef PORT_ROM_CLEAN
+        traced = cw || g_vtOn > 0;   /* the proof instruments live in the one-thread loop */
+#endif
+        if (g_hq && !traced) { mix_hq_split(dst + done * 2, n); first = SD_CHANNELS; }
+#endif
+        for (int i = first; i < SD_CHANNELS; i++) {
             Channel &c = g_ch[i];
             if (!c.active || !c.pcm) continue;
             if (g_hq && (c.ended || c.muted)) continue;   // the shadow clock owns its end
@@ -1139,6 +1338,9 @@ static void sd_mix_render_body(sd_s16 *dst, int frames)
             sd_mix_frame();
         }
     }
+#if defined(PORT_PLATFORM_WASM)
+    mix_spu_flush();   /* the stretches gathered for the SPUs are in dst before anything reads it */
+#endif
 
 #ifndef PORT_ROM_CLEAN
     if (cw) {

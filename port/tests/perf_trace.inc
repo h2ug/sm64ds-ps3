@@ -64,6 +64,14 @@ static const char *const k_ps_name[PS_COUNT] = {
     "raster", "comp_a", "sub", "fade_ovl", "present", "post", "sound",
     "pace", "present_x", "smooth", "scene_in", "scene_tick", "scene_present"
 };
+/* the named sections of hal/hitch_probe.h, in its order, for the [tpsect] line (2026-12-12: the menus' time on the real PS3 was all in
+   scene_tick, so the line names what inside it costs) */
+static const char *const k_hk_name[] = {
+    "tex", "cardfile", "sfpload", "tongue", "nethook", "hubpump", "gpubuild", "gpudraw", "gpuwait", "gpucopy", "flush", "swap",
+    "msgbm", "msgresolve", "tp_tick", "tp_render", "tp_clear", "tp_gxrend", "tp_ip1", "tp_compa", "tp_subpres", "tp_ip2", "tp_sound",
+    "tp_ipa", "tp_ipm1", "tp_iprl", "tp_ipm2"
+};
+static_assert(sizeof k_hk_name / sizeof k_hk_name[0] == port::HK_COUNT, "k_hk_name: one name per HitchKind");
 
 static double g_hl_thr = 28.0;     /* HITCH9C: the hitch log's threshold, ms of work */
 static int g_hl_starsel;           /* HITCH1: star-select frames run inside this level frame (tests/walk_window.cpp port_interlude_frame) */
@@ -378,10 +386,13 @@ static void hl_close(long long now)
             for (int q = 0; q < PS_COUNT; ++q) ss[q] += g_pt_cur[q];
             swork += work;
             if (++nf >= on) {
-                char b[900]; int n = _snprintf(b, sizeof b, "[tpsect] f%u n=%d work=%.2f |", frames, nf, swork / nf);
+                char b[1800]; int n = _snprintf(b, sizeof b, "[tpsect] f%u n=%d work=%.2f |", frames, nf, swork / nf);
                 for (int q = 0; q < PS_COUNT && n > 0 && n < 700; ++q)
                     if (q != PS_PACE && ss[q] / nf >= 0.005) n += _snprintf(b + n, sizeof b - n, " %s=%.2f", k_ps_name[q], ss[q] / nf);
                 if (n > 0 && n < 800) n += _snprintf(b + n, sizeof b - n, " |");
+                for (int k = 0; k < port::HK_COUNT && n > 0 && n < 1600; ++k)
+                    if (sk[k] / nf >= 0.005) n += _snprintf(b + n, sizeof b - n, " %s=%.2f", k_hk_name[k], sk[k] / nf);
+                if (n > 0 && n < 1700) n += _snprintf(b + n, sizeof b - n, " |");
                 fprintf(stderr, "%s\n", b);
                 nf = 0; swork = 0;
                 for (int k = 0; k < port::HK_COUNT; ++k) sk[k] = 0;

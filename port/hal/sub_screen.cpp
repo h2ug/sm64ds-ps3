@@ -3551,7 +3551,19 @@ static bool page_fit_place(int w, int h, const int N[4], const int R[4], int D[4
 
 
 
-static void sub_screen_present_body(unsigned int *dst, int w, int h)
+extern "C" unsigned char *gRunningKuppaScript;   /* the running cutscene script, 0 when none */
+extern "C" unsigned char data_0209caa0[];          /* the save block */
+extern "C" unsigned char gGameMode;               /* 1 is VS */
+/* The player steers nothing: a cutscene script is running, or the opening has not handed control over yet (flags2 bit
+   7 of the save, set by Lakitu at the end of it; CheckInput ignores the pad until then). Not in VS. */
+static bool player_has_no_control(void)
+{
+    return gRunningKuppaScript != 0 || (gGameMode != 1 && (data_0209caa0[8] & 0x80) == 0);
+}
+
+/* ENGINE B'S HALF OF THE PRESENT'S PREAMBLE: the probes, the panel's geometry, the layer and border choices and the layer-mask
+   publish, everything engine B's scan-out reads that this function sets. Run here, or earlier by hal_sub_screen_early_run. */
+static void sub_prep_b(int w, int h)
 {
     g_inset_live = 0;
     hal_screens_probe();
@@ -3638,6 +3650,27 @@ static void sub_screen_present_body(unsigned int *dst, int w, int h)
         *(volatile unsigned *)0x04001000 =
             (*(volatile unsigned *)0x04001000 & ~0x1f00u) | (mask << 8);
     }
+}
+
+/* engine B's four BG offsets, from their shadows (part of _Z13func_02019144v's sync below; run_tail only) */
+static void sub_offsets_b(void)
+{
+        *(volatile unsigned *)0x04001010 =
+            (gSubBg0HOffset & 0x1ff) | (0x1ff0000u & (gSubBg0VOffset << 16));
+        *(volatile unsigned *)0x04001014 =
+            (gSubBg1HOffset & 0x1ff) | (0x1ff0000u & (gSubBg1VOffset << 16));
+        *(volatile unsigned *)0x04001018 =
+            (gSubBg2HOffset & 0x1ff) | (0x1ff0000u & (gSubBg2VOffset << 16));
+        *(volatile unsigned *)0x0400101c =
+            (gSubBg3HOffset & 0x1ff) | (0x1ff0000u & (gSubBg3VOffset << 16));
+}
+
+static int g_early;   /* this frame's bottom screen was started by hal_sub_screen_early_run */
+
+static void sub_screen_present_body(unsigned int *dst, int w, int h)
+{
+    if (!g_early) sub_prep_b(w, h);
+    const int run_tail = port_graph_block_verdict();
     /* _Z13func_02019144v's FIRST beat, the current block's slot 2, is
        hal/scene_boot.cpp's port_graph_block_beat for every block now, the
        Stage's included: its table is seated and registered
@@ -3704,14 +3737,7 @@ static void sub_screen_present_body(unsigned int *dst, int w, int h)
             (gBg2HOffset & 0x1ff) | (0x1ff0000u & (gBg2VOffset << 16));
         *(volatile unsigned *)0x0400001c =
             (gBg3HOffset & 0x1ff) | (0x1ff0000u & (gBg3VOffset << 16));
-        *(volatile unsigned *)0x04001010 =
-            (gSubBg0HOffset & 0x1ff) | (0x1ff0000u & (gSubBg0VOffset << 16));
-        *(volatile unsigned *)0x04001014 =
-            (gSubBg1HOffset & 0x1ff) | (0x1ff0000u & (gSubBg1VOffset << 16));
-        *(volatile unsigned *)0x04001018 =
-            (gSubBg2HOffset & 0x1ff) | (0x1ff0000u & (gSubBg2VOffset << 16));
-        *(volatile unsigned *)0x0400101c =
-            (gSubBg3HOffset & 0x1ff) | (0x1ff0000u & (gSubBg3VOffset << 16));
+        if (!g_early) sub_offsets_b();
     }
     if (run_tail) {
         /* nothing scanned when the panel is off, but the upload and its mark
@@ -3747,7 +3773,11 @@ static void sub_screen_present_body(unsigned int *dst, int w, int h)
             if (hal_sub_screen_stacked()) fm = 2;
             else if (port_engine_a_panel_fine(&aw) && aw == (fw ? 1 : 0)) fm = 1;
         }
-        ntr::ppu_scanout_sub(g_sub);
+        if (!g_early) ntr::ppu_scanout_sub(g_sub);
+    }
+    if (g_early) {                     /* started early: its rows are in before anything reads the picture */
+        ntr::ppu_scanout_sub_finish();
+        g_early = 0;
     }
     /* THE LATE UPLOAD, and it is now the OPT-IN arm. port_frame_oam_upload
        above already ran this frame's OAM::Load at _Z13func_02019144v's own line,
@@ -3773,7 +3803,9 @@ static void sub_screen_present_body(unsigned int *dst, int w, int h)
         g_inset_rect[0] = g_x0; g_inset_rect[1] = g_y0;
         g_inset_rect[2] = g_x0 + g_pan_w; g_inset_rect[3] = g_y0 + g_pan_h;
         g_inset_live = 1;
-    } else if (!hal_sub_screen_stacked()) {
+    } else if (!hal_sub_screen_stacked() && !(player_has_no_control() && !save_menu_is_up() && !g_force_panel.load())) {
+        /* NO MAP DURING A CUTSCENE (playtest 2026-12-12): while the player steers nothing (see player_has_no_control) the
+           corner panel only covers the picture. The save prompt and a panel the menus force stay. */
         /* THE DECORATIVE PANEL FIRST, because it goes BEHIND the map: the
            compose below writes the map over the middle of it and its own one
            pixel frame lands on the panel's inner edge. Only with the option
@@ -3887,6 +3919,58 @@ static void sub_screen_present_body(unsigned int *dst, int w, int h)
 extern "C" void port_engine_a_fade(unsigned int *px, int w, int h);
 extern "C" void port_engine_a_bright_mask_rect(int x0, int y0, int x1,
                                                int y1);
+/* THE BOTTOM SCREEN STARTED EARLY. On a host whose own processors draw the bottom screen's rows (the PS3's SPUs) they can draw
+   them while the main processor composes the top screen, instead of the main processor waiting for them. The level loop arms it
+   (hal_sub_screen_early_arm) right before port_message_composite_engine_a, which calls hal_sub_screen_early_run once its own
+   head is done: the graphics block's display beat, the OAM upload of both engines and the layer publish, the last things engine
+   B's picture waits for. Then engine B's half of this function's preamble and its BG offsets are published, and the scan-out
+   starts; hal_sub_screen_present does the rest in its usual order and takes the rows before the corner map is pasted. Engine A's
+   own BG offsets are still published where they always were, after the top screen is composed.
+   Only the corner map of a course, with nothing capturing the top screen into engine B's memory, and not with the late OAM
+   upload. SM64DS_SUB_EARLY=0 never, =1 also on a host without such processors (the same order, drawn here: the check that the
+   order changes no picture). */
+#if defined(PORT_PLATFORM_WASM)
+#include "wasm/host/port_host.h"   /* PORT_HOST_IMPORT */
+extern "C" PORT_HOST_IMPORT(spu_mix) unsigned port_spu_mix(const uint32_t *words, unsigned nwords, unsigned stretches);
+#endif
+static int g_early_armed, g_early_w, g_early_h;
+static int early_wanted(void)
+{
+    static int v = -2;
+    if (v == -2) {
+        v = env_flag("SM64DS_SUB_EARLY", -1);
+        if (v < 0) {
+#if defined(PORT_PLATFORM_WASM)
+            v = port_spu_mix(nullptr, 0, 0) ? 1 : 0;   /* asks whether the host has the processors */
+#else
+            v = 0;
+#endif
+        }
+    }
+    return v;
+}
+extern "C" void hal_sub_screen_early_arm(int w, int h)
+{
+    if (g_early) {                     /* a start whose present never came: its rows in, and forgotten */
+        ntr::ppu_scanout_sub_finish();
+        g_early = 0;
+    }
+    g_early_armed = 1;
+    g_early_w = w;
+    g_early_h = h;
+}
+extern "C" void hal_sub_screen_early_run(void)
+{
+    if (!g_early_armed) return;
+    g_early_armed = 0;
+    if (g_early || !early_wanted()) return;
+    if (hal_sub_screen_stacked() || !(g_on || g_force_panel.load()) || !ntr::ppu_capture_quiet() || oam_load_late()) return;
+    sub_prep_b(g_early_w, g_early_h);
+    if (port_graph_block_verdict()) sub_offsets_b();
+    ntr::ppu_scanout_sub_start(g_sub);
+    g_early = 1;
+}
+
 void hal_sub_screen_present(unsigned int *dst, int w, int h)
 {
     sub_screen_present_body(dst, w, h);
@@ -4597,6 +4681,14 @@ void hal_present_fit(int cw, int ch, int sw, int sh,
         if (x) *x = 0; if (y) *y = 0; if (w) *w = 0; if (h) *h = 0;
         return;
     }
+    int mx = 0, my = 0;
+#if defined(PORT_PLATFORM_WASM)
+    /* ScreenMargin: the picture is fitted inside the screen less this much at each edge, so a CRT's overscan cuts only black */
+    mx = cw * host_setting_screen_margin() / 100;
+    my = ch * host_setting_screen_margin() / 100;
+    cw -= 2 * mx;
+    ch -= 2 * my;
+#endif
     if ((long long)cw * sh <= (long long)ch * sw) {
         dw = cw;
         dh = (int)(((long long)cw * sh) / sw);
@@ -4608,8 +4700,8 @@ void hal_present_fit(int cw, int ch, int sw, int sh,
     if (dh < 1) dh = 1;
     if (w) *w = dw;
     if (h) *h = dh;
-    if (x) *x = (cw - dw) / 2;
-    if (y) *y = (ch - dh) / 2;
+    if (x) *x = mx + (cw - dw) / 2;
+    if (y) *y = my + (ch - dh) / 2;
 }
 
 /* THE LAYOUT LOG: does nothing unless SM64DS_LAYOUT_LOG is set. One line per

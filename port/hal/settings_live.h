@@ -65,7 +65,9 @@ enum SlId {
     SL_CAMERA_STICK_DECEL,      /* int 0..10: CameraStickDecel, tenths of a second for it to stop after the stick is let go (SKYCAM1); 0 */
     SL_SHOW_FPS,                /* bool: ShowFps, the small fps counter (also F3); off by default */
 #if defined(PORT_PLATFORM_WASM)
+    SL_SCREEN_MARGIN,           /* int 0..10: ScreenMargin, percent of black at each screen edge (CRT overscan); live */
     SL_SHAPE,                   /* int: the picture's shape in thousandths, 0 the DS's, HOST_SHAPE_WINDOW the window's; live */
+    SL_SHOW_CORE_METER,         /* bool: ShowCoreMeter, how busy each processor is, under the fps counter (hosts that measure it); off */
 #endif
     SL_COUNT
 };

@@ -1678,6 +1678,7 @@ void smooth_frame_mark() {
 
 // The counter block the geometry stage bumps. Out of line so gx.cpp holds no
 // copy of the layout.
+void smooth_count_inout() { ++g_counters.tris_in; ++g_counters.tris_out; }
 void smooth_count(int which, uint64_t n) {
     switch (which) {
         case SMOOTH_COUNT_IN:          g_counters.tris_in += n; break;

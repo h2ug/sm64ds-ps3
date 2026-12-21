@@ -84,10 +84,12 @@
 // reader would use. ppu.cpp had two, which put every engine-B tile fetch at
 // character base 0.
 
+#include "../wasm/host/port_host.h"
 #include "ntr/ppu.h"
 #include "ntr/rt.h"
 
 #include "ntr/ppu_audit.h"
+#include "ntr/gx.h"
 
 #include <algorithm>
 #include <chrono>
@@ -1280,54 +1282,81 @@ void sample_line(const BgLayer &c, int y, const uint32_t *pal32, uint32_t *col,
     }
 }
 
-void scan_fast(SubFramebuffer &fb, uint32_t dispcnt, const uint8_t *skip,
-               ObjPixel (*obj)[256], uint8_t (*objwin)[256])
+#if defined(PORT_PLATFORM_WASM)
+/* A host with processors built for this (the PS3's SPUs, port/wasm/host_ps3/spu/sub.c) draws the rows itself from the
+   words below, in the order of spu/job.h's SJ_* / BGW_*. 1: it did. 0: no such processors, draw them here. */
+extern "C" PORT_HOST_IMPORT(spu_sub) unsigned port_spu_sub(const uint32_t *words, unsigned nwords);
+/* The same job, started and not waited for: 1 it is on its way (port_spu_sub_wait says when it is done), 0 not started.
+   Everything the words point at must stay as it is until the wait. */
+extern "C" PORT_HOST_IMPORT(spu_sub_start) unsigned port_spu_sub_start(const uint32_t *words, unsigned nwords);
+/* until the started job is done: 1 the rows are in, 0 they are not (the processors gave up: draw them here) */
+extern "C" PORT_HOST_IMPORT(spu_sub_wait) unsigned port_spu_sub_wait(void);
+
+static bool spu_rows(SubFramebuffer &fb, const BgLayer *bgs, const Windows &win, const uint32_t *pal32, uint32_t backdrop,
+                     const Blend &bld, const Bright &br, const int *flat, const int *fprio, int nflat, bool simple,
+                     ObjPixel (*obj)[256], uint8_t (*objwin)[256], uint32_t dispcnt, const uint8_t *skip, bool start)
 {
-    const unsigned disp_mode = (dispcnt >> 16) & 3;
-    const bool forced_blank = (dispcnt >> 7) & 1;
-
-    Bright br;
-    {
-        const uint16_t mb = rd16(kRegBase + 0x6C);
-        br.factor = mb & 0x1F;
-        if (br.factor > 16) br.factor = 16;
-        br.mode = (mb >> 14) & 3;
+    static_assert(sizeof(ObjPixel) == 8, "the SPU reads 8 bytes a dot");
+    static uint32_t w[32 + 16 + 9 + 4 * 17];
+    unsigned n = 0;
+    auto put = [&](uint32_t v) { w[n++] = v; };
+    put((uint32_t)(uintptr_t)&fb.px[0][0]); put((uint32_t)(uintptr_t)pal32); put((uint32_t)(uintptr_t)obj);
+    put((uint32_t)(uintptr_t)objwin); put((uint32_t)(uintptr_t)win.rx1); put((uint32_t)(uintptr_t)win.rx2);
+    put((uint32_t)(uintptr_t)win.rs);
+    put(backdrop); put(simple); put((uint32_t)nflat);
+    for (int k = 0; k < 4; ++k) put(k < nflat ? (uint32_t)flat[k] : 0);
+    for (int k = 0; k < 4; ++k) put(k < nflat ? (uint32_t)fprio[k] : 0);
+    put((uint32_t)br.mode); put((uint32_t)br.factor);
+    put(bld.off); put((uint32_t)bld.mode); put(bld.first); put(bld.second); put((uint32_t)bld.eva); put((uint32_t)bld.evb);
+    put((uint32_t)bld.evy); put((uint32_t)bld.fine); put((uint32_t)bld.e256);
+    put(win.any);
+    for (int i = 0; i < 2; ++i) put((uint32_t)win.x1[i]);
+    for (int i = 0; i < 2; ++i) put((uint32_t)win.x2[i]);
+    for (int i = 0; i < 2; ++i) put((uint32_t)win.y1[i]);
+    for (int i = 0; i < 2; ++i) put((uint32_t)win.y2[i]);
+    for (int i = 0; i < 2; ++i) put(win.on[i]);
+    put(win.obj_on);
+    for (int i = 0; i < 2; ++i) put(win.in[i]);
+    put(win.obj_in); put(win.out); put(win.rows_on);
+    /* the sprites: the SPU draws them (raster_obj's inputs) */
+    put(dispcnt); put(g_oam_src_b ? g_oam_src_b : kOamBase); put(kObjVram); put(kObjPltt);
+    put(((dispcnt >> 31) & 1) ? kObjExtPltt : 0);
+    for (int k = 0; k < 4; ++k) {
+        uint32_t bits = 0;
+        for (int i = 0; i < 32; ++i) bits |= (skip[k * 32 + i] ? 1u : 0u) << i;
+        put(bits);
     }
-
-    if (disp_mode == 0 || forced_blank) {
-        // Display off is white on a DS panel, not black.
-        for (int y = 0; y < SUB_H; ++y)
-            for (int x = 0; x < SUB_W; ++x) fb.px[y][x] = 0xFFFFFFFFu;
-        return;
+    for (int i = 0; i < 4; ++i) {
+        const BgLayer &c = bgs[i];
+        const bool on = c.kind != BG_OFF;
+        /* the SPU fetches engine B's BG memory: a layer elsewhere is drawn here */
+        if (on && (c.screen - kVramBase >= 0x20000u || (c.kind != BG_BITMAP_256 && c.kind != BG_BITMAP_DIRECT &&
+                                                        c.chars - kVramBase >= 0x20000u))) return false;
+        put((uint32_t)c.kind); put((uint32_t)c.prio); put(c.screen); put(c.chars); put(c.bpp8);
+        put((uint32_t)c.map_w); put((uint32_t)c.map_h); put(c.wrap); put((uint32_t)c.hofs); put((uint32_t)c.vofs);
+        put((uint32_t)c.pa); put((uint32_t)c.pb); put((uint32_t)c.pc); put((uint32_t)c.pd);
+        put((uint32_t)c.refx); put((uint32_t)c.refy); put(on ? c.ext : 0);
     }
+    return (start ? port_spu_sub_start(w, n) : port_spu_sub(w, n)) != 0;
+}
+#endif
 
-    BgLayer bgs[4];
-    for (int i = 0; i < 4; ++i) read_bg(bgs[i], i, dispcnt);
-
-    Windows win;
-    read_windows(dispcnt, win);
-
-    raster_obj(dispcnt, skip, obj, objwin);
-
-    uint32_t pal32[256];
-    for (int i = 0; i < 256; ++i) pal32[i] = bgr555(rd16(kPlttBase + i * 2));
-    const uint32_t backdrop = g_backdrop_ovr >= 0 ? bgr555((uint16_t)g_backdrop_ovr) : pal32[0];
-    const Blend bld = read_blend();
-
-    /* The enabled BGs in the reference's visit order (priority, then index),
-       flattened: flat[k] with its priority fprio[k]. */
-    int flat[4], fprio[4], nflat = 0;
-    for (int prio = 0; prio < 4; ++prio)
-        for (int bg = 0; bg < 4; ++bg)
-            if (bgs[bg].kind != BG_OFF && bgs[bg].prio == prio) {
-                flat[nflat] = bg;
-                fprio[nflat++] = prio;
-            }
-
-    const bool simple = !win.any && (bld.off || bld.mode == 0);
+/* The rows of one scan-out, y0 to y1 (gx_parallel_rows' bands). ctx is a Rows. */
+struct Rows {
+    SubFramebuffer &fb; const BgLayer *bgs; const Windows &win; const uint32_t *pal32; uint32_t backdrop;
+    const Blend &bld; const Bright &br; const int *flat, *fprio; int nflat; bool simple;
+    ObjPixel (*obj)[256]; uint8_t (*objwin)[256];
+};
+void rows_band(void *ctx, int y0, int y1)
+{
+    const Rows &j = *static_cast<const Rows *>(ctx);
+    SubFramebuffer &fb = j.fb; const BgLayer *bgs = j.bgs; const Windows &win = j.win; const uint32_t *pal32 = j.pal32;
+    const uint32_t backdrop = j.backdrop; const Blend &bld = j.bld; const Bright &br = j.br;
+    const int *flat = j.flat, *fprio = j.fprio; const int nflat = j.nflat; const bool simple = j.simple;
+    ObjPixel (*obj)[256] = j.obj; uint8_t (*objwin)[256] = j.objwin;
     uint32_t lcol[4][256];
     uint8_t lok[4][256];
-    for (int y = 0; y < SUB_H; ++y) {
+    for (int y = y0; y < y1; ++y) {
         for (int bg = 0; bg < 4; ++bg)
             if (bgs[bg].kind != BG_OFF)
                 sample_line(bgs[bg], y, pal32, lcol[bg], lok[bg]);
@@ -1390,6 +1419,184 @@ void scan_fast(SubFramebuffer &fb, uint32_t dispcnt, const uint8_t *skip,
             fb.px[y][x] = apply_bright(c, br);
         }
     }
+}
+
+/* A SCAN-OUT WHOSE ROWS THE HOST'S PROCESSORS ARE STILL DRAWING (ppu_scanout_sub_start, the PS3's SPUs). The rows' inputs are
+   kept here and not on scan_fast's stack: the processors read them after scan_fast has returned, and if they give up the rows
+   are drawn here from the same inputs. The sprite planes are g_obj / g_objwin, so any other scan-out finishes this one first.
+   What scan_cached and ppu_scanout_sub do with the finished picture waits for ppu_scanout_sub_finish. */
+struct SubPend {
+    bool open;                        /* rows on their way */
+    bool asked;                       /* ppu_scanout_sub_start is the caller: scan_fast may leave the rows on their way */
+    SubFramebuffer *fb;
+    BgLayer bgs[4];
+    Windows win;
+    uint32_t pal32[256];
+    uint32_t backdrop;
+    Blend bld;
+    Bright br;
+    int flat[4], fprio[4], nflat;
+    bool simple;
+    struct ScanSlot *slot;            /* scan_cached's slot, to take the picture once it is in */
+    bool tail;                        /* ppu_scanout_sub's own end is still to run */
+    uint32_t dispcnt;
+    uint8_t skip[128];
+    uint32_t odisp;                   /* scan_fast's own: the sprites, if the rows are drawn here after all */
+    uint8_t oskip[128];
+};
+SubPend g_pend;
+int sub_par_knob(void)
+{
+    static int par = -2;
+    if (par == -2) par = ntr::gx_menu_knob_value("SM64DS_SUB_PAR");   /* =0: one thread, for a before / after */
+    return par;
+}
+
+/* SM64DS_SUB_ZONES=1: where the bottom screen's scan-out spends its time, every 600 scan-outs (mean ms each): the cache's
+   check, the sprites, the set-up around them, the rows (on the SPUs: the job, start to last answer) and the cache's copies. */
+struct SubZones {
+    int on = -1;
+    double acc[6] = {}, was[6] = {};
+    unsigned long n = 0, was_n = 0, drawn = 0, was_drawn = 0;
+    std::chrono::steady_clock::time_point t;
+    bool enabled() {
+        if (on < 0) { const char *e = std::getenv("SM64DS_SUB_ZONES"); on = e && *e && *e != '0' ? 1 : 0; }
+        return on > 0;
+    }
+    void begin() { if (enabled()) t = std::chrono::steady_clock::now(); }
+    void mark(int z) {
+        if (on <= 0) return;
+        const auto now = std::chrono::steady_clock::now();
+        acc[z] += std::chrono::duration<double, std::milli>(now - t).count();
+        t = now;
+    }
+    void count(bool redrawn) {
+        if (on <= 0) return;
+        ++n;
+        drawn += redrawn;
+        if (n % 600) return;
+        const double d = (double)(n - was_n);
+        std::fprintf(stderr, "[subz] %lu scan-outs, %lu redrawn; mean ms each: check %.3f sprites %.3f setup %.3f rows %.3f copy %.3f\n",
+                     n - was_n, drawn - was_drawn, (acc[0] - was[0]) / d, (acc[1] - was[1]) / d, (acc[2] - was[2]) / d,
+                     (acc[3] - was[3]) / d, (acc[4] - was[4]) / d);
+        std::memcpy(was, acc, sizeof was);
+        was_n = n; was_drawn = drawn;
+    }
+};
+SubZones g_subz;
+bool g_subz_drew;
+
+void scan_fast(SubFramebuffer &fb, uint32_t dispcnt, const uint8_t *skip,
+               ObjPixel (*obj)[256], uint8_t (*objwin)[256])
+{
+    const unsigned disp_mode = (dispcnt >> 16) & 3;
+    const bool forced_blank = (dispcnt >> 7) & 1;
+
+    Bright br;
+    {
+        const uint16_t mb = rd16(kRegBase + 0x6C);
+        br.factor = mb & 0x1F;
+        if (br.factor > 16) br.factor = 16;
+        br.mode = (mb >> 14) & 3;
+    }
+
+    if (disp_mode == 0 || forced_blank) {
+        // Display off is white on a DS panel, not black.
+        for (int y = 0; y < SUB_H; ++y)
+            for (int x = 0; x < SUB_W; ++x) fb.px[y][x] = 0xFFFFFFFFu;
+        return;
+    }
+
+    BgLayer bgs[4];
+    for (int i = 0; i < 4; ++i) read_bg(bgs[i], i, dispcnt);
+
+    Windows win;
+    read_windows(dispcnt, win);
+
+    uint32_t pal32[256];
+    for (int i = 0; i < 256; ++i) pal32[i] = bgr555(rd16(kPlttBase + i * 2));
+    const uint32_t backdrop = g_backdrop_ovr >= 0 ? bgr555((uint16_t)g_backdrop_ovr) : pal32[0];
+    const Blend bld = read_blend();
+
+    /* The enabled BGs in the reference's visit order (priority, then index),
+       flattened: flat[k] with its priority fprio[k]. */
+    int flat[4], fprio[4], nflat = 0;
+    for (int prio = 0; prio < 4; ++prio)
+        for (int bg = 0; bg < 4; ++bg)
+            if (bgs[bg].kind != BG_OFF && bgs[bg].prio == prio) {
+                flat[nflat] = bg;
+                fprio[nflat++] = prio;
+            }
+
+    const bool simple = !win.any && (bld.off || bld.mode == 0);
+    /* The rows in bands on the raster threads (gx_parallel_rows): each row reads only what is set up above and writes
+       its own line of fb, and nothing here allocates or calls the host. The same picture to the bit. */
+    Rows job{fb, bgs, win, pal32, backdrop, bld, br, flat, fprio, nflat, simple, obj, objwin};
+    void (*const band)(void *, int, int) = rows_band;
+#if defined(PORT_PLATFORM_WASM)
+    const int par = sub_par_knob();
+    static int spu = -2, check = -2;
+    if (spu == -2) spu = ntr::gx_menu_knob_value("SM64DS_SPU");             /* =0: the SPUs left alone */
+    /* =1: both, and compare. Off unless asked for: gx_menu_knob_value answers "on" for a setting that is not there */
+    if (check == -2) { const char *e = std::getenv("SM64DS_SPU_VERIFY"); check = e && *e && *e != '0' ? 1 : 0; }
+    g_subz.mark(2);
+    const bool own_planes = obj == g_obj && objwin == g_objwin;   /* engine B's own sprites: the SPU can draw them */
+    if (spu != 0 && check != 1 && g_pend.asked && own_planes) {
+        /* the rows from kept inputs, left on their way (see SubPend) */
+        SubPend &q = g_pend;
+        q.fb = &fb;
+        std::memcpy(q.bgs, bgs, sizeof q.bgs);
+        q.win = win;
+        std::memcpy(q.pal32, pal32, sizeof q.pal32);
+        q.backdrop = backdrop; q.bld = bld; q.br = br;
+        std::memcpy(q.flat, flat, sizeof q.flat); std::memcpy(q.fprio, fprio, sizeof q.fprio);
+        q.nflat = nflat; q.simple = simple; q.slot = nullptr;
+        q.odisp = dispcnt;
+        std::memcpy(q.oskip, skip, sizeof q.oskip);
+        if (spu_rows(fb, q.bgs, q.win, q.pal32, q.backdrop, q.bld, q.br, q.flat, q.fprio, q.nflat, q.simple, obj, objwin,
+                     dispcnt, skip, true)) {
+            q.open = true;
+            g_subz.mark(3);
+            g_subz_drew = true;
+            return;
+        }
+    }
+    if (spu != 0 && check == 1) std::memset(fb.px, 0x5A, sizeof fb.px);   /* so an SPU that draws nothing shows */
+    if (spu != 0 && own_planes &&
+        spu_rows(fb, bgs, win, pal32, backdrop, bld, br, flat, fprio, nflat, simple, obj, objwin, dispcnt, skip, false)) {
+        if (check == 1) {
+            raster_obj(dispcnt, skip, obj, objwin);   /* the main processor's sprites, for the comparison */
+            static uint32_t got[SUB_H][SUB_W];
+            static unsigned long pictures, wrong;
+            std::memcpy(got, fb.px, sizeof got);
+            ntr::gx_parallel_rows(SUB_H, 32, band, &job, par);
+            long first = -1, dots = 0;
+            for (int i = 0; i < SUB_W * SUB_H; ++i)
+                if ((&got[0][0])[i] != (&fb.px[0][0])[i]) { if (first < 0) first = i; ++dots; }
+            ++pictures;
+            if (dots) {
+                if (++wrong <= 20)
+                    std::fprintf(stderr, "[spu] picture %lu: %ld dots differ, the first at %ld,%ld: %08x, not %08x\n", pictures,
+                                 dots, first % SUB_W, first / SUB_W, (unsigned)(&got[0][0])[first], (unsigned)(&fb.px[0][0])[first]);
+            }
+            if (pictures == 1 || pictures % 100 == 0)
+                std::fprintf(stderr, "[spu] checked %lu pictures of the bottom screen: %lu differ\n", pictures, wrong);
+        }
+        g_subz.mark(3);
+        g_subz_drew = true;
+        return;
+    }
+    raster_obj(dispcnt, skip, obj, objwin);
+    g_subz.mark(1);
+    ntr::gx_parallel_rows(SUB_H, 32, band, &job, par);
+#else
+    g_subz.mark(2);
+    raster_obj(dispcnt, skip, obj, objwin);
+    g_subz.mark(1);
+    band(&job, 0, SUB_H);
+#endif
+    g_subz.mark(3);
+    g_subz_drew = true;
 }
 
 /* SM64DS_TWOD_OLD=1: draw through scan_ref only, the shipped scan-out, so a
@@ -1662,9 +1869,11 @@ void scan_cached(SubFramebuffer &fb, uint32_t dispcnt, const uint8_t *skip)
             saved += len;
         }
     }
+    g_subz.mark(0);
     if (same) {
         std::memcpy(fb.px, sl->out, sizeof fb.px);
         ++g_scan_hits;
+        g_subz.mark(4);
         return;
     }
     scan_fast(fb, dispcnt, skip, g_obj, g_objwin);
@@ -1688,8 +1897,14 @@ void scan_cached(SubFramebuffer &fb, uint32_t dispcnt, const uint8_t *skip)
     std::memcpy(&sl->key, &key, sizeof key);
     std::memcpy(sl->span, span, sizeof(Span) * (size_t)n);
     sl->nspan = n;
+    if (g_pend.open) {                 /* the picture is not in yet: ppu_scanout_sub_finish keeps it */
+        g_pend.slot = sl;
+        g_subz.mark(4);
+        return;
+    }
     std::memcpy(sl->out, fb.px, sizeof sl->out);
     sl->valid = true;
+    g_subz.mark(4);
 }
 
 /* ---- SM64DS_TWOD_VERIFY=1: the old scan-out beside the new, every frame -------
@@ -2542,8 +2757,11 @@ void caphr_report()
 
 }  // namespace
 
+static void scanout_tail(SubFramebuffer &fb, uint32_t dispcnt, const uint8_t *skip);
+
 void ppu_scanout_sub(SubFramebuffer &fb)
 {
+    ppu_scanout_sub_finish();   /* one still on its way: the sprite planes are shared */
     // The audit's per-frame seam. This is the one scan-out the live harness
     // calls every frame, so it samples BOTH engines' register files rather than
     // just this one's -- engine A's live compositor is hal/message_compositor.cpp
@@ -2557,6 +2775,8 @@ void ppu_scanout_sub(SubFramebuffer &fb)
        enable bits: nothing here can turn a layer on that the game turned off.
        The register itself is not written, so the ROM reads back exactly what
        it wrote. See ppu_sub_set_bg_suppress. */
+    g_subz.begin();
+    g_subz_drew = false;
     const uint32_t dispcnt = rd32(kRegBase) & ~g_bg_suppress;
     uint8_t skip[128];
     const bool shown = ((dispcnt >> 16) & 3) != 0 && !((dispcnt >> 7) & 1);
@@ -2570,6 +2790,18 @@ void ppu_scanout_sub(SubFramebuffer &fb)
         scan_fast(fb, dispcnt, skip, g_obj, g_objwin);
     else
         scan_cached(fb, dispcnt, skip);
+    if (g_pend.open) {                 /* the rows are on their way: the rest once they are in */
+        g_pend.tail = true;
+        g_pend.dispcnt = dispcnt;
+        std::memcpy(g_pend.skip, skip, sizeof g_pend.skip);
+        return;
+    }
+    scanout_tail(fb, dispcnt, skip);
+}
+
+static void scanout_tail(SubFramebuffer &fb, uint32_t dispcnt, const uint8_t *skip)
+{
+    g_subz.count(g_subz_drew);
     if (twod_verify_on()) twod_verify_sub(fb, dispcnt, skip);
     /* MGHIRES1: the render-scale panel of this picture, when the host asks for one (see hr_build) */
     if (g_hr_policy) {
@@ -2580,6 +2812,40 @@ void ppu_scanout_sub(SubFramebuffer &fb)
         static bool crep;
         if (!crep) { crep = true; std::atexit(caphr_report); }
         caphr_overlay(fb);
+    }
+}
+
+void ppu_scanout_sub_start(SubFramebuffer &fb)
+{
+    /* the checks that read the picture at once take the ordinary way */
+    g_pend.asked = !twod_verify_on() && !twod_old_on();
+    ppu_scanout_sub(fb);
+    g_pend.asked = false;
+}
+
+void ppu_scanout_sub_finish(void)
+{
+    SubPend &q = g_pend;
+    if (!q.open) return;
+    q.open = false;
+    g_subz.begin();
+#if defined(PORT_PLATFORM_WASM)
+    if (!port_spu_sub_wait()) {        /* the processors gave up: the sprites and rows here, from the same inputs */
+        raster_obj(q.odisp, q.oskip, g_obj, g_objwin);
+        Rows job{*q.fb, q.bgs, q.win, q.pal32, q.backdrop, q.bld, q.br, q.flat, q.fprio, q.nflat, q.simple, g_obj, g_objwin};
+        ntr::gx_parallel_rows(SUB_H, 32, rows_band, &job, sub_par_knob());
+    }
+#endif
+    g_subz.mark(3);
+    if (q.slot) {
+        std::memcpy(q.slot->out, q.fb->px, sizeof q.slot->out);
+        q.slot->valid = true;
+        q.slot = nullptr;
+    }
+    g_subz.mark(4);
+    if (q.tail) {
+        q.tail = false;
+        scanout_tail(*q.fb, q.dispcnt, q.skip);
     }
 }
 

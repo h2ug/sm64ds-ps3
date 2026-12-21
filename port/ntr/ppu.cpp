@@ -799,6 +799,15 @@ void capture_forget(void) {
 }
 }  // namespace
 
+/* No capture on, none ever kept and bank I's copy unused: ppu_vram_publish and ppu_display_capture do nothing this frame,
+   so nothing the top screen draws can reach engine B's memory (the early bottom screen, hal/sub_screen.cpp, asks). */
+bool ppu_capture_quiet(void) {
+    if (*reinterpret_cast<volatile uint32_t *>(kDispCapCnt) & 0x80000000u) return false;
+    for (unsigned b = 0; b < 4; ++b)
+        if (g_cap[b].len) return false;
+    return !g_bank_i_have;
+}
+
 void ppu_vram_publish(void) {
     /* A SCENE BOOT (see 2 above): drop what the last scene captured. Read
        before anything else because this is the frame the new scene's banks are

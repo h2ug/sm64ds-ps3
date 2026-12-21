@@ -37,4 +37,22 @@ int speed_old(void);                     /* the picture being made is in a part 
 void speed_note(double waited);          /* a picture went out, after waiting so long for the display */
 int speed_end(const char *why);          /* the page of numbers: log, USB stick, screen. 0: no speed test */
 
+/* spu_pool.c: the SPUs. A job goes to all of them, each takes its part (spu/job.h). */
+void ps3_spu_start(void);
+int ps3_spu_count(void);   /* 0: there are none to use, do the work here */
+void ps3_spu_run(u32 kernel, u32 arg, const void *job, u32 job_size);
+int ps3_spu_wait(void);    /* 0: one did not answer */
+void ps3_spu_stop(void);   /* before the program ends */
+
+/* meter.c: how busy each processor is, for the on-screen meter (port_core_meter) */
+enum { METER_MAIN, METER_RASTER, METER_SOUND, METER_THREADS };
+#define METER_SPUS 5
+#define METER_VALUES (METER_THREADS + METER_SPUS + 1)   /* the threads, the SPUs, the RSX */
+void meter_wait_begin(void);             /* the main thread waits (sleeps, spins on an answer) from here */
+void meter_wait_end(void);
+void meter_work(int thread, u64 from, u64 to);   /* METER_RASTER or METER_SOUND worked from..to (timebase) */
+void meter_spu(int spu, u64 ticks);      /* that SPU worked so long on the last job */
+struct _gcmCtxData;
+void meter_flush(struct _gcmCtxData *c); /* rsxFlushBuffer, with the chip's time stamps around the batch */
+
 #endif

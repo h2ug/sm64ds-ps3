@@ -622,7 +622,7 @@ __forceinline Vec4 view_to_clip(const Vec4 &view) {
     return c;
 }
 
-GxVertex project(int16_t x, int16_t y, int16_t z) {
+void project_into(GxVertex &out, int16_t x, int16_t y, int16_t z) {
     const Vec4 v{x * FX12, y * FX12, z * FX12, 1.0f};
     const Vec4 view = mul(v, current_pos());
     Vec4 c = view_to_clip(view);
@@ -706,7 +706,7 @@ GxVertex project(int16_t x, int16_t y, int16_t z) {
         ++G.n;
     }
 
-    GxVertex out{};
+    /* TRIDIRECT1: every one of the fourteen fields is written here, so `out` needs no clearing first */
     out.x = c.x;
     out.y = c.y;
     out.z = c.z;
@@ -722,6 +722,10 @@ GxVertex project(int16_t x, int16_t y, int16_t z) {
     out.nx = g.normal_live ? g.nrm[0] : 0.0f;
     out.ny = g.normal_live ? g.nrm[1] : 0.0f;
     out.nz = g.normal_live ? g.nrm[2] : 0.0f;
+}
+GxVertex project(int16_t x, int16_t y, int16_t z) {
+    GxVertex out;
+    project_into(out, x, y, z);
     return out;
 }
 
@@ -736,6 +740,25 @@ GxVertex to_screen(const GxVertex &cv) {
     out.z = (cv.z * iw + 1.0f) * 0.5f;
     return out;
 }
+
+/* TRIDIRECT1 (2026-12-20, the PS3): to_screen written straight into its place in the polygon list. The PS3's processor waits
+   some forty cycles whenever it reads back memory it has just written, and the old way built each screen vertex in a temporary,
+   copied three of them into a temporary triangle and copied that into the list: every copy a read of what was just written
+   (2 us a triangle on the console). Same expressions in the same order, so the same bits; the viewport's four numbers are made
+   floats once a triangle instead of once a vertex (an int's conversion is another such wait), which is exact (they are small). */
+struct ScreenVp { float w, x, h, y; };
+static inline void to_screen_into(GxVertex &out, const GxVertex &cv, const ScreenVp &vp) {
+    const float cx = cv.x, cy = cv.y, cz = cv.z, cw = cv.w;
+    const float iw = (std::fabs(cw) > 1e-6f) ? 1.0f / cw : 0.0f;
+    out.x = (cx * iw + 1.0f) * 0.5f * vp.w + vp.x;
+    out.y = (1.0f - (cy * iw + 1.0f) * 0.5f) * vp.h + vp.y;
+    out.z = (cz * iw + 1.0f) * 0.5f;
+    out.w = cw;
+    out.u = cv.u; out.v = cv.v; out.color = cv.color;
+    out.vx = cv.vx; out.vy = cv.vy; out.vz = cv.vz; out.vw = cv.vw;
+    out.nx = cv.nx; out.ny = cv.ny; out.nz = cv.nz;
+}
+void push_screen_tri_cv(const GxVertex &a, const GxVertex &b, const GxVertex &c);
 
 GxVertex clip_lerp(const GxVertex &a, const GxVertex &b, float t) {
     GxVertex o;
@@ -953,6 +976,26 @@ void push_screen_tri(const GxVertex &a, const GxVertex &b, const GxVertex &c) {
     smooth_count(SMOOTH_COUNT_OUT, 1);
 }
 
+/* TRIDIRECT1: push_screen_tri(to_screen(a), to_screen(b), to_screen(c)) with no temporaries (see to_screen_into) */
+void push_screen_tri_cv(const GxVertex &a, const GxVertex &b, const GxVertex &c) {
+    if (g.proj.m[3] == 0.0f && g.proj.m[7] == 0.0f && g.proj.m[11] == 0.0f)
+        g_frame_ortho = true;
+    const ScreenVp vp{(float)g.vp_w, (float)g.vp_x, (float)g.vp_h, (float)g.vp_y};
+    g.tris.emplace_back();            /* value-initialised in place: the padding is zero, as GxTriangle t{} made it */
+    GxTriangle &t = g.tris.back();
+    to_screen_into(t.v[0], a, vp);
+    to_screen_into(t.v[1], b, vp);
+    to_screen_into(t.v[2], c, vp);
+    fill_tri_state(t);
+    smooth_count(SMOOTH_COUNT_OUT, 1);
+}
+
+static int tri_direct() {
+    static int on = -1;
+    if (on < 0) { const char *e = std::getenv("SM64DS_TRI_DIRECT"); on = e ? std::atoi(e) != 0 : 1; }
+    return on;
+}
+
 // Does the active projection put a near plane in front of the camera? It
 // does exactly when w depends on the vertex, which is the fourth column of
 // the matrix: w = x*m[3] + y*m[7] + z*m[11] + m[15]. A perspective
@@ -991,6 +1034,10 @@ void emit_tri_near(const GxVertex &a, const GxVertex &b, const GxVertex &c) {
        survivors into outp[] unchanged (cin is true for each, cin != nin never fires) and fan them as (0, 1, 2), so
        send them straight on: the same three screen vertices in the same order, without the two copies. */
     if (near_dist(a, persp) >= 0.0f && near_dist(b, persp) >= 0.0f && near_dist(c, persp) >= 0.0f) {
+        if (tri_direct()) {
+            push_screen_tri_cv(a, b, c);
+            return;
+        }
         const GxVertex s0 = to_screen(a);
         const GxVertex s1 = to_screen(b);
         const GxVertex s2 = to_screen(c);
@@ -2293,8 +2340,13 @@ void smooth_sink(void *, const SmoothVertex &a, const SmoothVertex &b,
 // the three transformed ones, taken from the parallel strip at the same
 // indices. The assembly rules below -- which vertices make a triangle, in
 // which order, with which winding -- are untouched.
+void push_vertex_tail(const GxRaw *r);
 void push_vertex(const GxVertex &v, const GxRaw *r) {
     g.strip.push_back(v);
+    push_vertex_tail(r);
+}
+/* the rest of push_vertex, with the vertex already the strip's last (TRIDIRECT1: vertex() projects it into its place) */
+void push_vertex_tail(const GxRaw *r) {
     /* OFF COSTS NOTHING HERE EITHER. With the setting absent `r` is null, the
        parallel array stays empty and never allocates, and the references
        handed to emit_tri below are one dead record that the store can never
@@ -2344,9 +2396,122 @@ void push_vertex(const GxVertex &v, const GxRaw *r) {
     }
 }
 
+/* GXZONES1: SM64DS_GX_ZONES=1 times every command exec() runs, by kind (matrix, vertex, the rest) and by whether it is a tick's or
+   a replay's (a picture between two ticks), with the host's raw clock; gx_zones_take hands the sums over. Off: one load of a flag. */
+#if defined(__wasm__)
+extern "C" __attribute__((import_module("port"), import_name("tb"))) uint64_t port_host_tb(void);
+extern "C" __attribute__((import_module("port"), import_name("tb_hz"))) uint64_t port_host_tb_hz(void);
+#else
+inline uint64_t port_host_tb(void) { return (uint64_t)std::chrono::steady_clock::now().time_since_epoch().count(); }
+inline uint64_t port_host_tb_hz(void) { return (uint64_t)std::chrono::steady_clock::period::den / std::chrono::steady_clock::period::num; }
+#endif
+int g_gxz_on = -1;
+enum { GXZ_MTX, GXZ_VTX, GXZ_OTHER, GXZ_LOOP, GXZ_SETUP, GXZ_END, GXZ_NORMAL, GXZ_TEXC, GXZ_COLOR, GXZ_PROJ, GXZ_PUSH, GXZ_PRE, GXZ_N };
+uint64_t g_gxz_t[2][GXZ_N], g_gxz_n[2][GXZ_N];   /* [replay][kind]; [0][GXZ_LOOP] counts ticks */
+/* GXHOT1 (2026-12-21, the PS3): the path of a plain vertex without the PS3's stalls. Its processor waits some forty cycles for
+   every value read back right after it was stored, and an integer becomes a float through memory only: one by one, each is a wait
+   of its own. So the integers of a vertex (and the words of a blended matrix) are all stored first and then read, one wait for
+   all of them; what does not change inside a primitive (the widescreen factor, the viewport as floats) is worked out at its
+   BEGIN_VTXS; and the commands a model is made of run in small functions, not in exec_body, which saves and restores every
+   register for each of them. Same expressions in the same order: the same bits. SM64DS_GX_HOT=0 is the old way. */
+int gx_hot() {
+    static int on = -1;
+    if (on < 0) { const char *e = std::getenv("SM64DS_GX_HOT"); on = e ? std::atoi(e) != 0 : 1; }
+    return on;
+}
+/* An int32 as a double: 2^52 + 2^51 + x has x in its low bits, and taking 2^52 + 2^51 off again is exact. The reader's index goes
+   through a volatile zero, or the compiler sees that it is the value just stored and moves each one through memory by itself. */
+union CvSlot { int64_t i; double d; };
+CvSlot g_cv[32];
+volatile int g_cv_zero = 0;
+constexpr double CV_BIAS = 6755399441055744.0;
+inline void cv_put(int k, int32_t v) { g_cv[k].i = 0x4338000000000000LL + (int64_t)v; }
+int g_hot_ok = 0;            /* the open primitive can take the short path (set at BEGIN_VTXS) */
+float g_hot_widen = 1.0f, g_hot_squeeze = 1.0f;
+ScreenVp g_hot_vp;
+int g_hot_key[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
+void hot_begin() {
+    g_hot_ok = gx_hot() && smooth_level() == 0 && tri_direct() && !stargeo_on();
+    if (!g_hot_ok) return;
+    const int key[8] = {g.vp_x, g.vp_y, g.vp_w, g.vp_h, active_w, active_h, tall ? 1 : 0, present_native() ? 1 : 0};
+    int same = 1;
+    for (int i = 0; i < 8; ++i) same &= key[i] == g_hot_key[i];
+    if (same) return;
+    for (int i = 0; i < 8; ++i) g_hot_key[i] = key[i];
+    g_hot_vp = ScreenVp{(float)g.vp_w, (float)g.vp_x, (float)g.vp_h, (float)g.vp_y};
+    g_hot_widen = persp_widen();
+    g_hot_squeeze = tall_squeeze();
+}
+/* does w depend on the vertex (m[3], m[7] or m[11] is not zero)? On the bits: one branch, not three float compares */
+inline bool hot_persp() {
+    uint32_t a, b, c;
+    std::memcpy(&a, &g.proj.m[3], 4); std::memcpy(&b, &g.proj.m[7], 4); std::memcpy(&c, &g.proj.m[11], 4);
+    return ((a | b | c) << 1) != 0;
+}
+/* emit_tri with smoothing off, emit_tri_near and push_screen_tri_cv in one */
+void hot_tri(const GxVertex &a, const GxVertex &b, const GxVertex &c) {
+    const bool persp = hot_persp();
+    if (!(near_dist(a, persp) >= 0.0f && near_dist(b, persp) >= 0.0f && near_dist(c, persp) >= 0.0f)) {
+        smooth_count(SMOOTH_COUNT_IN, 1);
+        emit_tri_near(a, b, c);
+        return;
+    }
+    if (!persp) g_frame_ortho = true;
+    const ScreenVp vp = g_hot_vp;
+    g.tris.emplace_back();
+    GxTriangle &t = g.tris.back();
+    to_screen_into(t.v[0], a, vp);
+    to_screen_into(t.v[1], b, vp);
+    to_screen_into(t.v[2], c, vp);
+    fill_tri_state(t);
+    smooth_count_inout();
+}
+void vertex_hot(int x, int y, int z) {
+    cv_put(0, x); cv_put(1, y); cv_put(2, z);
+    const Mat &P = g.pos;
+    const Mat &J = g.proj;
+    const bool persp = hot_persp();
+    const float u = g.u, v = g.v;
+    const uint32_t color = g.color;
+    g.strip.emplace_back();
+    GxVertex &out = g.strip.back();
+    const CvSlot *cv = g_cv + g_cv_zero;
+    const Vec4 m{(float)(cv[0].d - CV_BIAS) * FX12, (float)(cv[1].d - CV_BIAS) * FX12, (float)(cv[2].d - CV_BIAS) * FX12, 1.0f};
+    const Vec4 view = mul(m, P);
+    Vec4 c = mul(view, J);
+    if (persp) {
+        c.x *= g_hot_widen;
+        if (tall) c.y *= g_hot_squeeze;
+    }
+    out.x = c.x; out.y = c.y; out.z = c.z; out.w = c.w;
+    out.u = u; out.v = v; out.color = color;
+    out.vx = view.x; out.vy = view.y; out.vz = view.z; out.vw = view.w;
+    if (g.normal_live) { out.nx = g.nrm[0]; out.ny = g.nrm[1]; out.nz = g.nrm[2]; }   /* else 0, as emplace_back left them */
+    const size_t n = g.strip.size();
+    const GxVertex *s = g.strip.data() + n;   /* one past the last */
+    switch (g.prim) {                         /* push_vertex_tail's cases */
+        case 0:
+            if (n == 3) { hot_tri(s[-3], s[-2], s[-1]); g.strip.clear(); }
+            break;
+        case 1:
+            if (n == 4) { hot_tri(s[-4], s[-3], s[-2]); hot_tri(s[-4], s[-2], s[-1]); g.strip.clear(); }
+            break;
+        case 2:
+            if (n >= 3) {
+                if ((n - 3) & 1) hot_tri(s[-2], s[-3], s[-1]);
+                else hot_tri(s[-3], s[-2], s[-1]);
+            }
+            break;
+        case 3:
+            if (n >= 4 && (n % 2) == 0) { hot_tri(s[-4], s[-3], s[-1]); hot_tri(s[-4], s[-1], s[-2]); }
+            break;
+        default: break;
+    }
+}
 void vertex(int16_t x, int16_t y, int16_t z) {
     g.vx = x; g.vy = y; g.vz = z;
     if (g.prim < 0) return;
+    if (g_hot_ok) { vertex_hot(x, y, z); return; }
     /* The raw half of the vertex, for the shape store. With the setting
        absent it is filled with a pair of generations that can never match,
        so the store is unreachable rather than merely unused. */
@@ -2359,7 +2524,32 @@ void vertex(int16_t x, int16_t y, int16_t z) {
         r.ngen = g.nrm_gen;
         r.has_normal = (uint8_t)(g.normal_live ? 1 : 0);
     }
-    push_vertex(project(x, y, z), smooth_level() > 0 ? &r : 0);
+    const GxRaw *rp_ = smooth_level() > 0 ? &r : 0;
+    if (g_gxz_on > 0) {
+        const uint64_t t0 = port_host_tb();
+        uint64_t t1;
+        if (tri_direct()) {
+            g.strip.emplace_back();
+            project_into(g.strip.back(), x, y, z);
+            t1 = port_host_tb();
+            push_vertex_tail(rp_);
+        } else {
+            const GxVertex pv = project(x, y, z);
+            t1 = port_host_tb();
+            push_vertex(pv, rp_);
+        }
+        const int rp = g_ip_replaying ? 1 : 0;
+        g_gxz_t[rp][GXZ_PROJ] += t1 - t0;
+        g_gxz_t[rp][GXZ_PUSH] += port_host_tb() - t1;
+        return;
+    }
+    if (tri_direct()) {   /* TRIDIRECT1: projected straight into the strip, not into a temporary that is then copied there */
+        g.strip.emplace_back();
+        project_into(g.strip.back(), x, y, z);
+        push_vertex_tail(rp_);
+        return;
+    }
+    push_vertex(project(x, y, z), rp_);
 }
 
 // --- command execution ------------------------------------------------------
@@ -2491,7 +2681,93 @@ void mtx_load_log(uint8_t cmd, const uint32_t *p) {
 
 int param_count(uint8_t cmd);   /* defined below; the trap needs it */
 
-void exec(unsigned cmd, const uint32_t *p, int np) {   /* a full-width argument (a byte one was spilled and read back wide on every command: a store-forwarding stall) */
+uint64_t g_gxz_tris;                     /* triangles the replays made */
+/* every 240 replays one line: what a replay and a tick cost in the geometry engine, on average */
+void gx_zones_note_replay(void) {
+    static unsigned n;
+    if (++n < 240) return;
+    const double ms = 1000.0 / (double)port_host_tb_hz();
+    const double ticks = g_gxz_n[0][3] ? (double)g_gxz_n[0][3] : 1.0;
+    static const char *const name[GXZ_N] = {"matrix", "vertex", "other", "loop", "set-up", "end", "normal", "texcoord", "color",
+                                             "(vertex: transform", "(vertex: triangles", "(before each command"};
+    char b[1400];
+    int at = std::snprintf(b, sizeof b, "[gxzones] %u replays, %.0f triangles; ms each:", n, (double)g_gxz_tris / n);
+    for (int k = 0; k < GXZ_N; ++k)
+        at += std::snprintf(b + at, sizeof b - at, " %s %.2f%s", name[k], g_gxz_t[1][k] * ms / n,
+                            g_gxz_n[1][k] ? "" : "");
+    at += std::snprintf(b + at, sizeof b - at, " | counts:");
+    for (int k = 0; k < GXZ_N; ++k)
+        if (g_gxz_n[1][k]) at += std::snprintf(b + at, sizeof b - at, " %s %.0f", name[k], (double)g_gxz_n[1][k] / n);
+    at += std::snprintf(b + at, sizeof b - at, " | %.0f ticks, ms each:", ticks);
+    for (int k = 0; k < GXZ_N; ++k)
+        if (k != GXZ_LOOP && g_gxz_t[0][k]) at += std::snprintf(b + at, sizeof b - at, " %s %.2f", name[k], g_gxz_t[0][k] * ms / ticks);
+    std::fprintf(stderr, "%s\n", b);
+    std::memset(g_gxz_t, 0, sizeof g_gxz_t);
+    std::memset(g_gxz_n, 0, sizeof g_gxz_n);
+    g_gxz_tris = 0;
+    n = 0;
+}
+void exec_body(unsigned cmd, const uint32_t *p, int np);
+/* GXHOT1: the commands a model is made of, each in a small function (the bodies are exec_body's own cases) */
+void exec_pre(unsigned cmd, const uint32_t *p, int np) {
+    if (g_ip_rec) ip_push(IPK_CMD, cmd, np, p);
+    if (!g_ip_replaying) ++g_cmd_n[cmd];
+}
+__attribute__((noinline)) void hot_texcoord(const uint32_t *p) {
+    cv_put(0, static_cast<int16_t>(p[0] & 0xFFFF));
+    cv_put(1, static_cast<int16_t>(p[0] >> 16));
+    const unsigned gen = (g_teximage >> 30) & 3;
+    const CvSlot *cv = g_cv + g_cv_zero;
+    const float ru = (float)(cv[0].d - CV_BIAS) / 16.0f, rv = (float)(cv[1].d - CV_BIAS) / 16.0f;
+    g.raw_u = ru; g.raw_v = rv;
+    if (gen == 1) {
+        g.u = ru * g.tex.m[0] + rv * g.tex.m[4] + (g.tex.m[8] + g.tex.m[12]) * (1.0f / 16.0f);
+        g.v = ru * g.tex.m[1] + rv * g.tex.m[5] + (g.tex.m[9] + g.tex.m[13]) * (1.0f / 16.0f);
+    } else {
+        g.u = ru; g.v = rv;
+    }
+}
+__attribute__((noinline)) void hot_vtx(unsigned cmd, const uint32_t *p) {
+    const uint32_t w = p[0];
+    int x = g.vx, y = g.vy, z = g.vz;
+    const int lo = static_cast<int16_t>(w & 0xFFFF), hi = static_cast<int16_t>(w >> 16);
+    const int a = static_cast<int32_t>(w << 22) >> 22, b = static_cast<int32_t>(w << 12) >> 22, c = static_cast<int32_t>(w << 2) >> 22;
+    switch (cmd) {
+        case 0x23: x = lo; y = hi; z = static_cast<int16_t>(p[1] & 0xFFFF); break;
+        case 0x24: x = static_cast<int16_t>(a << 6); y = static_cast<int16_t>(b << 6); z = static_cast<int16_t>(c << 6); break;
+        case 0x25: x = lo; y = hi; break;
+        case 0x26: x = lo; z = hi; break;
+        case 0x27: y = lo; z = hi; break;
+        default: x = static_cast<int16_t>(x + a); y = static_cast<int16_t>(y + b); z = static_cast<int16_t>(z + c); break;   /* 0x28 */
+    }
+    g.vx = static_cast<int16_t>(x); g.vy = static_cast<int16_t>(y); g.vz = static_cast<int16_t>(z);
+    if (g.prim >= 0) vertex_hot(x, y, z);
+}
+inline void exec_run(unsigned cmd, const uint32_t *p, int np) {
+    if (g_hot_ok) {
+        if (cmd >= 0x23 && cmd <= 0x28) { exec_pre(cmd, p, np); hot_vtx(cmd, p); return; }
+        if (cmd == 0x22) { exec_pre(cmd, p, np); hot_texcoord(p); return; }
+        if (cmd == 0x20) {
+            exec_pre(cmd, p, np);
+            g.color = bgr555_to_argb(static_cast<uint16_t>(p[0] & 0x7FFF));
+            g.normal_live = 0;
+            return;
+        }
+    }
+    exec_body(cmd, p, np);
+}
+void exec(unsigned cmd, const uint32_t *p, int np) {
+    if (g_gxz_on < 0) { const char *e = std::getenv("SM64DS_GX_ZONES"); g_gxz_on = e && std::atoi(e) > 0; }
+    if (!g_gxz_on) { exec_run(cmd, p, np); return; }
+    const uint64_t t0 = port_host_tb();
+    exec_run(cmd, p, np);
+    const int k = (cmd >= 0x10 && cmd <= 0x1C) ? GXZ_MTX : (cmd >= 0x23 && cmd <= 0x28) ? GXZ_VTX : cmd == 0x21 ? GXZ_NORMAL
+                : cmd == 0x22 ? GXZ_TEXC : cmd == 0x20 ? GXZ_COLOR : GXZ_OTHER;
+    g_gxz_t[g_ip_replaying ? 1 : 0][k] += port_host_tb() - t0;
+    ++g_gxz_n[g_ip_replaying ? 1 : 0][k];
+}
+
+void exec_body(unsigned cmd, const uint32_t *p, int np) {   /* a full-width argument (a byte one was spilled and read back wide on every command: a store-forwarding stall) */
     (void)np;
     if (g_ip_rec) ip_push(IPK_CMD, cmd, np, p);
     if (!g_ip_replaying) {
@@ -2797,6 +3073,7 @@ void exec(unsigned cmd, const uint32_t *p, int np) {   /* a full-width argument 
                this line existed. */
             g.strip_raw.clear();
             g.strip_parity = 0;
+            hot_begin();   /* GXHOT1 */
             break;
         case 0x41:                                               // END_VTXS
             g.prim = -1;
@@ -2847,6 +3124,7 @@ void exec(unsigned cmd, const uint32_t *p, int np) {   /* a full-width argument 
                 g.vp_h = (y2 - y1 + 1) * rows / 192;
             }
             ++g.vp_writes;
+            g_hot_ok = 0;   /* GXHOT1: until the next BEGIN_VTXS */
             break;
         }
         default: break;
@@ -4719,7 +4997,13 @@ void gx_parallel_serial(int on) { g_par_serial = on ? 1 : 0; }
 static bool par_cores_ok()
 {
     static int ok = -1;
+#if defined(PORT_PLATFORM_WASM)
+    /* The PS3 build: two threads, and the second one has nothing to do in a scene, where the 3D is the chip's
+       (playtest 2026-12-12: the menus ran at half speed on one). */
+    if (ok < 0) ok = usable_threads() >= 2 ? 1 : 0;
+#else
     if (ok < 0) ok = usable_threads() >= 4 ? 1 : 0;
+#endif
     return ok != 0;
 }
 void gx_parallel_rows(int rows, int min_rows, void (*fn)(void *, int, int), void *ctx, int knob_value)
@@ -8885,6 +9169,27 @@ void ip_rec_seal() {
 
 void ip_push(uint8_t kind, uint8_t cmd, int np, const uint32_t *p) {
     IpRec &r = g_ipr[g_ip_w];
+    if (gx_hot()) {   /* GXHOT1: written into its place, not built aside in bytes and copied in words */
+        const size_t at = r.par.size();
+        r.ev.emplace_back();
+        IpEv &e = r.ev.back();
+        e.kind = kind;
+        e.cmd = cmd;
+        e.np = static_cast<uint8_t>(np);
+        e.mode = static_cast<uint8_t>(g.mode & 3);
+        e.off = static_cast<uint32_t>(at);
+        e.src = g_ip_dma_src;
+        if (np == 1) r.par.push_back(p[0]);
+        else if (np) {
+            if (at + (size_t)np > r.par.capacity()) r.par.reserve(r.par.capacity() < 4096 ? 8192 : r.par.capacity() * 2);
+            r.par.resize(at + (size_t)np);
+            uint32_t *d = r.par.data() + at;
+            for (int k = 0; k < np; ++k) d[k] = p[k];
+        }
+        r.ev_tri.push_back(static_cast<uint32_t>(g.tris.size()));
+        if (!g.grids.empty()) r.gt_bad = 1;
+        return;
+    }
     IpEv e;
     e.kind = kind;
     e.cmd = cmd;
@@ -9377,6 +9682,41 @@ void ip_match(IpRec &C, const IpRec &P, GxInterpStats *st, const IpRec *P2 = nul
     }
 }
 
+/* GXHOT1: the blend of one matrix's words, all of them made doubles at once (see CvSlot). turn: these are matrices that
+   ip_rot_blend may want; 0 = it might (its own test, on the same numbers, says the pair turned past the threshold), ask it. 1 = the
+   words are blended into g_ip_ex. The rounded words are not made: with g_ip_ex_on the matrix commands read g_ip_ex alone. */
+int ip_rot_mode();
+double ip_rot_cos();
+int ip_rot_log();
+void ip_rot_note();
+int ip_blend_words(const uint32_t *a, const uint32_t *b, int n, double t, bool turn) {
+    CvSlot *const A = g_cv, *const B = g_cv + 16;
+    for (int k = 0; k < n; ++k) { cv_put(k, (int32_t)a[k]); cv_put(16 + k, (int32_t)b[k]); }
+    const CvSlot *const ra = A + g_cv_zero, *const rb = B + g_cv_zero;
+    if (turn && ip_rot_mode() && (n == 9 || n == 12 || n == 16)) {
+        if (ip_rot_log()) return 0;
+        const int st = n == 16 ? 4 : 3;
+        const double co = ip_rot_cos();
+        double cmin = 1.0;
+        bool flat = false;
+        for (int r = 0; r < 3; ++r) {
+            const double a0 = (ra[r * st].d - CV_BIAS) * (1.0 / 4096.0), a1 = (ra[r * st + 1].d - CV_BIAS) * (1.0 / 4096.0),
+                         a2 = (ra[r * st + 2].d - CV_BIAS) * (1.0 / 4096.0);
+            const double b0 = (rb[r * st].d - CV_BIAS) * (1.0 / 4096.0), b1 = (rb[r * st + 1].d - CV_BIAS) * (1.0 / 4096.0),
+                         b2 = (rb[r * st + 2].d - CV_BIAS) * (1.0 / 4096.0);
+            const double la = a0 * a0 + a1 * a1 + a2 * a2, lb = b0 * b0 + b1 * b1 + b2 * b2;
+            if (la < 1e-8 || lb < 1e-8) { flat = true; break; }
+            const double c = (a0 * b0 + a1 * b1 + a2 * b2) / std::sqrt(la * lb);
+            if (c < cmin) cmin = c;
+        }
+        if (!flat && !(cmin >= co)) return 0;
+        ip_rot_note();
+    }
+    const double s = 1.0 - t;
+    for (int k = 0; k < n; ++k) g_ip_ex[k] = (ra[k].d - CV_BIAS) * s + (rb[k].d - CV_BIAS) * t;
+    return 1;
+}
+
 int32_t ip_lerp(uint32_t a, uint32_t b, double t) {
     const double v = (double)(int32_t)a * (1.0 - t) + (double)(int32_t)b * t;
     return (int32_t)(v < 0 ? v - 0.5 : v + 0.5);
@@ -9421,6 +9761,7 @@ void ip_set_up(const int32_t *view) {
     g_ip_up_ok = l > 1.0;
     if (g_ip_up_ok) { g_ip_up[0] = x / l; g_ip_up[1] = y / l; g_ip_up[2] = z / l; }
 }
+void ip_rot_note() { ++g_ip_rot_stat.mats; }
 float g_ip_rot_alpha = 0;
 double g_ip_ref[4];   // the turn of the last matrix of this picture that turned 90 degrees or more (the way it went)
 int g_ip_ref_ok = 0;
@@ -9742,6 +10083,7 @@ void gx_interp_invalidate() {
 }
 
 int gx_interp_commit(const int32_t view[12], int snap, GxInterpStats *st) {
+    if (g_gxz_on > 0) ++g_gxz_n[0][GXZ_LOOP];
     if (st) std::memset(st, 0, sizeof *st);
     if (!g_ip_armed) return 0;
     IpRec &r = g_ipr[g_ip_w];
@@ -9982,6 +10324,7 @@ void gx_world_draw(const int32_t view[12]) {
 
 int gx_interp_begin(float alpha) {
     if (g_ip_open || !gx_interp_ready()) return 0;
+    const uint64_t z0 = g_gxz_on > 0 ? port_host_tb() : 0;
     if (alpha < 0) alpha = 0;
     if (alpha > 1) alpha = 1;
     const IpRec &C = g_ipr[g_ip_c];
@@ -10047,7 +10390,12 @@ int gx_interp_begin(float alpha) {
     if (smooth_cracks_on()) smooth_crack_picture();
     uint32_t tmp[32];
     int last_group = -1;
+    g_hot_ok = 0;
+    const int hot = gx_hot();   /* GXHOT1 */
+    static const int pdraw = std::getenv("SM64DS_PART_DRAW") ? 1 : 0;
+    const uint64_t z1 = g_gxz_on > 0 ? port_host_tb() : 0;
     for (uint32_t i = 0; i < C.sealed; ++i) {
+        const uint64_t zpre = g_gxz_on > 0 ? port_host_tb() : 0;
         const IpEv &e = C.ev[i];
         const int gi = C.ev_group[i];
         if (gi != last_group) {
@@ -10059,6 +10407,11 @@ int gx_interp_begin(float alpha) {
         case IPK_CMD: {
             if (e.cmd == 0x50 || e.cmd == 0x2A || e.cmd == 0x2B) break;
             const uint32_t *pp = e.np ? &C.par[e.off] : nullptr;
+            if (hot && !ip_is_mtx(e.cmd)) {   /* GXHOT1: nothing to blend */
+                if (g_gxz_on > 0) g_gxz_t[1][GXZ_PRE] += port_host_tb() - zpre;
+                exec(e.cmd, pp, e.np);
+                break;
+            }
             int ex_on = 0;
             uint32_t tex_adj[32];
             bool tex_wrapped = false;
@@ -10112,7 +10465,10 @@ int gx_interp_begin(float alpha) {
                     const int n = e.np < pe.np ? e.np : pe.np;
                     /* TEXTBOX2: a step across a texture wrap blends to the matrix with the wrap taken out (tick N's own at alpha 1) */
                     if (e.mode == MTX_TEX && tex_wrapped && alpha < 1.0f) pp = tex_adj;
-                    if (e.np == pe.np && e.mode != MTX_TEX && e.mode != MTX_PROJ && e.cmd != 0x1B && e.cmd != 0x1C &&
+                    if (hot && e.np == pe.np && e.np <= 16 &&
+                        ip_blend_words(&P.par[pe.off], pp, e.np, alpha, e.mode != MTX_TEX && e.mode != MTX_PROJ && e.cmd != 0x1B && e.cmd != 0x1C)) {
+                        /* GXHOT1: done, in g_ip_ex */
+                    } else if (e.np == pe.np && e.mode != MTX_TEX && e.mode != MTX_PROJ && e.cmd != 0x1B && e.cmd != 0x1C &&
                         ip_rot_blend(&P.par[pe.off], pp, e.np, alpha, tmp, g_ip_ex, true)) {
                         /* INTERPTURN1: a turn past the threshold blends as a turn */
                     } else
@@ -10139,7 +10495,6 @@ int gx_interp_begin(float alpha) {
                 }
             }
             {
-                static const int pdraw = std::getenv("SM64DS_PART_DRAW") ? 1 : 0;
                 if (pdraw && gi >= 0 && C.groups[gi].part && e.np == 12 && e.cmd == 0x19) {
                     const double a_ = (int32_t)pp[0] / 4096.0, b_ = (int32_t)pp[1] / 4096.0;
                     std::fprintf(stderr, "[pdraw] tick %d pic %d alpha %.3f ps %.5f x %.4f y %.4f z %.4f sp %d match %d el %08x\n", g_ip_tick_no, pic, (double)alpha, std::sqrt(a_ * a_ + b_ * b_),
@@ -10148,6 +10503,7 @@ int gx_interp_begin(float alpha) {
                 }
             }
             g_ip_ex_on = ex_on;
+            if (g_gxz_on > 0) g_gxz_t[1][GXZ_PRE] += port_host_tb() - zpre;
             exec(e.cmd, pp, e.np);
             g_ip_ex_on = 0;
             break;
@@ -10213,10 +10569,18 @@ int gx_interp_begin(float alpha) {
     }
     if (last_group >= 0) g_ip_group_tri1[last_group] = (uint32_t)g.tris.size() + g.grid_subtris;
     g_ip_replaying = 0;
+    const uint64_t z2 = g_gxz_on > 0 ? port_host_tb() : 0;
     if (g_world_n) {
         int32_t v[12];
         ip_view_blend(alpha, v);
         world_emit(v, alpha);
+    }
+    if (g_gxz_on > 0) {
+        g_gxz_t[1][GXZ_SETUP] += z1 - z0;
+        g_gxz_t[1][GXZ_LOOP] += z2 - z1;
+        g_gxz_t[1][GXZ_END] += port_host_tb() - z2;
+        g_gxz_tris += g.tris.size() + g.grid_subtris;
+        gx_zones_note_replay();
     }
     return 1;
 }
@@ -10231,6 +10595,7 @@ void gx_interp_end() {
                      rs.hist[4], rs.hist[5], rs.hist[6], rs.hist[7]);
     }
     IpSaved &s = g_ip_saved;
+    g_hot_ok = 0;   /* GXHOT1 */
     g_ip_tris = std::move(g.tris);
     g_ip_grids = std::move(g.grids);
     g_ip_grid_pts = std::move(g.grid_pts);

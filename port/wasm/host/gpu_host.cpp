@@ -6,7 +6,9 @@
  * built twice; this file only says where things are. What the host can't do it refuses, and
  * gx_render draws that frame itself. */
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include "hal/gpu_raster.h"
@@ -15,6 +17,7 @@
 #include "port_host.h"
 
 extern "C" int port_wasm_present_card(const PortGpuCard *c);   /* win32_shim.cpp */
+extern "C" int port_wasm_present_held(const PortGpuShow *s);   /* win32_shim.cpp */
 
 namespace {
 
@@ -196,4 +199,106 @@ extern "C" int port_gpu_present_card_frame(void *, const void *fb, int stride, i
     c.fade = g_card.e256;
     c.white = g_card.white;
     return port_wasm_present_card(&c);
+}
+
+/* ---- SMOOTHMOTION ON THE CHIP (port_host.h, gpu_compose / gpu_show; 2026-12-20) -----------------------------------------------
+   hal/gpu_raster.h's held pictures (runs CARDSM1 and GPUINTERP1 of the PC's card): a level's tick held on the chip is composed into
+   held target 1 as soon as its 2D is done (port_tests walk_window ip_retire_tick), each picture between two ticks into target 2 with
+   the same tick's overlay, and a picture is shown from its target. A view is the slot number. What the chip here does not do (the
+   HUD's glide, a dialogue box's line scroll or its opening, a brightness mask) is refused, and the module does that picture on the
+   processor as before. */
+namespace {
+struct Held {
+    int ok[3];                          /* the target holds this tick's / this picture's composite */
+    int tick_e256, tick_white;          /* the tick's own fade, for the pictures between (port_gpu_card_inter_fade_off) */
+    int inter_on, inter_e256, inter_white;
+    int refuse_cut, refuse_glide, refuse_scroll;
+};
+Held g_held;
+
+void *held_compose(const unsigned int *overlay, int stride_px, int slot, int e256, int white)
+{
+    if (!g_kept || !overlay) return nullptr;
+    PortGpuCompose c;
+    std::memset(&c, 0, sizeof c);
+    c.fb = (const uint32_t *)overlay;
+    c.stride = stride_px;
+    c.w = g_kept_w;
+    c.h = g_kept_h;
+    c.fade = e256;
+    c.white = white;
+    c.slot = slot;
+    if (!port_host_gpu_compose(&c)) return nullptr;
+    g_held.ok[slot] = 1;
+    return (void *)(uintptr_t)slot;
+}
+}  // namespace
+
+extern "C" void *port_gpu_card_compose(const unsigned int *overlay, int stride_px)
+{
+    g_held.ok[1] = g_held.ok[2] = 0;
+    if (!card_ok() || g_card.mask) return nullptr;    /* the brightness mask is the processor's work */
+    g_held.tick_e256 = g_card.e256;
+    g_held.tick_white = g_card.white;
+    return held_compose(overlay, stride_px, 1, g_card.e256, g_card.white);
+}
+
+extern "C" void *port_gpu_card_retained_view(int slot)
+{
+    return (slot == 1 || slot == 2) && g_held.ok[slot] ? (void *)(uintptr_t)slot : nullptr;
+}
+
+extern "C" void *port_gpu_card_compose_inter(const unsigned int *overlay, int stride_px)
+{
+    g_held.ok[2] = 0;
+    if (!card_ok() || !g_held.ok[1] || g_held.refuse_cut || g_held.refuse_glide || g_held.refuse_scroll) return nullptr;
+    const int e = g_held.inter_on ? g_held.inter_e256 : g_held.tick_e256;
+    const int w = g_held.inter_on ? g_held.inter_white : g_held.tick_white;
+    return held_compose(overlay, stride_px, 2, e, w);
+}
+
+extern "C" void port_gpu_card_inter_fade(int evy, int white)
+{
+    g_held.inter_on = 1;
+    g_held.inter_e256 = (evy < 0 ? 0 : (evy > 16 ? 16 : evy)) * 256;
+    g_held.inter_white = white ? 1 : 0;
+}
+extern "C" void port_gpu_card_inter_fade256(int e256, int white)
+{
+    g_held.inter_on = 1;
+    g_held.inter_e256 = e256 < 0 ? 0 : (e256 > 4096 ? 4096 : e256);
+    g_held.inter_white = white ? 1 : 0;
+}
+extern "C" void port_gpu_card_inter_fade_off(void) { g_held.inter_on = 0; }
+extern "C" void port_gpu_card_inter_cut(const int outer[4], const int inner[4]) { g_held.refuse_cut = outer && inner ? 1 : 0; }
+extern "C" void port_gpu_card_inter_cut_closing(int) {}
+extern "C" void port_gpu_card_inter_glide(int n, const int *, const int *, const int *, const int *, const int *) { g_held.refuse_glide = n > 0; }
+extern "C" void port_gpu_card_inter_tick(unsigned) {}
+extern "C" void port_gpu_card_inter_scroll(const int rect[4], int d) { g_held.refuse_scroll = rect && d > 0 ? 1 : 0; }
+
+/* a held picture shown: 1 when it went up, 0 when it could not (the caller reads it back and presents it as usual) */
+extern "C" int port_gpu_present_retained_frame(void *, const void *view, int src_w, int src_h, int dst_x, int dst_y, int dst_w,
+                                               int dst_h, int, int, double, int)
+{
+    const int slot = (int)(uintptr_t)view;
+    if ((slot != 1 && slot != 2) || !g_held.ok[slot]) return 0;
+    PortGpuShow sh;
+    std::memset(&sh, 0, sizeof sh);
+    sh.slot = slot;
+    sh.w = src_w;
+    sh.h = src_h;
+    sh.dst[0] = dst_x; sh.dst[1] = dst_y; sh.dst[2] = dst_w; sh.dst[3] = dst_h;
+    return port_wasm_present_held(&sh);
+}
+
+/* whether a level's tick may stay on the chip with SmoothMotion on (walk_window). Only the PS3's host keeps pictures on its chip
+   (card_ok), and it has gpu_compose / gpu_show. SM64DS_HELD=0 turns it off: the processor's way, as before, to compare. */
+extern "C" int port_gpu_held_ok(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("SM64DS_HELD");
+        on = (e && e[0] == '0') ? 0 : 1;
+    }
+    return on && card_ok();
 }

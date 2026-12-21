@@ -779,6 +779,8 @@ int stick_dead_to_pct(int raw)
    and the launcher ship on their own schedules. */
 int g_gap_on;                        /* default 1 */
 int g_show_fps;                      /* ShowFps, default 0 */
+int g_show_core_meter;               /* ShowCoreMeter, default 0 */
+int g_screen_margin;                 /* ScreenMargin, percent per edge, default 0 */
 /* 0 solid, 1 ambient, 2 custom -- the ntr::GAP_FILL_* numbering, which is what
    hal/screen_gap.cpp hands straight to ntr::stack_layout. That function
    re-validates it and reads anything it does not know as ambient, so the two
@@ -1563,6 +1565,9 @@ void load_once(void)
            the one it set. */
         g_gap_on = json_bool(text, "MinigameGap", 1);
         g_show_fps = json_bool(text, "ShowFps", 0);
+        g_show_core_meter = json_bool(text, "ShowCoreMeter", 0);
+        g_screen_margin = json_int(text, "ScreenMargin", 0);
+        if (g_screen_margin < 0 || g_screen_margin > 10) g_screen_margin = 0;
         g_gap_peek = json_bool(text, "GapPeek", 0);
         g_keep_lives = json_bool(text, "KeepLives", 0);
         g_skip_opening = json_bool(text, "SkipOpening", 0);
@@ -3055,12 +3060,42 @@ extern "C" int host_setting_show_fps(void)
     return g_show_fps;
 }
 
+extern "C" int host_setting_screen_margin(void)
+{
+    load_once();
+    return g_screen_margin;
+}
+
+extern "C" int host_setting_set_screen_margin(int pct)
+{
+    load_once();
+    if (pct < 0 || pct > 10) return 0;
+    if (g_screen_margin != pct) { g_screen_margin = pct; ++g_setgen; }
+    queue_int("ScreenMargin", pct);
+    return 1;
+}
+
 extern "C" int host_setting_set_show_fps(int on)
 {
     load_once();
     on = on ? 1 : 0;
     if (g_show_fps != on) { g_show_fps = on; ++g_setgen; }
     queue_bool("ShowFps", on);
+    return 1;
+}
+
+extern "C" int host_setting_show_core_meter(void)
+{
+    load_once();
+    return g_show_core_meter;
+}
+
+extern "C" int host_setting_set_show_core_meter(int on)
+{
+    load_once();
+    on = on ? 1 : 0;
+    if (g_show_core_meter != on) { g_show_core_meter = on; ++g_setgen; }
+    queue_bool("ShowCoreMeter", on);
     return 1;
 }
 

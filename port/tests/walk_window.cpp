@@ -725,6 +725,11 @@ extern unsigned char gNumPlayers;   /* controller count */
    the int-store-over-bytes shape that zeroed gNumPlayers (d41eed77b25). The
    host storage (hal/auto_bss.cpp) is oversized; the declaration is the ROM's. */
 extern unsigned char data_0209f350[];
+#ifdef __wasm__
+/* SM64DS_TRACE_PLAYERS (below, beside the [st] recorder): the players a cutscene spawned, found by their unique ids */
+extern unsigned gKuppaScriptPlayerIDs[4];
+extern "C" void *_ZN8dActor_c10FindWithIDEj(unsigned id);
+#endif
 extern int data_020a1164[];    /* camera per-player block; +0 = angle
                                   (GetAngleToCamera reads it) */
 extern int data_0209caa0[];
@@ -1342,6 +1347,7 @@ int hal_sub_screen_relatch(int on);
 int hal_window_focused(void);
 void hal_sub_screen_frame_begin(void);
 void hal_sub_screen_present(unsigned int *dst, int w, int h);
+extern "C" void hal_sub_screen_early_arm(int w, int h);   /* hal/sub_screen.cpp, THE BOTTOM SCREEN STARTED EARLY */
 void hal_sub_screen_probe(void);
 /* the one-screen menu compose layer's pad step (run menu1, hal/sub_screen.cpp): the live recipe's driver on the
    pressed word, in both spellings the ROM reads; inert with no recipe live */
@@ -6479,6 +6485,7 @@ static void port_handoff_show(void);    /* JOINWIN1 */
    It is drawn at the foot of present_body, the one door every picture leaves by, so every loop, layout and in-between picture has it; what
    was under it is put back right after, so nothing that reads the framebuffer later ever sees it. */
 static unsigned long long g_pic_new_n;
+static int g_fps_slow;                     /* fps_text's verdict: the game runs below its full speed */
 static std::vector<uint32_t> g_fps_under;
 static int g_fps_box[4];                   /* x0, y0, x1, y1 of what g_fps_under holds */
 static void fps_toggle(void)
@@ -6507,38 +6514,204 @@ static void fps_text(char *buf, size_t cap)
         slow_for = speed > 0.0 && speed < 0.95 ? slow_for + 1 : 0;      /* one slow half second is a load, not a speed */
         t0 = now; p0 = g_pic_new_n; f0 = port_rom_frame();
     }
+    g_fps_slow = fps >= 0.0 && slow_for > 1;
     if (fps < 0.0) snprintf(buf, cap, "-- fps");
     else if (slow_for > 1) snprintf(buf, cap, "%.0f fps, speed %.0f%%", fps, speed * 100.0);
     else snprintf(buf, cap, "%.0f fps", fps);
 }
-static void fps_draw(uint32_t *px, int stride, int w, int h)
+/* THE CORE METER (ShowCoreMeter; the DISPLAY tab's "Core meter" row): under the counter, how busy each of the host's processors
+   is, as the host measures it (port_core_meter; the PS3's meter.c: the PPU's threads, its SPUs and the RSX). A host that does not
+   measure answers 0 and the meter stays away. Read twice a second like the counter, and drawn even with the counter off. */
+#if defined(PORT_PLATFORM_WASM)
+extern "C" PORT_HOST_IMPORT(core_meter) unsigned port_core_meter(uint32_t *tenths, unsigned n);
+/* The television's mode as the host set it up, width << 16 | height; 0 where there is no television (a window). */
+extern "C" PORT_HOST_IMPORT(screen_size) unsigned port_screen_size(void);
+extern "C" int port_gpu_held_ok(void);   /* wasm/host/gpu_host.cpp: SmoothMotion's pictures held on the host's chip */
+#endif
+enum { METER_MAIN, METER_RASTER, METER_SOUND, METER_SPU0, METER_SPUS = 5, METER_RSX = METER_SPU0 + METER_SPUS, METER_N };
+static int meter_text(char *l1, char *l2, size_t cap, int *hot1, int *hot2)
+{
+    *l1 = *l2 = 0;
+    *hot1 = *hot2 = 0;
+#if defined(PORT_PLATFORM_WASM)
+    static LARGE_INTEGER qpf, t0;
+    static uint32_t v[METER_N];
+    static int have = -1;                  /* -1 not asked yet, 0 no numbers (yet), 1 numbers */
+    LARGE_INTEGER now;
+    if (!qpf.QuadPart) QueryPerformanceFrequency(&qpf);
+    QueryPerformanceCounter(&now);
+    const double dt = t0.QuadPart ? (now.QuadPart - t0.QuadPart) / (double)qpf.QuadPart : -1.0;
+    if (dt < 0.0 || dt > 2.0) {            /* the first picture, or the first after a pause: a new window, nothing to show yet */
+        uint32_t skip[METER_N];
+        port_core_meter(skip, METER_N);
+        t0 = now;
+        if (have > 0) have = 0;
+    } else if (dt >= 0.5) {
+        have = port_core_meter(v, METER_N) == METER_N ? 1 : 0;
+        t0 = now;
+    }
+    if (have <= 0) return 0;              /* the first half second, or a host that does not measure */
+    auto pc = [](uint32_t t) { return (int)((t + 5) / 10); };
+    const int ppu = pc((v[METER_MAIN] + v[METER_RASTER] + v[METER_SOUND]) / 2);   /* the PPU has two hardware threads */
+    snprintf(l1, cap, "PPU %d%%  juego %d%%  ayuda %d%%  sonido %d%%", ppu, pc(v[METER_MAIN]), pc(v[METER_RASTER]),
+             pc(v[METER_SOUND]));
+    *hot1 = v[METER_MAIN] >= 900 || v[METER_RASTER] >= 900 || v[METER_SOUND] >= 900;
+    int n = snprintf(l2, cap, "SPU");
+    for (int i = 0; i < METER_SPUS && n > 0 && (size_t)n < cap; ++i) {
+        const uint32_t t = v[METER_SPU0 + i];
+        n += snprintf(l2 + n, cap - n, t == 0xFFFFFFFFu ? " --" : " %d", pc(t));
+        if (t != 0xFFFFFFFFu && t >= 900) *hot2 = 1;
+    }
+    if (n > 0 && (size_t)n < cap) n += snprintf(l2 + n, cap - n, "%%");
+    if (n > 0 && (size_t)n < cap) {
+        const uint32_t r = v[METER_RSX];
+        if (r == 0xFFFFFFFFu) snprintf(l2 + n, cap - n, "  RSX --");
+        else snprintf(l2 + n, cap - n, "  RSX %d%%", pc(r));
+        if (r != 0xFFFFFFFFu && r >= 900) *hot2 = 1;
+    }
+    return 2;
+#else
+    (void)cap;
+    return 0;
+#endif
+}
+
+/* THE COUNTER'S PICTURE, made again only when its text, size or colour changes (twice a second at most), so a picture pays one copy
+   and not a text draw. The text is white, or orange while the game runs below its full speed (or a processor of the meter is 90%
+   busy or more), inside a black contour about a twelfth of an em thick: it reads over sky, snow and dark rooms alike, and on a
+   television. Pixels are 0xAARRGGBB, AA the opacity, the colour already the text over its contour. Lines go one under the other,
+   each with its own size and colour. (2026-12-12: the plain white text with a drop shadow was hard to read on the real PS3.) */
+static std::vector<uint32_t> g_fps_img;
+static int g_fps_img_w, g_fps_img_h;
+static char g_fps_img_key[512];
+static void fps_make(const char *const *lines, const float *ems, const uint32_t *rgbs, int nl)
+{
+    char key[512];
+    int kn = 0;
+    for (int i = 0; i < nl && kn >= 0 && kn < (int)sizeof key; ++i)
+        kn += snprintf(key + kn, sizeof key - kn, "%s|%d|%06x|", lines[i], (int)(ems[i] + 0.5f), (unsigned)rgbs[i]);
+    if (!g_fps_img.empty() && !strcmp(key, g_fps_img_key)) return;
+    snprintf(g_fps_img_key, sizeof g_fps_img_key, "%s", key);
+    float emax = 0.0f;
+    for (int i = 0; i < nl; ++i) emax = ems[i] > emax ? ems[i] : emax;
+    const int r = (int)(emax / 12.0f + 0.5f) < 2 ? 2 : (int)(emax / 12.0f + 0.5f);
+    int W = 0, H = 2 * r + 2;
+    for (int i = 0; i < nl; ++i) {
+        const int w = (int)ceilf(ui_text_width(lines[i], ems[i])) + 2 * r + 2;
+        W = w > W ? w : W;
+        H += (int)ceilf(ems[i] * 0.85f) + (int)ceilf(ems[i] * 0.3f);
+    }
+    std::vector<uint32_t> cov((size_t)W * H, 0u);                       /* white text on black: the low byte is the coverage */
+    std::vector<uint8_t> line_of((size_t)H, 0);                         /* which line a row belongs to, for its colour */
+    const UiSurface ts = { cov.data(), W, W, H };
+    int y = r + 1;
+    for (int i = 0; i < nl; ++i) {
+        const int asc = (int)ceilf(ems[i] * 0.85f), desc = (int)ceilf(ems[i] * 0.3f);
+        ui_text_draw(&ts, (float)(r + 1), (float)(y + asc), lines[i], ems[i], 0xffffff, 255, nullptr);
+        for (int yy = y; yy < H; ++yy) line_of[(size_t)yy] = (uint8_t)i;   /* down to the foot: a later line takes its own rows */
+        y += asc + desc;
+    }
+    g_fps_img.assign((size_t)W * H, 0u);
+    g_fps_img_w = W;
+    g_fps_img_h = H;
+    for (int y = 0; y < H; ++y) {
+        const uint32_t rgb = rgbs[line_of[(size_t)y]];
+        const int R = (rgb >> 16) & 255, G = (rgb >> 8) & 255, B = rgb & 255;
+        for (int x = 0; x < W; ++x) {
+            const int t = (int)(cov[(size_t)y * W + x] & 255);
+            int o = t;                                                   /* the contour: the text's coverage spread over a disc */
+            for (int dy = -r; dy <= r && o < 255; ++dy) {
+                const int yy = y + dy;
+                if (yy < 0 || yy >= H) continue;
+                for (int dx = -r; dx <= r; ++dx) {
+                    const int xx = x + dx;
+                    if (xx < 0 || xx >= W || dx * dx + dy * dy > r * r + r) continue;
+                    const int v = (int)(cov[(size_t)yy * W + xx] & 255);
+                    if (v > o) o = v;
+                }
+            }
+            if (!o) continue;
+            g_fps_img[(size_t)y * W + x] = ((uint32_t)o << 24) | ((uint32_t)(R * t / 255) << 16) | ((uint32_t)(G * t / 255) << 8) |
+                                           (uint32_t)(B * t / 255);
+        }
+    }
+}
+/* overlay: px is the 2D picture the graphics chip lays over the 3D it holds (gx_card_overlay_active). There a pixel whose top byte is
+   0xFF shows its own colour and any other shows what is under it, which the processor cannot see; so the counter blends only over
+   0xFF pixels and elsewhere puts down the pixels at least half covered, opaque. On the processor's picture it blends everywhere. */
+static void fps_draw(uint32_t *px, int stride, int w, int h, int overlay = 0)
 {
     g_fps_box[2] = g_fps_box[0] = 0;
-    if (!host_setting_show_fps()) return;
-    char s[48];
-    fps_text(s, sizeof s);
+#if defined(PORT_PLATFORM_WASM)
+    const int meter = host_setting_show_core_meter();
+#else
+    const int meter = 0;
+#endif
+    if (!host_setting_show_fps() && !meter) return;
     const int screen = w * 3 / 4 < h ? w * 3 / 4 : h;                   /* one screen's height, in the stacked picture too */
-    const float em = screen / 22.0f < 12.0f ? 12.0f : screen / 22.0f;
-    const int pad = (int)(em * 0.35f) + 1, shade = (int)(em / 14.0f) + 1;
-    int x1 = (int)ui_text_width(s, em) + 3 * pad + shade, y0 = h - (int)(em * 1.25f) - 2 * pad;
-    if (x1 > w) x1 = w;
-    if (y0 < 0) y0 = 0;
-    const int box[4] = { 0, y0, x1, h };
-    g_fps_under.resize((size_t)x1 * (size_t)(h - y0));
-    for (int y = y0; y < h; ++y)
-        memcpy(&g_fps_under[(size_t)(y - y0) * x1], px + (size_t)y * stride, (size_t)x1 * 4);
+    const float em = screen / 18.0f < 14.0f ? 14.0f : screen / 18.0f;
+    const float em_m = em * 0.75f < 11.0f ? 11.0f : em * 0.75f;        /* the meter's lines are longer: smaller */
+    char s[48], r[64], m1[96], m2[96];
+    const char *lines[4];
+    float ems[4];
+    uint32_t rgbs[4];
+    int nl = 0, hot1 = 0, hot2 = 0;
+    if (host_setting_show_fps()) {
+        fps_text(s, sizeof s);
+        lines[nl] = s; ems[nl] = em; rgbs[nl++] = g_fps_slow ? 0xffa030u : 0xffffffu;
+        /* the resolution: the 3D picture's size (RenderScale), and the television's mode where the host has one */
+#if defined(PORT_PLATFORM_WASM)
+        const unsigned tv = port_screen_size();
+#else
+        const unsigned tv = 0;
+#endif
+        if (tv) snprintf(r, sizeof r, "imagen 3D %dx%d   pantalla %ux%u", ntr::active_w, ntr::active_h, tv >> 16, tv & 0xFFFFu);
+        else snprintf(r, sizeof r, "imagen 3D %dx%d", ntr::active_w, ntr::active_h);
+        lines[nl] = r; ems[nl] = em_m; rgbs[nl++] = 0xffffffu;
+    }
+    if (meter) {
+        const int k = meter_text(m1, m2, sizeof m1, &hot1, &hot2);
+        if (k >= 1) { lines[nl] = m1; ems[nl] = em_m; rgbs[nl++] = hot1 ? 0xffa030u : 0xffffffu; }
+        if (k >= 2) { lines[nl] = m2; ems[nl] = em_m; rgbs[nl++] = hot2 ? 0xffa030u : 0xffffffu; }
+    }
+    if (!nl) return;
+    fps_make(lines, ems, rgbs, nl);
+    const int inset = (int)(em * 0.5f);
+    const int x0 = inset, x1 = x0 + g_fps_img_w < w ? x0 + g_fps_img_w : w;
+    const int y1 = h - inset > 0 ? h - inset : h, y0 = y1 - g_fps_img_h > 0 ? y1 - g_fps_img_h : 0;
+    if (x1 <= x0 || y1 <= y0) return;
+    const int bw = x1 - x0;
+    const int box[4] = { x0, y0, x1, y1 };
+    g_fps_under.resize((size_t)bw * (size_t)(y1 - y0));
+    for (int y = y0; y < y1; ++y)
+        memcpy(&g_fps_under[(size_t)(y - y0) * bw], px + (size_t)y * stride + x0, (size_t)bw * 4);
     memcpy(g_fps_box, box, sizeof box);
-    const UiSurface dst = { px, stride, w, h };
-    const float base = h - pad - em * 0.3f;
-    ui_text_draw(&dst, (float)(2 * pad + shade), base + shade, s, em, 0x000000, 200, box);
-    ui_text_draw(&dst, (float)(2 * pad), base, s, em, 0xffffff, 255, box);
+    for (int y = y0; y < y1; ++y) {
+        const uint32_t *src = &g_fps_img[(size_t)(y - y0 + (g_fps_img_h - (y1 - y0))) * g_fps_img_w];
+        uint32_t *row = px + (size_t)y * stride;
+        for (int x = x0; x < x1; ++x) {
+            const uint32_t c = src[x - x0];
+            const int a = (int)(c >> 24);
+            if (!a) continue;
+            const uint32_t d = row[x];
+            if (overlay && (d >> 24) != 0xFFu) {
+                if (a >= 128) row[x] = 0xFF000000u | (c & 0x00FFFFFFu);
+                continue;
+            }
+            const int dr = (d >> 16) & 255, dg = (d >> 8) & 255, db = d & 255;
+            const int cr = (c >> 16) & 255, cg = (c >> 8) & 255, cb = c & 255;
+            row[x] = 0xFF000000u | (uint32_t)((dr + (cr - dr) * a / 255) << 16) | (uint32_t)((dg + (cg - dg) * a / 255) << 8) |
+                     (uint32_t)(db + (cb - db) * a / 255);
+        }
+    }
 }
 static void fps_undraw(uint32_t *px, int stride)
 {
-    const int x1 = g_fps_box[2], y0 = g_fps_box[1];
+    const int x0 = g_fps_box[0], x1 = g_fps_box[2], y0 = g_fps_box[1];
     if (!x1) return;
+    const int bw = x1 - x0;
     for (int y = y0; y < g_fps_box[3]; ++y)
-        memcpy(px + (size_t)y * stride, &g_fps_under[(size_t)(y - y0) * x1], (size_t)x1 * 4);
+        memcpy(px + (size_t)y * stride + x0, &g_fps_under[(size_t)(y - y0) * bw], (size_t)bw * 4);
     g_fps_box[2] = 0;
 }
 
@@ -6664,12 +6837,21 @@ static void present_body(void)
             int cdw, cdh, cdx, cdy;
             hal_present_fit(cw, ch, ntr::active_w, ntr::active_h, &cdx, &cdy,
                             &cdw, &cdh);
-            if (port_gpu_present_card_frame(
+            /* the fps counter goes into the 2D the card lays over its 3D, and
+               comes out again before anything else reads it (2026-12-12: on
+               the PS3 the counter showed only in menus and message boxes,
+               the pictures that take the processor's path below) */
+            uint32_t *ov = const_cast<uint32_t *>(&g_present_fb->px[0][0]);
+            fps_draw(ov, g_present_bi->bmiHeader.biWidth, ntr::active_w,
+                     ntr::active_h, 1);
+            const int shown = port_gpu_present_card_frame(
                     g_present_hwnd, &g_present_fb->px[0][0],
                     g_present_bi->bmiHeader.biWidth, ntr::active_w,
                     ntr::active_h, cdx, cdy, cdw, cdh, cw, ch,
                     PORT_VBLANK_MS * port_frame_divider(),
-                    port_frame_rate_target())) {
+                    port_frame_rate_target());
+            fps_undraw(ov, g_present_bi->bmiHeader.biWidth);
+            if (shown) {
                 hal_present_set_rect(cdx, cdy, cdw, cdh, ntr::active_w,
                                      ntr::active_h);
                 return;
@@ -7032,7 +7214,16 @@ static void ip_retire_tick(ntr::Framebuffer &fb)
         ntr::gx_card_settle_because("the display capture may read it (SmoothMotion)");
         return;
     }
-    if (port_gpu_card_compose(&fb.px[0][0], ntr::SCREEN_W))
+#if defined(PORT_PLATFORM_WASM)
+    /* the held picture is shown as it is (no present composes it again): the fps counter goes into its 2D now, and out again
+       before the snapshots */
+    fps_draw(&fb.px[0][0], ntr::SCREEN_W, ntr::active_w, ntr::active_h, 1);
+    void *const composed = port_gpu_card_compose(&fb.px[0][0], ntr::SCREEN_W);
+    fps_undraw(&fb.px[0][0], ntr::SCREEN_W);
+#else
+    void *const composed = port_gpu_card_compose(&fb.px[0][0], ntr::SCREEN_W);
+#endif
+    if (composed)
         ntr::gx_card_retire(&fb);
     else
         ntr::gx_card_settle_because("the tick could not be composited on the card");
@@ -7390,7 +7581,13 @@ static int ip_build_b(IpPend *P)
            scroll reads a copy of it): a picture with both is still refused and glided by the processor, as before */
         const int ts_on_card = ts_D > 0 && ts_card && !cg_n;
         if (ts_on_card) port_gpu_card_inter_scroll(ts_rect, ts_D);
+#if defined(PORT_PLATFORM_WASM)
+        fps_draw(const_cast<uint32_t *>(&g_ip_level_fb->px[0][0]), ntr::SCREEN_W, ntr::active_w, ntr::active_h, 1);   /* as ip_retire_tick; out again below */
+#endif
         const int card_done = !(tw && tw_card == 2) && !(ts_D && !ts_on_card) && !(g_ip_tag_for && g_ip_tag_for == g_ip_serial) && port_gpu_card_compose_inter(&g_ip_level_fb->px[0][0], ntr::SCREEN_W) != 0;
+#if defined(PORT_PLATFORM_WASM)
+        fps_undraw(const_cast<uint32_t *>(&g_ip_level_fb->px[0][0]), ntr::SCREEN_W);
+#endif
         port_gpu_card_inter_glide(0, 0, 0, 0, 0, 0);
         port_gpu_card_inter_scroll(0, 0);
         if (card_done && ts_D > 0) { ++g_ip_tscroll_pics; ++g_ip_tscroll_card; }
@@ -13527,9 +13724,14 @@ extern "C" void port_frame_ctrl_publish(void)
                what rung 1's position check is for. */
             {
                 const char *q = (const char *)data_0209f498;
-                int np = (int)gNumPlayers;
-                if (np < 1) np = 1;
-                for (int pi = 0; pi < np; ++pi) {
+                /* ALL FOUR RECORDS, not the live players only (playtest 2026-12-12, the intro punch). The script's
+                   characters are records 1..3, and in a cutscene CheckInput zeroes all four in the struct; the
+                   head-of-frame prime had filled the separate objects with last frame's struct, so a walk or press
+                   the script no longer gives stayed in them for one more frame. The script's walk and press write
+                   both spellings now (port/decomp_patches/.../d_a_ply_methods.cpp.patch), so the struct holds the
+                   DS's value of every field here. Outside a cutscene CheckInput does not touch records past
+                   gNumPlayers, the prime already copied them, and this copy changes nothing. */
+                for (int pi = 0; pi < 4; ++pi) {
                     const char *r = q + pi * 0x18;
                     const int o = pi * 0x18;
                     /* THE BUTTONS, and leaving them out was the second input
@@ -19101,6 +19303,38 @@ int main(void)
                         *(int *)(c + 0x60) / 4096.0f,
                         *(int *)(c + 0x64) / 4096.0f,
                         *(short *)((char *)data_020a1164 + 0));
+#ifdef __wasm__
+            /* SM64DS_TRACE_PLAYERS=FROM-TO (2026-12-12, the opening's punch that misses Luigi): on every step in that range, each
+               player a cutscene spawned (gKuppaScriptPlayerIDs, by character: 0 Mario, 1 Luigi, 2 Wario, 3 Yoshi), with its state,
+               position, speed, vertical speed and facing. Off without the variable. */
+            {
+                static int tp_on = -1, tp_a, tp_b;
+                if (tp_on < 0) {
+                    const char *e = getenv("SM64DS_TRACE_PLAYERS");
+                    tp_on = e && sscanf(e, "%d-%d", &tp_a, &tp_b) == 2 ? 1 : 0;
+                }
+                if (tp_on && rec_f >= tp_a && rec_f <= tp_b)
+                    for (int ch = 0; ch < 4; ++ch) {
+                        const unsigned id = gKuppaScriptPlayerIDs[ch];
+                        const char *p = id ? (const char *)_ZN8dActor_c10FindWithIDEj(id) : nullptr;
+                        if (!p) continue;
+                        const void *sp = *(void *const *)(p + 0x370);
+                        /* its controller record as the movement code reads it: the split fields at mPlayerNo * 0x18 (held, mag,
+                           stick angle, touching), and the same four in CheckInput's own block, data_0209f498 */
+                        const int pn = *(const unsigned char *)(p + 0x6d8) & 3, o = pn * 0x18;
+                        const char *blk = (const char *)data_0209f498 + o;
+                        fprintf(stderr, "[tp] f%d kf%d ch%d pn%d %08x pos=(%.1f,%.1f,%.1f) spd=%d vy=%d ang=%d "
+                                        "split=%04x/%d/%d/%d blk=%04x/%d/%d/%d np=%d\n", rec_f, (int)gKuppaScriptFrame, ch, pn,
+                                sp ? *(const unsigned *)sp : 0u, *(const int *)(p + 0x5c) / 4096.0f,
+                                *(const int *)(p + 0x60) / 4096.0f, *(const int *)(p + 0x64) / 4096.0f,
+                                *(const int *)(p + 0x98), *(const int *)(p + 0xa8), *(const short *)(p + 0x8e),
+                                *(const unsigned short *)(data_0209f49c + o), *(const short *)(data_0209f4a0 + o),
+                                *(const short *)((const char *)data_0209f4a6 + o), (int)data_0209f4ac[o],
+                                *(const unsigned short *)(blk + 4), *(const short *)(blk + 8), *(const short *)(blk + 0xe),
+                                (int)*(const unsigned char *)(blk + 0x14), (int)gNumPlayers);
+                    }
+            }
+#endif
             rec_f++;
             /* SM64DS_TRACE_SURF=1: the surface record the ground tracking
                pulled out of the CLPS entry under his feet, plus the last
@@ -19918,12 +20152,13 @@ int main(void)
         port_gpu_twod_reset();     /* run hunt8, lane TWODGPU1: a new tick's overlay */
 #if defined(PORT_PLATFORM_WASM)
         /* THE PICTURE STAYS ON THE HOST'S GRAPHICS CHIP (ntr/gx.h) when the host can show it from there: the 3D is drawn
-           there and not read back, the 2D goes into this framebuffer as an overlay, the host puts the two together. Not with
-           SmoothMotion (its snapshots read the 3D pixels), not in a stacked layout, and not under the settings page or the
+           there and not read back, the 2D goes into this framebuffer as an overlay, the host puts the two together. With
+           SmoothMotion only where the host holds its pictures (port_gpu_held_ok, the PS3 since 2026-12-20: the tick and the
+           pictures between are composed on the chip, ip_retire_tick and ip_build_b), not in a stacked layout, and not under the settings page or the
            pad pointer (they draw over the picture and dim it); anything else that reads the 3D asks for a settle, and the
            frame then goes on as an ordinary one. */
-        ntr::gx_card_present_allow(g_ip_on <= 0 && !g_present_stack && !settings_page_open() && !hal_padptr_on() &&
-                                   port_gpu_present_enabled());
+        ntr::gx_card_present_allow((g_ip_on <= 0 || port_gpu_held_ok()) && !g_present_stack && !settings_page_open() &&
+                                   !hal_padptr_on() && port_gpu_present_enabled());
 #endif
         ntr::gx_clear_fill(fb);
         
@@ -20007,6 +20242,7 @@ int main(void)
             return (e && !strcmp(e, "old")) ? 1 : 0;
         }();
         pt_mark(PS_COMP_A);
+        hal_sub_screen_early_arm(ntr::active_w, ntr::active_h);   /* the bottom screen may start inside the compose */
         port_message_composite_engine_a(&fb);
         /* Bottom of the DS 2D frame: upload the shadows the game filled,
            rasterise engine B, and drop it into the corner at 1:1 DS pixels.

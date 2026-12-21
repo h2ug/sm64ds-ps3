@@ -18,6 +18,7 @@
 #include <ppu-lv2.h>
 #include <rsx/rsx.h>
 #include <sys/event_queue.h>
+#include <ppu-asm.h>
 #include <sys/systime.h>
 #include <sys/thread.h>
 #include <sysutil/msg.h>
@@ -125,6 +126,11 @@ void ps3_video_open(void)
 
 struct _gcmCtxData *ps3_rsx(void) { return g_ctx; }
 
+/* the television's mode, width << 16 | height, for the fps counter's line (tests/walk_window.cpp); 0 before the screen is up */
+u32 w2c_port_screen_size(struct w2c_port *p) { (void)p; return g_sw << 16 | g_sh; }
+u64 w2c_port_tb(struct w2c_port *p) { (void)p; return __gettime(); }
+u64 w2c_port_tb_hz(struct w2c_port *p) { (void)p; return sysGetTimebaseFrequency(); }
+
 /* Until the last picture is on the screen, its buffer, the chip's commands and g_pic are in
    use. Returns the milliseconds that took. */
 static int g_chip_dead;   /* the chip stopped answering: nothing may wait for it any more */
@@ -143,27 +149,37 @@ double ps3_flip_wait(void)
     if (!g_flipping || g_chip_dead) return 0;
     double t = now_ms();
     if (g_fake_hang == -2) g_fake_hang = getenv("SM64_HOST_FAKE_HANG") ? atoi(getenv("SM64_HOST_FAKE_HANG")) : -1;
+    meter_wait_begin();
     for (int i = 0; gcmGetFlipStatus() != 0 || (g_fake_hang >= 0 && g_flips > g_fake_hang); ++i) {
         if (i == 5000) host_log("[ps3] screen: no refresh for a second\n");
         if (i == 50000) {   /* ten seconds: a refresh takes 17 ms, so it is not coming */
             ps3_chip_dead();
+            meter_wait_end();
             return now_ms() - t;
         }
         sysUsleep(200);
     }
+    meter_wait_end();
     gcmResetFlipStatus();
     g_flipping = 0;
     return now_ms() - t;
 }
 
+#ifdef PS3_PROFILE
+void ps3_prof_picture(u32 picture);   /* prof.c */
+#endif
+
 static void flip(void)
 {
+#ifdef PS3_PROFILE
+    ps3_prof_picture(g_flips);
+#endif
     /* gcmSetFlip takes for granted that everything before it was handed over, and that its
        own commands fit before the buffer's end */
     ps3_room(256);
-    rsxFlushBuffer(g_ctx);
+    meter_flush(g_ctx);
     gcmSetFlip(g_ctx, (u8)g_back);
-    rsxFlushBuffer(g_ctx);
+    meter_flush(g_ctx);
     /* no gcmSetWaitFlip: the chip goes on with the next 3D picture (rsx_gx.c), which touches
        neither screen buffer; the next present waits for this swap (flip_wait) */
     g_flipping = 1;
@@ -223,6 +239,8 @@ void w2c_port_window_size(P *p, u32 pw, u32 ph)
     if (ph && mem_ok(ph, 4)) st32(ph, g_opened ? (u32)g_win_h : 0);
 }
 
+static int g_shown;   /* a picture has been flipped to (ps3_show_surface): a repeat of it may leave the screen alone */
+
 static s32 scale_to(s32 v, s32 from, s32 to) { return (s32)((s64)v * to / from); }
 
 /* A finished picture in the chip's memory (src_at, pitch; sw x sh) goes to the screen in the window's rectangle dx, dy, dw, dh and is
@@ -265,6 +283,19 @@ void ps3_show_surface(u32 src_at, u32 pitch, u32 sw, u32 sh, s32 dx, s32 dy, s32
     rsxSetTransferScaleMode(g_ctx, GCM_TRANSFER_LOCAL_TO_LOCAL, GCM_TRANSFER_SURFACE);
     rsxSetTransferScaleSurface(g_ctx, &s, &to);
     flip();
+    g_shown = 1;
+}
+
+/* The module's present asks before it hands over a repeat of the picture already up (walk_window present_body). The screen
+   keeps showing that picture by itself, so the wait for the last flip, the copy of the picture and the flip are all left out.
+   The test aid still counts the picture, so a script's picture numbers do not move; when it wants the picture's pixels (shots,
+   comparisons) the picture is handed over as before. */
+u32 w2c_port_present_repeat_skip(P *p)
+{
+    (void)p;
+    if (!g_ctx || !g_shown || aid_wants()) return 0;
+    aid_present(NULL, 0, 0, 0);
+    return 1;
 }
 
 u32 w2c_port_present(P *p, u32 src, u32 sw, u32 sh, u32 stride_u, u32 dx, u32 dy, u32 dw, u32 dh)
@@ -566,10 +597,12 @@ static void sound_main(void *arg)
         u64 playing = *(volatile u64 *)(uintptr_t)g_snd_cfg.readIndex;
         if (first || (next + blocks - playing) % blocks > LEAD + 1) next = (playing + 1) % blocks;
         first = 0;
+        const u64 t0 = __builtin_ppc_get_timebase();
         while ((next + blocks - playing) % blocks <= LEAD && (next + blocks - playing) % blocks != 0) {
             block_fill((float *)(uintptr_t)g_snd_cfg.audioDataStart + next * 2 * AUDIO_BLOCK_SAMPLES);
             next = (next + 1) % blocks;
         }
+        meter_work(METER_SOUND, t0, __builtin_ppc_get_timebase());
     }
     sysThreadExit(0);
 }
