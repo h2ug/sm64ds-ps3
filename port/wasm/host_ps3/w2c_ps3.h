@@ -52,6 +52,11 @@ register u32 g_module_sp __asm__("r15");
 #define i64_store16_default32(b, n, m, a, v) ((void)(PS3_AT(u16, a) = (u16)(v)))
 #define i64_store32_default32(b, n, m, a, v) ((void)(PS3_AT(u32, a) = (u32)(v)))
 
+/* ------------------------------------------------------------------------ fetching ahead
+ * port_host_touch / _touch_w (host/port_host.h). An address that is not mapped is no error for these two. */
+#define w2c_port_touch(p, a)   ((void)(p), ({ __asm__ volatile("dcbt 0,%0" : : "r"(g_mem_end - (u32)(a) - 1)); }))
+#define w2c_port_touch_w(p, a) ((void)(p), ({ __asm__ volatile("dcbtst 0,%0" : : "r"(g_mem_end - (u32)(a) - 1)); }))
+
 /* ------------------------------------------------------------------ function pointers */
 #undef CALL_INDIRECT
 #define CALL_INDIRECT(table, t, ft, x, ...) DO_CALL_INDIRECT(table, t, W2C_TABLE_INDEX(x), __VA_ARGS__)

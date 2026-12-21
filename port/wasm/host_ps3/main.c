@@ -470,6 +470,8 @@ static void options_read(void)
     /* At the DS's own resolution the port's corner map covers the character: the small one. */
     setenv("SM64DS_IMPROVED_MINIMAP", "0", 1);
     setenv("SM64DS_SUB_SCALE", "4", 1);
+    /* a checksum of the captured 3D, for test reports only (ntr/ppu.cpp) */
+    setenv("SM64DS_CAPTURE_HASH", "0", 1);
     language_read();
     char path[600];
     snprintf(path, sizeof path, "%s/options.txt", g_ps3_dir);

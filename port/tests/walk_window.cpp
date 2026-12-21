@@ -7178,9 +7178,58 @@ static void ip_snap(ntr::Framebuffer *dst, const ntr::Framebuffer &src)
    between ticks are composited from the overlay target. A settle of such a tick
    folds the overlay into the framebuffer first, and ip_settled takes the
    snapshots then. */
+/* PS3 port (2026-12-21): THE COPIES OF A HELD TICK ARE MADE WHEN SOMEBODY ASKS. A tick held on the chip has only its 2D in the framebuffer,
+   and that stays as it is from the end of the drawing to the next tick's clear. The chip makes the pictures between ticks from there; the
+   four copies (p3, p2, p4 and p5, 1.2 MB each, about 1.3 ms a tick on the PS3) were read only when it refused one. So such a tick notes that
+   they are owed (g_ip_owed), and ip_snaps_pay makes them: before the processor builds a picture, and before anything writes the tick's
+   finished picture over the framebuffer. A settle makes them itself (ip_settled).
+   SM64DS_SNAP_LATE=0: every tick copies, as before. 2: both, and what is made late is compared with the copies of the tick. */
+static int g_ip_owed;
+static unsigned long g_ip_owed_n, g_ip_paid_n, g_ip_paid_bad;
+static int ip_snap_late(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("SM64DS_SNAP_LATE");
+        v = e && *e ? atoi(e) : 1;
+        if (v == 2)
+            atexit([] { fprintf(stderr, "[interp] late copies: %lu ticks owed them, %lu were asked for, %lu of those would have been different\n", g_ip_owed_n, g_ip_paid_n, g_ip_paid_bad); });
+    }
+    return v;
+}
+static void ip_snaps_pay(void)
+{
+    if (!g_ip_owed) return;
+    g_ip_owed = 0;
+    if (!g_ip_level_fb) return;
+    ++g_ip_paid_n;
+    if (ip_snap_late() == 2) {
+        bool bad = false;
+        for (int y = 0; y < ntr::active_h && !bad; ++y) {
+            const uint32_t *s = g_ip_level_fb->px[y];
+            const size_t n = ntr::active_w * sizeof(uint32_t);
+            bad = memcmp(g_ip_p2->px[y], s, n) || memcmp(g_ip_p4->px[y], s, n) || memcmp(g_ip_p5->px[y], s, n);
+            for (int x = 0; x < ntr::active_w && !bad; ++x) bad = g_ip_p3->px[y][x] != 0;
+        }
+        if (bad) ++g_ip_paid_bad;
+        return;
+    }
+    for (int y = 0; y < ntr::active_h; ++y) memset(g_ip_p3->px[y], 0, ntr::active_w * sizeof(uint32_t));   /* a held tick's 3D is not here: "no 2D" */
+    ip_snap(g_ip_p2, *g_ip_level_fb);
+    ip_snap(g_ip_p4, *g_ip_level_fb);
+    ip_snap(g_ip_p5, *g_ip_level_fb);
+}
+/* a tick starts to take its copies: 1 when its 3D layer's is to be made now */
+static int ip_snaps_open(void)
+{
+    g_ip_owed = ip_snap_late() && ntr::gx_card_overlay_active() ? 1 : 0;
+    if (g_ip_owed) ++g_ip_owed_n;
+    return !g_ip_owed || ip_snap_late() == 2;
+}
 static void ip_snap_2d(ntr::Framebuffer *dst, const ntr::Framebuffer &src)
 {
     if (port_gpu_twod_live()) return;
+    if (g_ip_owed && ip_snap_late() != 2) return;
     ip_snap(dst, src);
 }
 
@@ -7194,6 +7243,7 @@ static int g_ip_snapstage;
 static int ip_owns_picture(void);
 static void ip_settled(void)
 {
+    g_ip_owed = 0;       /* the settle wrote p3 itself, and an ordinary picture is copied in its place in the tick */
     if (g_ip_snapstage >= 2 && g_ip_level_fb) {
         ip_snap(g_ip_p2, *g_ip_level_fb);
         ip_snap(g_ip_p4, *g_ip_level_fb);
@@ -7265,7 +7315,11 @@ static void ip_live_sync(void)
     if (g_ip_on == 0) return;
     if (!host_setting_smooth_motion()) { g_ip_on = 0; return; }
     const int rate = port_frame_rate_target();
-    const bool want = rate > 0 && g_ip_fb_pending;
+    /* PS3 port (2026-12-21): and above the game's own steps. A menu makes 60 a second, so at FrameRate 60 there is never a picture between
+       two of them, and recording, pairing and copying for one took 3 to 5 ms of its 16.7 on the PS3. SM64DS_INTERP_IDLE=1: as before. */
+    static int idle = -1;
+    if (idle < 0) { const char *e = getenv("SM64DS_INTERP_IDLE"); idle = e && *e == '1' ? 1 : 0; }
+    const bool want = rate > 0 && g_ip_fb_pending && (idle || rate * port_frame_divider() > 60);
     if (g_ip_on > 0 && !want) {
         ntr::gx_interp_arm(0);
         g_ip_on = -1;
@@ -7278,8 +7332,9 @@ static void ip_live_sync(void)
         g_ip_stack_fast = 0;
         g_ip_fade_on = 0;
         g_ip_fade_mov = 0;
-        fprintf(stderr, "[interp] SmoothMotion stands down: FrameRate went back "
-                "to native\n");
+        g_ip_owed = 0;
+        fprintf(stderr, rate > 0 ? "[interp] SmoothMotion stands down: at FrameRate %d there is no picture between two of these ticks\n"
+                                 : "[interp] SmoothMotion stands down: FrameRate went back to native\n", rate);
         return;
     }
     if (g_ip_on < 0 && want) {
@@ -7295,6 +7350,7 @@ static void ip_live_sync(void)
         g_ip_tick_t0 = 0;
         g_ip_on = 1;
         ntr::gx_interp_arm(1);
+        ntr::gx_card_retired_reader(ip_snaps_pay);
         fprintf(stderr, "[interp] SmoothMotion on at FrameRate %d: pictures between "
                 "two ticks on a 3D level are blended from the recorded geometry; "
                 "2D, menus and scenes are the tick's own\n", rate);
@@ -7497,7 +7553,7 @@ static int ip_build_a(double alpha, IpPend *P, int pipe)
     if (g_ip_card_ok && ntr::gx_card_retained(g_ip_level_fb) == 1) {
         if (pipe) ip_pend_flush();
         card = ntr::gx_card_interp_clear(o);
-    } else if (pipe && ntr::gx_late_possible()) {
+    } else if (ip_snaps_pay(), pipe && ntr::gx_late_possible()) {
         /* MENU2: the clears of fb and the coverage plane wait for the card; its readback may be left pending (fb still holds the
            picture before this one until ip_pend_flush has finished and shown it) */
         ntr::gx_clear_fill_late(o);
@@ -7636,6 +7692,7 @@ static int ip_build_b(IpPend *P)
         ip_snap(g_ip_p4, *g_ip_level_fb);
         ip_snap(g_ip_p5, *g_ip_level_fb);
     }
+    ip_snaps_pay();
     ++g_ip_cpu_pics;
     if (tw) ++g_ip_tween_pics;
     const int tw_ring = twc;   /* INTERP093 I1: a closing box's ring, faded after the picture is built */
@@ -9367,6 +9424,7 @@ static void scene_ip_hook_body(int stage, void *fbp, int frame, int tick_game)
            allowed, the inset scenes never asked): if one is, read it back */
         if (ntr::gx_card_overlay_active())
             ntr::gx_card_settle_because("the scene path (SmoothMotion)");
+        g_ip_owed = 0;
         const int ip_slow = ip_fit_commit();
         if (!ip_slow) {
             const long long ts = ip_qpc();
@@ -20173,8 +20231,9 @@ int main(void)
                ip_fit_commit. A tick in the slow fallback snaps without the
                snapshots. */
             const int ip_slow = ip_fit_commit();
+            g_ip_owed = 0;
             if (!ip_slow) {
-                ip_snap(g_ip_p3, fb);
+                if (ip_snaps_open()) ip_snap(g_ip_p3, fb);
                 g_ip_snapstage = 1;
                 /* a tick held on the card has only its 2D in fb; if it is
                    settled after all, the 3D layer's snapshot is the card's */

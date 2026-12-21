@@ -1088,6 +1088,26 @@ void ppu_display_capture(const uint32_t *src, int w, int h) {
        live picture jumped one DS row every tick (scene 372's whole sky and its top row). At ratio 1 the offset is 0: unchanged. */
     const int cy0 = ry > 0 ? ry / 2 : 0, cx0 = rx > 0 ? rx / 2 : 0;
     unsigned long long h1 = g_cap_hash;
+    /* PS3 port (2026-12-21): SM64DS_CAPTURE_HASH=0 leaves the running hash out: it is for the reports of test runs, and costs two 64-bit
+       multiplies a pixel in every step of the minigames with 3D on both screens (the title and the menus capture nothing). The PS3's host
+       sets it (host_ps3/main.c). The same pixels otherwise. */
+    static int hash_on = -1;
+    if (hash_on < 0) { const char *e = std::getenv("SM64DS_CAPTURE_HASH"); hash_on = e && *e == '0' ? 0 : 1; }
+    if (!hash_on && rx == 1 && cw <= w) {
+        for (int y = 0; y < ch; ++y) {
+            const int sy = ry > 0 ? y * ry + cy0 : (y * h) / SUB_H;
+            const uint32_t *row = src + (size_t)(sy < h ? sy : h - 1) * (size_t)SCREEN_W + (size_t)cap_x0;
+            uint16_t *out = dst + (size_t)y * cw;
+            for (int x = 0; x < cw; x += 4) {      /* 128 or 256 a row: four at a time, the first in the low bits */
+                uint64_t v = 0x8000800080008000ull;
+                for (int k = 0; k < 4; ++k) {
+                    const uint32_t p = row[x + k];
+                    v |= (uint64_t)((((p >> 3) & 0x1Fu) << 10) | (((p >> 11) & 0x1Fu) << 5) | ((p >> 19) & 0x1Fu)) << (16 * k);
+                }
+                std::memcpy(out + x, &v, sizeof v);
+            }
+        }
+    } else
     for (int y = 0; y < ch; ++y) {
         const int sy = ry > 0 ? y * ry + cy0 : (y * h) / SUB_H;
         /* w/h are the LIVE image extent; the framebuffer's row stride is always

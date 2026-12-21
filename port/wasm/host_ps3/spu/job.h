@@ -15,7 +15,7 @@
 enum {
     BJ_CELLS, BJ_TICK /* 0: no copy */, BJ_FB, BJ_STRIDE /* pixels a row, of FB and BM */, BJ_BM /* 0: no mask */,
     BJ_ROWY /* 193 words */, BJ_COUNTS /* 16 bytes a part */, BJ_SX, BJ_HONOUR3D, BJ_P3D, BJ_FIRST, BJ_OWNER_OBJ, BJ_FRONT,
-    BJ_BEHIND, BJ_WORDS
+    BJ_BEHIND, BJ_ROWS /* 6: the DS rows with something to do, one bit each */, BJ_WORDS = BJ_ROWS + 6
 };
 typedef struct {
     uint64_t mem_end;

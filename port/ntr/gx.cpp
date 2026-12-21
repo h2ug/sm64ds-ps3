@@ -2414,6 +2414,13 @@ uint64_t g_gxz_t[2][GXZ_N], g_gxz_n[2][GXZ_N];   /* [replay][kind]; [0][GXZ_LOOP
    all of them; what does not change inside a primitive (the widescreen factor, the viewport as floats) is worked out at its
    BEGIN_VTXS; and the commands a model is made of run in small functions, not in exec_body, which saves and restores every
    register for each of them. Same expressions in the same order: the same bits. SM64DS_GX_HOT=0 is the old way. */
+#if defined(__wasm__)
+extern "C" __attribute__((import_module("port"), import_name("touch"))) void port_host_touch(const void *p);
+extern "C" __attribute__((import_module("port"), import_name("touch_w"))) void port_host_touch_w(const void *p);
+#else
+inline void port_host_touch(const void *) {}
+inline void port_host_touch_w(const void *) {}
+#endif
 int gx_hot() {
     static int on = -1;
     if (on < 0) { const char *e = std::getenv("SM64DS_GX_HOT"); on = e ? std::atoi(e) != 0 : 1; }
@@ -2460,6 +2467,8 @@ void hot_tri(const GxVertex &a, const GxVertex &b, const GxVertex &c) {
     const ScreenVp vp = g_hot_vp;
     g.tris.emplace_back();
     GxTriangle &t = g.tris.back();
+    port_host_touch_w(reinterpret_cast<const char *>(&t) + 3 * sizeof(GxTriangle));   /* two lines a triangle: the ones after the next two */
+    port_host_touch_w(reinterpret_cast<const char *>(&t) + 3 * sizeof(GxTriangle) + 128);
     to_screen_into(t.v[0], a, vp);
     to_screen_into(t.v[1], b, vp);
     to_screen_into(t.v[2], c, vp);
@@ -3243,6 +3252,7 @@ void gx_write_fifo_block(const uint32_t *src, int n) {
         const int need = tab.n[c[0]] + tab.n[c[1]] + tab.n[c[2]] + tab.n[c[3]];
         if (i + 1 + need > n) { gx_write_fifo(src[i++]); continue; }   // the group runs past the block: word by word
         g_fifo_n += static_cast<uint32_t>(1 + need);
+        port_host_touch(src + i + 64);
         for (int k = 0; k <= need; ++k) gx_stream_note(src[i + k]);
         const uint32_t *pp = src + i + 1;
         for (int q = 0; q < 4; ++q) {
@@ -5336,6 +5346,8 @@ static const Framebuffer *g_ret_fb;
 /* run hunt8, lane GPUINTERP1: the framebuffer standing for a picture between two
    ticks whose finished picture lives in the in-between composite target */
 static const Framebuffer *g_ret_fb2;
+static void (*g_ret_before)(void);
+void gx_card_retired_reader(void (*before)(void)) { g_ret_before = before; }
 
 void gx_card_present_allow(int allow) { g_cp_allow = allow ? 1 : 0; }
 void gx_card_settle_sink(uint32_t *dst3d, void (*done)(void))
@@ -5689,6 +5701,7 @@ void gx_card_settle_fb(Framebuffer &fb, const char *why)
 {
     const int slot = gx_card_retained(&fb);
     if (slot && g_gpu_opaque) {
+        if (slot == 1 && g_ret_before) g_ret_before();
         GxGpuOut out;
         std::memset(&out, 0, sizeof out);
         GxGpuFrame f;
@@ -9173,6 +9186,9 @@ void ip_push(uint8_t kind, uint8_t cmd, int np, const uint32_t *p) {
         const size_t at = r.par.size();
         r.ev.emplace_back();
         IpEv &e = r.ev.back();
+        port_host_touch_w(reinterpret_cast<const char *>(&e) + 384);
+        port_host_touch_w(reinterpret_cast<const char *>(r.par.data() + at) + 384);
+        if ((r.ev.size() & 15) == 0) port_host_touch_w(r.ev_tri.data() + r.ev_tri.size() + 64);
         e.kind = kind;
         e.cmd = cmd;
         e.np = static_cast<uint8_t>(np);
@@ -10398,6 +10414,12 @@ int gx_interp_begin(float alpha) {
         const uint64_t zpre = g_gxz_on > 0 ? port_host_tb() : 0;
         const IpEv &e = C.ev[i];
         const int gi = C.ev_group[i];
+        if ((i & 7) == 0) {   /* GXHOT1: these lists are read once a picture, from memory */
+            port_host_touch(&e + 32);
+            port_host_touch(C.ev_group.data() + i + 96);
+            if (!C.blend.empty()) port_host_touch(C.blend.data() + i + 96);
+        }
+        port_host_touch(C.par.data() + e.off + 96);
         if (gi != last_group) {
             if (last_group >= 0) g_ip_group_tri1[last_group] = (uint32_t)g.tris.size() + g.grid_subtris;
             if (gi >= 0) g_ip_group_tri0[gi] = (uint32_t)g.tris.size() + g.grid_subtris;

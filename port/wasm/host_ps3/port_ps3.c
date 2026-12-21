@@ -128,6 +128,11 @@ struct _gcmCtxData *ps3_rsx(void) { return g_ctx; }
 
 /* the television's mode, width << 16 | height, for the fps counter's line (tests/walk_window.cpp); 0 before the screen is up */
 u32 w2c_port_screen_size(struct w2c_port *p) { (void)p; return g_sw << 16 | g_sh; }
+/* the module's own calls are the one instruction (w2c_ps3.h); these are for build.py --checked */
+#undef w2c_port_touch
+#undef w2c_port_touch_w
+void w2c_port_touch(struct w2c_port *p, u32 a) { (void)p; (void)a; }
+void w2c_port_touch_w(struct w2c_port *p, u32 a) { (void)p; (void)a; }
 u64 w2c_port_tb(struct w2c_port *p) { (void)p; return __gettime(); }
 u64 w2c_port_tb_hz(struct w2c_port *p) { (void)p; return sysGetTimebaseFrequency(); }
 
@@ -527,6 +532,8 @@ static volatile u64 g_put, g_got;       /* samples in and out of the ring since 
 static u32 g_rate = 32768;
 static float g_fir[PHASES][TAPS];
 static volatile u32 g_dry;              /* blocks that found the ring empty */
+static struct { u32 picture, blocks; } g_gap[64];   /* and when: runs of them, by the picture on the screen (written by the sound thread) */
+static volatile u32 g_ngap;
 static u64 g_silent_at;
 
 static void fir_make(void)
@@ -552,7 +559,17 @@ static void block_fill(float *out)
     int as_is = g_rate == 48000;
     if (have < (as_is ? AUDIO_BLOCK_SAMPLES : (u64)AUDIO_BLOCK_SAMPLES * STEP / PHASES + TAPS + 2)) {
         memset(out, 0, AUDIO_BLOCK_SAMPLES * 2 * sizeof *out);
-        if (g_put) ++g_dry;
+        if (g_put) {
+            static u64 last;
+            const u64 now = __builtin_ppc_get_timebase();
+            if (!g_dry || now - last > 79800000 / 20) {   /* 50 ms with sound: a new gap */
+                if (g_ngap < 64) g_gap[g_ngap].picture = g_flips;
+                ++g_ngap;
+            }
+            if (g_ngap <= 64) ++g_gap[g_ngap - 1].blocks;
+            last = now;
+            ++g_dry;
+        }
         return;
     }
     __sync_synchronize();
@@ -698,7 +715,9 @@ void w2c_port_audio_close(P *p)
         audioPortClose(g_snd_port);
         sysEventQueueDestroy(g_snd_q, 0);
         audioQuit();
-        if (g_dry) host_log("[ps3] sound: %u blocks of 5 ms had nothing to play\n", (unsigned)g_dry);
+        if (g_dry) host_log("[ps3] sound: %u blocks of 5 ms had nothing to play, in %u gaps\n", (unsigned)g_dry, (unsigned)g_ngap);
+        for (u32 i = 0; i < g_ngap && i < 64; ++i)
+            host_log("[ps3] sound gap at picture %u: %u ms\n", (unsigned)g_gap[i].picture, (unsigned)g_gap[i].blocks * 5);
     }
     g_snd = 0;
 }

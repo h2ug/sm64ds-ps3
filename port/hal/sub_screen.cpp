@@ -1492,7 +1492,7 @@ BOOL(WINAPI *ScreenToClient_)(HWND, POINT *);
 SHORT(WINAPI *GetAsyncKeyState_)(int);
 HWND(WINAPI *GetForegroundWindow_)(void);
 
-ntr::SubFramebuffer g_sub;
+alignas(16) ntr::SubFramebuffer g_sub;   /* 16: the SPUs write a row that lies so in the fast way (spu/sub.c) */
 
 int env_flag(const char *name, int dflt)
 {

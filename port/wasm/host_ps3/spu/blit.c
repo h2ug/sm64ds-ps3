@@ -1,8 +1,9 @@
 /* port/wasm/host_ps3/spu/blit.c -- the top screen's blit on an SPU (port/hal/message_compositor.cpp, the
    final blit with the 3D held on the graphics chip): each drawn cell of engine A's 256x192 plane is written
    into the picture as its block of pixels, marked in front of or behind the 3D, and into the brightness mask;
-   the plane is copied to the tick's copy on the way. The same writes as the main processor's loop. This part
-   does the DS rows 192*part/parts up to the next part's; a DS row's host rows belong to it alone. */
+   the plane is copied to the tick's copy on the way. The same writes as the main processor's loop. The rows go
+   in fours, and only fours with a row named in BJ_ROWS; the parts take them in turn, because what is drawn sits
+   together (the counters at the top, a box at the bottom). A DS row's host rows belong to it alone. */
 #include <spu_intrinsics.h>
 #include <spu_mfcio.h>
 
@@ -21,7 +22,6 @@ void blit_run(uint64_t job_ea, uint32_t part, uint32_t parts)
 {
     dma_get(&job, job_ea, sizeof job);
     const uint32_t *w = job.w;
-    const int y0 = (int)(192 * part / parts), y1 = (int)(192 * (part + 1) / parts);
 
     /* the shared buffer: the cells of some rows, a span of one host row of the picture and of the mask, the row table */
     uint8_t *const cells_mem = arena;
@@ -44,8 +44,11 @@ void blit_run(uint64_t job_ea, uint32_t part, uint32_t parts)
     const uint32_t front_tag = w[BJ_FRONT] << 24, behind_tag = w[BJ_BEHIND] << 24;
 
     uint32_t hits = 0, behind = 0;
-    for (int base = y0; base < y1; base += ROWS_AT_ONCE) {
-        const int rows = y1 - base < ROWS_AT_ONCE ? y1 - base : ROWS_AT_ONCE;
+    uint32_t turn = 0;
+    for (int base = 0; base < 192; base += ROWS_AT_ONCE) {
+        const int rows = ROWS_AT_ONCE;
+        const uint32_t todo = (w[BJ_ROWS + (base >> 5)] >> (base & 31)) & ((1u << ROWS_AT_ONCE) - 1);
+        if (!todo || turn++ % parts != part) continue;
         const uint32_t n = (uint32_t)rows * ROW_BYTES, at = w[BJ_CELLS] + (uint32_t)base * ROW_BYTES;
         const uint64_t ea = host_ea(at, n);
         uint8_t *const p = cells_mem + (ea & 15);
@@ -53,6 +56,7 @@ void blit_run(uint64_t job_ea, uint32_t part, uint32_t parts)
         if (w[BJ_TICK]) dma_put(p, host_ea(w[BJ_TICK] + (uint32_t)base * ROW_BYTES, n), n);   /* same line offset: checked by the caller */
         for (int r = 0; r < rows; ++r) {
             const int y = base + r;
+            if (!((todo >> r) & 1)) continue;
             int xlo = 256, xhi = -1;
             for (int x = 0; x < 256; ++x) {
                 const uint8_t *c = p + n - 8 - (uint32_t)(r * (int)ROW_BYTES + x * 8);   /* backwards: byte k at c[7 - k] */

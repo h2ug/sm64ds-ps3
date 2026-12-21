@@ -179,6 +179,10 @@ PORT_HOST_IMPORT(gpu_show) int32_t port_host_gpu_show(const PortGpuShow *s);
 /* the host's raw clock (the PS3's timebase), for timing small pieces of work: no conversion, as cheap as it gets; its ticks a second
    from tb_hz. Measuring only (SM64DS_GX_ZONES). */
 PORT_HOST_IMPORT(tb) uint64_t port_host_tb(void);
+/* "this will be read (touch) or written (touch_w) soon": the PS3's processor fetches nothing ahead by itself, and a line of 128 bytes
+   that is not there costs it some five hundred cycles. One instruction there (host_ps3/w2c_ps3.h), nothing elsewhere. Any address. */
+PORT_HOST_IMPORT(touch) void port_host_touch(const void *p);
+PORT_HOST_IMPORT(touch_w) void port_host_touch_w(const void *p);
 PORT_HOST_IMPORT(tb_hz) uint64_t port_host_tb_hz(void);
 
 /* ---- two players ------------------------------------------------------------------- */

@@ -30,6 +30,7 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 COMMON = os.path.join(HERE, "..", "host_common")
 sys.path.insert(0, COMMON)
+import mkpack
 import w2cgen as gen
 
 TITLE = "SM64DS PC port (private test)"
@@ -83,6 +84,48 @@ MEASURE60_RUN = [o if not o.startswith(("SM64_HOST_SCRIPT=", "SM64_HOST_FRAMES="
                  (o + "".join(" %d:pad=A" % f for f in range(7150, 7450, 30)) + " 7500-8400:stick=0,1 8400-8800:stick=1,0.3 8800-9800:stick=0,1" if o.startswith("SM64_HOST_SCRIPT=")
                   else "SM64_HOST_FRAMES=10000") for o in MEASURE_RUN]
 
+def play60_run():
+    """The measuring run that plays (2026-12-21): the menus, the opening, Bob-omb Battlefield, Cool Cool Mountain and the castle
+    grounds, walking, jumping and turning the camera. The presses and sticks count the game's own steps in the courses, so every
+    build plays the same run, however many pictures it manages; the menus go by picture, one a step there. The sticks also reach
+    the menus, whose steps count from 0 too and end at about 1050: none before 1100. The presses at 90..190 are for the course
+    select, which counts its own steps from 0. The walk ends at step 3430 (SM64_HOST_FRAMES is where that falls at a full 60)."""
+    presses, stick, camera = [], [], []
+
+    def press(first, end, every, hold=3):
+        presses.extend("%d-%d:A" % (f, f + hold) for f in range(first, end, every))
+
+    def walk(step, legs):
+        for steps, x, y, turn in legs:
+            if x or y:
+                stick.append("%d-%d:%d:%d" % (step, step + steps - 1, x, y))
+            if turn:
+                camera.append("%d-%d:%d:0" % (step, step + steps - 1, turn))
+            step += steps
+        return step
+    on, right, left, back, still = (0, 32767), (16000, 28000), (-16000, 28000), (0, -32767), (0, 0)
+    tour = [(60, *on, 0), (90, *still, 24000), (70, *on, 0), (60, *right, 0), (90, *right, 24000), (60, *on, 0), (60, *left, -20000),
+            (90, *still, -24000), (70, *on, 0), (60, *left, 0), (90, *right, 24000), (80, *back, 0), (60, *still, 24000), (60, *on, 0)]
+    press(90, 200, 20)
+    press(700, 1060, 24)
+    second = walk(1100, tour) + 10
+    press(1130, second - 10, 130, 8)
+    press(second + 60, second + 300, 24)
+    end = walk(second + 320, tour)
+    press(second + 350, end, 130, 8)
+    assert len(presses) <= 64         # all hal/input_probe.cpp takes
+    return ["SM64_HOST_SCRIPT=120:pad=A 760:pad=A 940:pad=A", "SM64DS_LIVE_WARP=6@640,10@%d" % second,
+            "SM64DS_PROBE_INPUT=" + ",".join(presses), "SM64DS_STICK_SCRIPT=" + ",".join(stick), "SM64DS_RSTICK_SCRIPT=" + ",".join(camera),
+            "SM64_HOST_FRAMES=8600", "SM64_HOST_SETTINGS_FROM=speedtest.json", "SM64_HOST_FRESH=1", "SM64DS_TP_SECT=60",
+            "SM64DS_AUDIO_STATS=1", "SM64DS_COMPA_ZONES=1", "SM64DS_SUB_ZONES=1", "SM64DS_INTERP_TRACE=1", "SM64DS_SLOT_TRACE=1"]
+
+
+def play60_with(frames, *more):
+    """The same route for another purpose: how many pictures, and what else goes into options.txt."""
+    off = ("SM64_HOST_FRAMES=", "SM64DS_SLOT_TRACE=", "SM64DS_INTERP_TRACE=")
+    return [o for o in play60_run() if not o.startswith(off)] + ["SM64_HOST_FRAMES=%d" % frames] + list(more)
+
+
 PACKAGES = [
     # file, title id, title on the console, settings over settings.json, lines of options.txt
     ("SM64DS-PS3", TITLE_ID, TITLE, {}, []),
@@ -99,6 +142,15 @@ PACKAGES = [
     ("SM64DS-check60", "SMDS00004", "SM64DS check run 60", {"ShowFps": False, "FrameRate": 60, "SmoothMotion": 1}, MEASURE60_RUN + ["SM64_HOST_CARD_VERIFY=1"]),
     # the measuring run at 60 with the geometry engine's time by kind of command, tick and replay apart (SM64DS_GX_ZONES)
     ("SM64DS-zones60", "SMDS00004", "SM64DS zones run 60", {"ShowFps": False, "FrameRate": 60, "SmoothMotion": 1}, MEASURE60_RUN + ["SM64DS_GX_ZONES=1", "SM64DS_INTERP_TRACE=1"]),
+    # the measuring run that plays, at 60, the same steps every time (play60_run)
+    ("SM64DS-play60", "SMDS00004", "SM64DS play run 60", {"ShowFps": False, "FrameRate": 60, "SmoothMotion": 1}, play60_run()),
+    # the same route with what the SPUs and the late copies make compared against the processor's (its timings mean nothing)
+    ("SM64DS-checkplay60", "SMDS00004", "SM64DS check play 60", {"ShowFps": False, "FrameRate": 60, "SmoothMotion": 1},
+     play60_with(5200, "SM64DS_SPU_VERIFY=1", "SM64DS_SPU_BLIT=2", "SM64DS_SNAP_LATE=2")),
+    # and with each function timed (--profile, like SM64DS-profile): the main menu, the castle grounds, levels 6 and 10. An in-between
+    # picture is drawn whenever the step has any time left, so the picture numbers stay two a step
+    ("SM64DS-profile60", "SMDS00004", "SM64DS profile play 60", {"ShowFps": False, "FrameRate": 60, "SmoothMotion": 1},
+     play60_with(7300, "SM64DS_FIT_RULE=0,0", "SM64DS_PS3_PROF=menu:620-820,castle:1400-2000,six:3600-4600,ten:6200-7200")),
     # the measuring run with every SPU result compared against the processor's (its timings mean nothing)
     ("SM64DS-check", "SMDS00004", "SM64DS check run", {"ShowFps": False}, MEASURE_RUN + ["SM64DS_SPU_VERIFY=1", "SM64DS_SPU_BLIT=2"]),
     # build it with --profile and its own --out: the title, then the file select, each function timed (prof.c)
@@ -286,6 +338,9 @@ def stage(game):
             os.makedirs(os.path.dirname(b), exist_ok=True)
             shutil.copyfile(a, b)
             copied += 1
+    pack = os.path.join(usr, "files.pack")      # extracted/ in one file, which the game keeps in memory (host_common/pack.h)
+    if not mkpack.fresh(root, pack):
+        print("files.pack: %d files, %d bytes" % mkpack.make(root, pack), flush=True)
     for d in EMPTY_DIRS:
         os.makedirs(os.path.join(usr, d), exist_ok=True)
     settings = os.path.join(usr, "settings.json")
@@ -423,7 +478,7 @@ def main():
     host_order = ["-fno-reorder-functions"]
     rt_flags = ["-O2", "-g", "-w", "-DWASM_RT_TRAP_HANDLER=host_trap"] + host_order + common
     host_flags = ["-O2", "-g", "-Wall", "-Wno-unused-parameter", "-Wno-deprecated"] + host_order + common
-    host_h = [os.path.join(COMMON, f) for f in ("host.h", "hostmem.h", "testaid.h")] + [os.path.join(HERE, "ps3.h"), os.path.join(objd, "rsx_shaders.h")]
+    host_h = [os.path.join(COMMON, f) for f in ("host.h", "hostmem.h", "pack.h", "testaid.h")] + [os.path.join(HERE, "ps3.h"), os.path.join(objd, "rsx_shaders.h")]
 
     def obj(src):
         return os.path.join(objd, os.path.splitext(os.path.basename(src))[0] + ".o")
@@ -437,7 +492,7 @@ def main():
     units += [(os.path.join(gen.RT, "wasm-rt-impl.c"), obj("wasm-rt-impl.c"), rt_flags, [])]
     units += [(src, obj(src), host_flags, host_h) for src in
               [os.path.join(HERE, f) for f in ("main.c", "mem.c", "port_ps3.c", "rsx_gx.c", "speedtest.c", "spu_pool.c", "meter.c", "fiber.S")] + extra +
-              [os.path.join(COMMON, f) for f in ("wasi.c", "reports.c", "testaid.c")]]
+              [os.path.join(COMMON, f) for f in ("wasi.c", "pack.c", "reports.c", "testaid.c")]]
     units += [(spu_program(objd), obj("spu_kernels.s"), ["-mcpu=cell"], [])]
     gen.compile_units([PPU + "gcc"], units, gen.generated_headers(w2c) + [os.path.join(HERE, "w2c_ps3.h")], a.j)
 

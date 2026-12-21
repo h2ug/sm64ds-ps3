@@ -1485,6 +1485,7 @@ struct SubZones {
 };
 SubZones g_subz;
 bool g_subz_drew;
+bool g_spu_draws;   /* the helper processors took the last picture's rows (see ppu_scanout_sub) */
 
 void scan_fast(SubFramebuffer &fb, uint32_t dispcnt, const uint8_t *skip,
                ObjPixel (*obj)[256], uint8_t (*objwin)[256])
@@ -1555,6 +1556,7 @@ void scan_fast(SubFramebuffer &fb, uint32_t dispcnt, const uint8_t *skip,
         std::memcpy(q.oskip, skip, sizeof q.oskip);
         if (spu_rows(fb, q.bgs, q.win, q.pal32, q.backdrop, q.bld, q.br, q.flat, q.fprio, q.nflat, q.simple, obj, objwin,
                      dispcnt, skip, true)) {
+            g_spu_draws = true;
             q.open = true;
             g_subz.mark(3);
             g_subz_drew = true;
@@ -1564,6 +1566,7 @@ void scan_fast(SubFramebuffer &fb, uint32_t dispcnt, const uint8_t *skip,
     if (spu != 0 && check == 1) std::memset(fb.px, 0x5A, sizeof fb.px);   /* so an SPU that draws nothing shows */
     if (spu != 0 && own_planes &&
         spu_rows(fb, bgs, win, pal32, backdrop, bld, br, flat, fprio, nflat, simple, obj, objwin, dispcnt, skip, false)) {
+        g_spu_draws = true;
         if (check == 1) {
             raster_obj(dispcnt, skip, obj, objwin);   /* the main processor's sprites, for the comparison */
             static uint32_t got[SUB_H][SUB_W];
@@ -1586,6 +1589,7 @@ void scan_fast(SubFramebuffer &fb, uint32_t dispcnt, const uint8_t *skip,
         g_subz_drew = true;
         return;
     }
+    g_spu_draws = false;
     raster_obj(dispcnt, skip, obj, objwin);
     g_subz.mark(1);
     ntr::gx_parallel_rows(SUB_H, 32, band, &job, par);
@@ -2786,7 +2790,9 @@ void ppu_scanout_sub(SubFramebuffer &fb)
         std::memset(skip, 0, sizeof skip);
     if (twod_old_on())
         scan_ref(fb, dispcnt, skip, g_obj, g_objwin);
-    else if (!shown || twod_nocache_on())
+    else if (!shown || twod_nocache_on() || g_spu_draws)
+        /* PS3 port (2026-12-21): the SPUs draw this screen in a quarter of a millisecond, beside the processor. Finding out that nothing
+           changed (0.4 ms) and keeping what it was drawn from (0.75 ms) cost the processor more than that. */
         scan_fast(fb, dispcnt, skip, g_obj, g_objwin);
     else
         scan_cached(fb, dispcnt, skip);
@@ -6235,10 +6241,22 @@ void ppu_compose_stacked(const uint32_t *top, const SubFramebuffer &sub,
     const uint32_t *hrs = (ry >= 2 && rx == ry && active_w == SUB_W * rx && sh == SUB_H * ry) ? hr_for(sub, ry) : nullptr;
     for (int y = 0; hrs && y < sh; ++y)
         std::memcpy(dst + (size_t)(b_y + y) * dst_w, hrs + (size_t)y * active_w, (size_t)active_w * 4);
-    for (int y = 0; !hrs && y < sh; ++y) {
+    for (int y = 0, was = -1; !hrs && y < sh; ++y) {
         const int sy = ry > 0 ? y / ry : (y * SUB_H) / sh;
         const uint32_t *src = sub.px[sy < SUB_H ? sy : SUB_H - 1];
         uint32_t *out = dst + (size_t)(b_y + y) * dst_w;
+        /* PS3 port (2026-12-21): the same pixels without a division for each: a row of the size it is, the row above again, or each
+           pixel rx times */
+        if (rx == 1 && active_w == SUB_W) { std::memcpy(out, src, (size_t)active_w * 4); continue; }
+        if (sy == was) { std::memcpy(out, out - dst_w, (size_t)active_w * 4); continue; }
+        was = sy;
+        if (rx > 0) {
+            for (int x = 0, sx = 0; x < active_w; ++sx) {
+                const uint32_t c = src[sx < SUB_W ? sx : SUB_W - 1];
+                for (const int e = x + rx < active_w ? x + rx : active_w; x < e; ++x) out[x] = c;
+            }
+            continue;
+        }
         for (int x = 0; x < active_w; ++x) {
             const int sx = rx > 0 ? x / rx : (x * SUB_W) / active_w;
             out[x] = src[sx < SUB_W ? sx : SUB_W - 1];

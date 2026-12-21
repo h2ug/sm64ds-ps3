@@ -588,6 +588,8 @@ void gx_card_note_behind();
 int gx_card_behind_seen();
 int gx_card_pre_needed();
 void gx_card_retire(const Framebuffer *fb);
+// asked just before a retired tick's finished picture is read back into its framebuffer, whose 2D alone is gone after that
+void gx_card_retired_reader(void (*before)(void));
 int gx_card_retained(const Framebuffer *fb);   // 0 no, 1 a retained tick, 2 a retained picture between ticks
 // run hunt8, lane GPUINTERP1: a picture between two ticks drawn on the card.
 // gx_card_interp_clear is gx_clear_fill for it (the card keeps the frame and

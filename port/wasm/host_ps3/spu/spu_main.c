@@ -7,16 +7,18 @@
 #include "kernel.h"
 
 #define TAG 1
+#define TAG_LATER 2   /* the puts nobody waits for at once */
 
 uint8_t arena[ARENA_SIZE] __attribute__((aligned(128)));
 static SpuCtl ctl __attribute__((aligned(128)));
 static SpuDone done __attribute__((aligned(128)));
 
-static void dma_wait(void)
+static void dma_wait_for(uint32_t tag)
 {
-    mfc_write_tag_mask(1u << TAG);
+    mfc_write_tag_mask(1u << tag);
     mfc_read_tag_status_all();
 }
+static void dma_wait(void) { dma_wait_for(TAG); }
 
 /* A transfer of 16 bytes or more has to start and end on 16-byte lines; a shorter one is 1, 2, 4 or 8 bytes on
    its own boundary. A real SPU stops at anything else without a word (the emulator lets it pass), so the ends of an
@@ -39,6 +41,11 @@ static void dma(uint8_t *ls, uint64_t ea, uint32_t size, uint32_t cmd)
 
 void dma_get(void *ls, uint64_t ea, uint32_t size) { dma((uint8_t *)ls, ea, size, MFC_GET_CMD); }
 void dma_put(const void *ls, uint64_t ea, uint32_t size) { dma((uint8_t *)(uintptr_t)ls, ea, size, MFC_PUT_CMD); }
+void dma_put_start(const void *ls, uint64_t ea, uint32_t size)
+{
+    spu_mfcdma64((void *)(uintptr_t)ls, mfc_ea2h(ea), mfc_ea2l(ea), size, TAG_LATER, MFC_PUT_CMD);
+}
+void dma_put_end(void) { dma_wait_for(TAG_LATER); }
 
 int main(uint64_t slot_ea, uint64_t a1, uint64_t a2, uint64_t a3)
 {

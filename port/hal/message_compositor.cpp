@@ -107,6 +107,7 @@
 //     port/ppu_blend.txt section 4 took by hand-patching raster_obj for mg8;
 //     keeping it means the next lane's per-pixel transcript needs no patch.
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -518,61 +519,6 @@ bool sample_bg(const BgConfig &c, int x, int y, uint32_t &out) {
 /* TITLEPERF1: the per-tick getenv calls of the composite, read once. */
 inline bool msg_composite_debug() { static const bool v = std::getenv("SM64DS_MSG_COMPOSITE_DEBUG") != nullptr; return v; }
 
-/* TITLEPERF1: SM64DS_COMPA_ROWFAST=0 puts the per-pixel sample_bg loop back on the same binary (the A/B for the row sampler below) */
-inline bool row_fast_off() {
-    static int off = -1;
-    if (off < 0) {
-#ifndef PORT_ROM_CLEAN
-        const char *e = std::getenv("SM64DS_COMPA_ROWFAST");
-        off = (e && e[0] == '0') ? 1 : 0;
-#else
-        off = 0;
-#endif
-    }
-    return off != 0;
-}
-
-/* TITLEPERF1: sample_bg for the 256 pixels of one row, a tiled (non-bitmap) background only. The screen entry, the flips and the tile's
-   address are read once per 8 pixels instead of once per pixel; every value is the one sample_bg would have returned (the same volatile
-   reads at the same addresses, in the same arithmetic), so a row filled here equals 256 calls of sample_bg. hit[x] 0 = transparent. */
-void sample_bg_row(const BgConfig &c, int y, uint32_t *col, uint8_t *hit) {
-    const int py = (y + c.vofs) & (c.tiles_h * 8 - 1);
-    const int wmask = c.tiles_w * 8 - 1;
-    const int ty = py >> 3, fy0 = py & 7;
-    int last_tx = -1;
-    int fxflip = 0;
-    uint32_t vrow = 0;      /* the tile's row of indices (8 bpp: 8 bytes, 4 bpp: 4 bytes) */
-    uint32_t palbase = 0;
-    for (int x = 0; x < 256; ++x) {
-        const int px = (x + c.hofs) & wmask;
-        const int tx = px >> 3;
-        if (tx != last_tx) {
-            last_tx = tx;
-            const uint16_t se = rd16(screen_entry_addr(c, tx, ty));
-            const int tile = se & 0x3FF;
-            int fy = fy0;
-            if (se & 0x800) fy = 7 - fy;
-            fxflip = (se & 0x400) ? 1 : 0;
-            vrow = c.bpp8 ? c.chars + tile * 64 + fy * 8 : c.chars + tile * 32 + fy * 4;
-            palbase = c.bpp8 ? 0u : (uint32_t)((se >> 12) & 0xF) * 16u;
-        }
-        int fx = px & 7;
-        if (fxflip) fx = 7 - fx;
-        uint32_t index;
-        if (c.bpp8) {
-            index = *reinterpret_cast<volatile uint8_t *>(vrow + fx);
-            if (index == 0) { hit[x] = 0; continue; }
-        } else {
-            const uint8_t pair = *reinterpret_cast<volatile uint8_t *>(vrow + (fx >> 1));
-            index = (fx & 1) ? (pair >> 4) : (pair & 0xF);
-            if (index == 0) { hit[x] = 0; continue; }
-            index += palbase;
-        }
-        col[x] = bgr555(rd16(kPlttBase + index * 2));
-        hit[x] = 1;
-    }
-}
-
 // ---- the window unit (engine A, register base 0x04000000) ------------------
 // Mirror of ppu_sub.cpp's read_windows/window_mask. Bits 0..3 BG0..BG3, bit 4
 // OBJ, bit 5 colour effect. Edges are exclusive; a right/bottom at or before
@@ -798,6 +744,37 @@ inline unsigned window_mask(const Windows &w, int x, int y) {
     return w.out;
 }
 
+/* PS3 port (2026-12-21): the same answers a row at a time. window_row: window_mask for the row's 256 dots. window_row_as_above: this row's
+   answers are the ones of the row before it (false when that is not plain from the rectangles). windows_show_bg0: no dot anywhere can have
+   a mask without bit 0, whichever window it is in. */
+void window_row(const Windows &w, int y, uint8_t *out) {
+    if (!w.any) { std::memset(out, 0x3F, 256); return; }
+    if (w.rows_on) {
+        for (int x = 0; x < 256; ++x) out[x] = (uint8_t)window_mask(w, x, y);
+        return;
+    }
+    if (w.obj_on)
+        for (int x = 0; x < 256; ++x) out[x] = (uint8_t)(g_objwin[y][x] ? w.obj_in : w.out);
+    else
+        std::memset(out, (int)w.out, 256);
+    for (int i = 1; i >= 0; --i) {
+        if (!w.on[i] || y < w.y1[i] || y >= w.y2[i]) continue;
+        const int x1 = w.x1[i] < 0 ? 0 : w.x1[i], x2 = w.x2[i] > 256 ? 256 : w.x2[i];
+        if (x2 > x1) std::memset(out + x1, (int)w.in[i], (size_t)(x2 - x1));
+    }
+}
+bool window_row_as_above(const Windows &w, int y) {
+    if (y <= 0 || y >= 192) return false;
+    if (!w.any) return true;
+    if (w.rows_on || w.obj_on) return false;
+    for (int i = 0; i < 2; ++i)
+        if (w.on[i] && (y >= w.y1[i] && y < w.y2[i]) != (y - 1 >= w.y1[i] && y - 1 < w.y2[i])) return false;
+    return true;
+}
+bool windows_show_bg0(const Windows &w) {
+    return !w.any || ((w.out & 1u) && (!w.on[0] || (w.in[0] & 1u)) && (!w.on[1] || (w.in[1] & 1u)) && (!w.obj_on || (w.obj_in & 1u)));
+}
+
 /* ---- THE 3D LAYER INSIDE THE WINDOW UNIT (run hunt5, lane WIPES1) -------------
  *
  * The minigames' star / circle wipes (dWipe_c, src/func_0202ee94.c) are not a
@@ -850,6 +827,7 @@ inline bool winobj_off_env() {
 void hide_3d_outside_windows(uint32_t dispcnt, const Windows &w, ntr::Framebuffer &fb)
 {
     if (!w.any || hide3d_off_env() || !bg0_3d_shown(dispcnt)) return;
+    if (windows_show_bg0(w)) return;       /* every dialogue box */
     /* the DS columns / rows whose mask clears BG0, one verdict per DS pixel */
     static uint8_t hid[192][256];
     bool any_hidden = false;
@@ -995,6 +973,10 @@ struct Cell { uint32_t color; bool hit; uint8_t owner; uint8_t prio;
    grow for it. */
 static_assert(sizeof(Cell) == 8, "Cell grew");
 alignas(16) Cell g_a[192][256];   /* 16: the SPU blit copies it line for line (spu_blit) */
+/* PS3 port (2026-12-21): the rows of g_a with something drawn in them. Whatever sets a cell's hit sets its row's byte; the clear, the final
+   blit and the copy for the pictures between ticks look at those rows only. Most screens draw in a few of the 192, and walking the empty
+   ones took the PS3 1 to 3 ms a tick. SM64DS_TWOD_VERIFY=1 checks that no row is missed. */
+uint8_t g_a_row[192];
 
 // Owner ids: 0-3 are BG0..BG3 and 4 is the sprite layer. The same numbering is
 // the bit position in the layer switch below, so a mask and an attribution row
@@ -2245,6 +2227,7 @@ void raster_obj(uint32_t dispcnt, const Blend &bl, const Windows &win,
                 }
                 g_a[py][px].color = color;
                 g_a[py][px].hit = true;
+                g_a_row[py] = 1;
                 g_a[py][px].owner = kOwnerObj;
                 g_mghr_idx[py][px] = (uint8_t)i;
                 /* whose texel this is, for the widescreen placement */
@@ -2489,10 +2472,14 @@ void bm_fill_default(uint32_t dispcnt, const Windows &w) {
         for (int hy = hy0; hy < hy1; ++hy) {
             const int y = hy < j.top ? -1 : (hy - j.top) * 192 / j.ph;   // ds_row_under(hy)
             unsigned char *row = g_bm + (size_t)hy * ntr::SCREEN_W;
+            if (j.card && hy > hy0 && (y == wm_y || (y == wm_y + 1 && window_row_as_above(*j.w, y)))) {
+                std::memcpy(row, row - ntr::SCREEN_W, (size_t)j.aw);     /* nothing but the window decides here, and it is the row above's */
+                wm_y = y;
+                continue;
+            }
             if (y != wm_y) {
                 wm_y = y;
-                if (y >= 0 && y < 192)
-                    for (int x = 0; x < 256; ++x) wmrow[x] = (unsigned char)(window_mask(*j.w, x, y) & 0xFF);
+                if (y >= 0 && y < 192) window_row(*j.w, y, wmrow);
             }
             const uint8_t *crow = j.cover ? j.cover + (size_t)hy * ntr::SCREEN_W : nullptr;
             for (int hx = 0; hx < j.aw; ++hx) {
@@ -2671,6 +2658,99 @@ void bg_loop_ref(Cell (*a)[256], const BgConfig *bgs, const Windows &win,
     }
 }
 
+/* PS3 port (2026-12-21): THE BG LOOP BY TILES. bg_loop_ref asks every enabled layer at every one of the 49,152 dots, and most of a menu's
+   dots are holes: on the PS3 5 ms of a 16.7 ms step went by to draw 459 dots. Here each layer is drawn whole before the next one, far to
+   near, which is the same thing (what a dot becomes depends on that dot alone and on the order of its layers), 8x8 tile by tile, and a tile
+   with nothing in it is looked at once per layer. The colours, the window test and the blend are bg_loop_ref's. */
+struct BgDraw {                        /* one composite's; the colours and the window rows are filled in as they are asked for */
+    const Windows &win;
+    const Blend &bl;
+    uint32_t *pal;                     /* 256 */
+    uint8_t (*wrow)[256], *wrow_in;    /* 192 rows */
+    bool pal_in;
+};
+struct BgLayerDraw {
+    uint64_t tag;          /* hit, owner and priority where Cell has them, above the colour */
+    unsigned bit;
+    bool alpha;
+};
+inline BgLayerDraw bg_layer_draw(const BgConfig &c, int bg, const Blend &bl)
+{
+    BgLayerDraw l;
+    l.tag = ((uint64_t)1 | (uint64_t)bg << 8 | (uint64_t)c.priority << 16) << 32;
+    l.bit = 1u << bg;
+    l.alpha = !bl.off && bl.mode == 1 && (bl.first & (1u << bg));
+    return l;
+}
+inline void bg_put(BgDraw &d, const BgLayerDraw &l, int x, int y, uint32_t s)
+{
+    unsigned mask = 0x3F;
+    if (d.win.any) {
+        if (!d.wrow_in[y]) { window_row(d.win, y, d.wrow[y]); d.wrow_in[y] = 1; }
+        mask = d.wrow[y][x];
+        if (!(mask & l.bit)) return;
+    }
+    Cell &c = g_a[y][x];
+    if (l.alpha && (mask & 0x20) && c.hit && (d.bl.second & (1u << c.owner))) s = blend_alpha(s, c.color, d.bl.eva, d.bl.evb);
+    const uint64_t v = l.tag | s;
+    static_assert(offsetof(Cell, hit) == 4 && offsetof(Cell, owner) == 5 && offsetof(Cell, prio) == 6, "bg_layer_draw's tag");
+    std::memcpy(&c, &v, sizeof c);
+    g_a_row[y] = 1;
+}
+void bg_layer_bitmap(BgDraw &d, const BgConfig &c, int bg)
+{
+    const BgLayerDraw l = bg_layer_draw(c, bg, d.bl);
+    for (int y = 0; y < 192; ++y)
+        for (int x = 0; x < 256; ++x) {
+            uint32_t s;
+            if (sample_bg(c, x, y, s)) bg_put(d, l, x, y, s);
+        }
+}
+void bg_layer_tiles(BgDraw &d, const BgConfig &c, int bg)
+{
+    const BgLayerDraw l = bg_layer_draw(c, bg, d.bl);
+    uint8_t seen[1024];                    /* by tile number: 0 not looked at, 1 nothing in it, 2 something */
+    std::memset(seen, 0, sizeof seen);
+    const uint32_t tile_bytes = c.bpp8 ? 64 : 32, row_bytes = tile_bytes / 8;
+    const int off = c.hofs & 7, tx0 = c.hofs >> 3;
+    for (int y = 0; y < 192;) {
+        const int py = (y + c.vofs) & (c.tiles_h * 8 - 1), fy0 = py & 7;
+        const int rows = 8 - fy0 < 192 - y ? 8 - fy0 : 192 - y;
+        for (int col = 0, x0 = -off; x0 < 256; ++col, x0 += 8) {
+            const uint16_t se = rd16(screen_entry_addr(c, (tx0 + col) & (c.tiles_w - 1), py >> 3));
+            const unsigned tile = se & 0x3FF;
+            const uint32_t at = c.chars + tile * tile_bytes;
+            if (!seen[tile]) {
+                uint32_t any = 0;
+                for (uint32_t i = 0; i < tile_bytes; i += 4) any |= rd32(at + i);
+                seen[tile] = any ? 2 : 1;
+            }
+            if (seen[tile] == 1) continue;
+            if (!d.pal_in) {
+                for (int i = 0; i < 256; ++i) d.pal[i] = bgr555(rd16(kPlttBase + i * 2));
+                d.pal_in = true;
+            }
+            const bool hflip = (se & 0x400) != 0, vflip = (se & 0x800) != 0;
+            for (int r = 0; r < rows; ++r) {
+                const uint32_t ra = at + (uint32_t)(vflip ? 7 - (fy0 + r) : fy0 + r) * row_bytes;
+                int x = hflip ? x0 + 7 : x0;
+                const int step = hflip ? -1 : 1;
+                if (c.bpp8) {
+                    uint64_t v = (uint64_t)rd32(ra) | (uint64_t)rd32(ra + 4) << 32;
+                    for (; v; v >>= 8, x += step)
+                        if ((v & 0xFF) && x >= 0 && x < 256) bg_put(d, l, x, y + r, d.pal[v & 0xFF]);
+                } else {
+                    const uint32_t *const pal = d.pal + ((se >> 12) & 0xF) * 16;
+                    uint32_t v = rd32(ra);
+                    for (; v; v >>= 4, x += step)
+                        if ((v & 0xF) && x >= 0 && x < 256) bg_put(d, l, x, y + r, pal[v & 0xF]);
+                }
+            }
+        }
+        y += rows;
+    }
+}
+
 Cell (*g_a_ref)[256];
 long g_a_frames, g_a_bad, g_a_badcells;
 
@@ -2721,6 +2801,14 @@ void twod_verify_a_end(const BgConfig *bgs, const Windows &win, unsigned lmask,
                 ++n;
             }
         }
+    long missed = 0;                      /* rows with something in them that g_a_row does not name */
+    for (int y = 0; y < 192; ++y)
+        for (int x = 0; x < 256 && !g_a_row[y]; ++x)
+            if (g_a[y][x].hit) { ++missed; break; }
+    if (missed) {
+        if (!n) ++g_a_bad;
+        std::fprintf(stderr, "[twod] engA MISMATCH composite %ld: %ld drawn rows are not marked\n", g_a_frames, missed);
+    }
     if (!n) return;
     ++g_a_bad;
     g_a_badcells += n;
@@ -3424,6 +3512,7 @@ static int g_mc_replay;
 static const uint32_t *g_mc_dirty_final;   /* MGINTERP1: the tick's finished picture, for a replay that redraws only what moved */
 static uint32_t *g_mc_pre_blit;
 alignas(16) static Cell g_a_tick[192][256];
+static uint8_t g_a_tick_row[192];      /* its rows with something in them, as g_a_row */
 static unsigned char g_mc_regs_drawn[0x40], g_mc_oam_drawn[0x400];
 
 /* ---- MGHIRES1: ENGINE A's TURNED AND SUB-PIXEL SPRITES AT RENDER SCALE (run after093) ------------------------
@@ -3755,6 +3844,7 @@ static void mghr_a_end(ntr::Framebuffer &fb, uint32_t dispcnt, const Windows &wi
             *reinterpret_cast<volatile uint16_t *>(oam_a() + sel[k] * 8u) = oam_keep[k];
         std::memcpy(g_mghr_wo, g_a, sizeof g_a);
         std::memcpy(g_a, g_mghr_keep, sizeof g_a);
+        std::memset(g_a_row, 1, sizeof g_a_row);     /* what it was before the replay: any row may have something */
         if (pre) {
             pre_wo.resize((size_t)BW * (hy1 - hy0));
             for (int hy = hy0; hy < hy1; ++hy) {
@@ -3945,8 +4035,14 @@ static bool spu_blit(ntr::Framebuffer &fb, int sx, const int *rowy, bool honour3
         std::memcpy(g_sb_before, &fb.px[0][0], px * 4);
         if (bm_on) std::memcpy(g_sb_bm_before, g_bm, px);
     }
+    /* the DS rows with something to do: a cell to draw, or a line of the tick's copy to bring up to date */
+    uint32_t rows[6] = {0, 0, 0, 0, 0, 0}, any = 0;
+    for (int y = 0; y < 192; ++y)
+        if (g_a_row[y] || (tick && g_a_tick_row[y])) rows[y >> 5] |= 1u << (y & 31);
+    for (int i = 0; i < 6; ++i) any |= rows[i];
+    if (!any && on != 2) return true;
     for (int i = 0; i <= 192; ++i) g_sb_rowy[i] = rowy[i];
-    uint32_t w[14];
+    uint32_t w[20];
     unsigned n = 0;
     w[n++] = (uint32_t)reinterpret_cast<uintptr_t>(&g_a[0][0]);
     w[n++] = tick ? (uint32_t)reinterpret_cast<uintptr_t>(&g_a_tick[0][0]) : 0;
@@ -3957,6 +4053,7 @@ static bool spu_blit(ntr::Framebuffer &fb, int sx, const int *rowy, bool honour3
     w[n++] = (uint32_t)reinterpret_cast<uintptr_t>(&g_sb_counts[0][0]);
     w[n++] = (uint32_t)sx; w[n++] = honour3d ? 1u : 0u; w[n++] = (uint32_t)p3d; w[n++] = first;
     w[n++] = (uint32_t)kOwnerObj; w[n++] = GX_OV_FRONT; w[n++] = GX_OV_BEHIND;
+    for (int i = 0; i < 6; ++i) w[n++] = rows[i];
     const unsigned parts = port_spu_blit(w, n);
     if (!parts || parts > 8) return false;
     unsigned hits = 0, behind = 0;
@@ -3965,6 +4062,7 @@ static bool spu_blit(ntr::Framebuffer &fb, int sx, const int *rowy, bool honour3
         behind |= g_sb_counts[p][1];
     }
     if (behind) ntr::gx_card_note_behind();
+    if (tick && on != 2) std::memcpy(g_a_tick_row, g_a_row, sizeof g_a_tick_row);
     if (g_cz.on > 0) g_cz.hits[g_cz.live] += hits;
     if (on == 2) {                     /* keep the SPUs' result, put back what was there, let the loop draw */
         std::memcpy(g_sb_pic, &fb.px[0][0], px * 4);
@@ -4317,8 +4415,11 @@ extern "C" void port_message_composite_engine_a(void *fbp)
     g_cz.mark(2);
     // Clear the hit buffer, then BGs by priority (lower priority drawn last so
     // it wins), honouring the per-pixel window mask.
-    for (int y = 0; y < 192; ++y)
+    for (int y = 0; y < 192; ++y) {
+        if (!g_a_row[y]) continue;
         for (int x = 0; x < 256; ++x) g_a[y][x].hit = false;
+        g_a_row[y] = 0;
+    }
     g_cz.mark(7);
 
     const unsigned lmask = layer_mask_env();
@@ -4328,9 +4429,9 @@ extern "C" void port_message_composite_engine_a(void *fbp)
        used to test all sixteen (priority, BG) pairs at every pixel, far to near,
        and skip the ones not enabled, not at that priority or not in the layer
        filter; this list is those same tests answered once, in the same order,
-       so each pixel visits only the layers that can draw. A frame with none
-       (every level's HUD is sprites) skips the loop. The window test and
-       everything after it are per pixel as before. bg_loop_ref is the old loop
+       so only the layers that can draw are visited. A frame with none
+       (every level's HUD is sprites) skips the loop. Each layer is drawn by
+       its tiles (bg_layer_tiles). bg_loop_ref is the old loop
        (SM64DS_TWOD_VERIFY=1 compares the two, SM64DS_TWOD_OLD=1 runs it alone). */
     int bgorder[4], nbg = 0;
     for (int prio = 3; prio >= 0; --prio)
@@ -4340,39 +4441,16 @@ extern "C" void port_message_composite_engine_a(void *fbp)
     const bool verify_a = twod_verify_a_begin();
     if (twod_old_a_on()) {
         bg_loop_ref(g_a, bgs, win, lmask, bl);
+        std::memset(g_a_row, 1, sizeof g_a_row);
     } else if (nbg) {
-        static uint32_t rcol[4][256];
-        static uint8_t rhit[4][256];
-        const bool rowfast = !row_fast_off();
-        for (int y = 0; y < 192; ++y) {
-            bool rf[4] = {false, false, false, false};
-            if (rowfast)
-                for (int k = 0; k < nbg; ++k) {
-                    const int bg = bgorder[k];
-                    if (!bgs[bg].bmp) { sample_bg_row(bgs[bg], y, rcol[bg], rhit[bg]); rf[bg] = true; }
-                }
-            for (int x = 0; x < 256; ++x) {
-                const unsigned mask = window_mask(win, x, y);
-                for (int k = 0; k < nbg; ++k) {
-                    const int bg = bgorder[k];
-                    if (!(mask & (1u << bg))) continue;
-                    uint32_t s;
-                    if (rf[bg] ? (rhit[bg][x] ? (s = rcol[bg][x], true) : false) : sample_bg(bgs[bg], x, y, s)) {
-                        // BGs draw far->near (prio 3..0, then bg 3..0), so when
-                        // a 1st-target BG writes, g_a already holds the layer
-                        // directly below it. Mode-1 alpha over a 2nd-target 2D
-                        // layer, gated by window bit 5.
-                        if (!bl.off && bl.mode == 1 && (mask & 0x20)
-                            && (bl.first & (1u << bg)) && g_a[y][x].hit
-                            && (bl.second & (1u << g_a[y][x].owner)))
-                            s = blend_alpha(s, g_a[y][x].color, bl.eva, bl.evb);
-                        g_a[y][x].color = s;
-                        g_a[y][x].hit = true;
-                        g_a[y][x].owner = (uint8_t)bg;
-                        g_a[y][x].prio = (uint8_t)bgs[bg].priority;
-                    }
-                }
-            }
+        static uint32_t pal[256];
+        static uint8_t wrow[192][256], wrow_in[192];
+        std::memset(wrow_in, 0, sizeof wrow_in);
+        BgDraw d = {win, bl, pal, wrow, wrow_in, false};
+        for (int k = 0; k < nbg; ++k) {
+            const BgConfig &c = bgs[bgorder[k]];
+            if (c.bmp) bg_layer_bitmap(d, c, bgorder[k]);
+            else bg_layer_tiles(d, c, bgorder[k]);
         }
     }
     if (verify_a) twod_verify_a_end(bgs, win, lmask, bl, dispcnt);
@@ -4799,12 +4877,18 @@ extern "C" void port_message_composite_engine_a(void *fbp)
     const bool spu_blit_checking = spu_blit_done && spu_blit_knob() == 2;
     if (spu_blit_checking) spu_blit_done = false;   /* the loop draws too; spu_blit_check compares */
 #endif
-    if (!g_mc_replay && !spu_blit_done) std::memcpy(g_a_tick, g_a, sizeof g_a_tick);
+    if (!g_mc_replay && !spu_blit_done)
+        for (int y = 0; y < 192; ++y) {
+            if (!g_a_row[y] && !g_a_tick_row[y]) continue;
+            std::memcpy(g_a_tick[y], g_a[y], sizeof g_a[y]);
+            g_a_tick_row[y] = g_a_row[y];
+        }
     for (int pass = 0; pass < 2; ++pass) {
     if (pass && !g_hud_row_live) break;
     if (!pass && spu_blit_done) continue;
     /* pass 0 = the DS plane, pass 1 = the moved coin block's own plane (drawn after, so it covers what is under it) */
     for (int y = 0; y < 192; ++y) {
+        if (!pass && !g_a_row[y] && !(mc_dirty && g_a_tick_row[y])) continue;   /* nothing drawn in this row, now or by the tick */
         for (int x = 0; x < 256; ++x) {
             const Cell &gc = pass ? g_hud_cells[y][x] : g_a[y][x];
             if (mc_dirty && !pass) {

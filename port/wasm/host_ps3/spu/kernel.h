@@ -6,6 +6,9 @@
 /* any address and size; ls and ea have to agree in their low 4 bits; returns when done */
 void dma_get(void *ls, uint64_t ea, uint32_t size);
 void dma_put(const void *ls, uint64_t ea, uint32_t size);
+/* a put that is not waited for: whole lines of 16 bytes on both sides, at most 16 KB, one at a time; dma_put_end waits for it */
+void dma_put_start(const void *ls, uint64_t ea, uint32_t size);
+void dma_put_end(void);
 
 /* One buffer for the kernels' big tables: only one kernel runs at a time, and together they would not leave the
    256 KB of an SPU any stack (build.py checks what is left). */

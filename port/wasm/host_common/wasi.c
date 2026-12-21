@@ -8,6 +8,9 @@
  * Only plain POSIX calls that the PS3 SDK's C library has as well: a directory is kept as
  * its path and never opened, and what a file was opened with is remembered here.
  *
+ * Two kinds of files are answered for from memory: the game's own (pack.h), and on the PS3
+ * settings.json (THE KEPT FILE below).
+ *
  * Layouts and constants: wasi-sdk's wasi/wasip1.h (snapshot preview 1). */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -25,6 +28,7 @@
 #include <unistd.h>
 
 #include "host.h"
+#include "pack.h"
 
 typedef struct w2c_wasi__snapshot__preview1 W;
 
@@ -118,14 +122,26 @@ typedef struct {
     const char *preopen;  /* guest name of a preopened directory */
     DirEnt *ents;         /* listing for fd_readdir, taken when it starts at cookie 0 */
     size_t nents;
+    const uint8_t *mem;   /* a file in memory: its bytes (host is -1 then), how many, and where the next read starts */
+    uint8_t *own;         /* what to free when it is closed */
+    uint32_t size, pos;
+    uint64_t date;        /* seconds */
 } Fd;
 
 #define MAX_FDS 1024
+#define PACK_DATE 1700000000u   /* the pack's files say this one: they do not change */
 static Fd g_fd[MAX_FDS];
 static char g_root[PATH_MAX];
 static size_t g_root_len;
 
 static Fd *fd_get(u32 fd) { return fd < MAX_FDS && g_fd[fd].used ? &g_fd[fd] : NULL; }
+
+static int fd_free(void)
+{
+    for (int i = 4; i < MAX_FDS; ++i)
+        if (!g_fd[i].used) return i;
+    return -1;
+}
 
 static void free_listing(Fd *f)
 {
@@ -214,6 +230,7 @@ int wasi_init(const char *root)
         if ((!strncmp(*e, "PORT_", 5) || !strncmp(*e, "SM64DS_", 7)) && strncmp(*e, "PORT_WASM_EXE_PATH=", 19))
             env_add(*e);
     if (g_trace) host_log("[host] / is %s\n", g_root);
+    pack_start(g_root);
     return 1;
 }
 
@@ -343,10 +360,24 @@ void w2c_wasi__snapshot__preview1_proc_exit(W *w, u32 code)
 }
 
 /* ------------------------------------------------------------------ fd calls */
+/* what stat would say of a file or a folder that is answered for from memory */
+static void mem_stat(struct stat *st, int dir, uint32_t size, uint64_t date)
+{
+    memset(st, 0, sizeof *st);
+    st->st_mode = dir ? S_IFDIR | 0555 : S_IFREG | 0444;
+    st->st_nlink = 1;
+    st->st_size = size;
+    st->st_atime = st->st_mtime = st->st_ctime = (time_t)date;
+}
+
 /* what stat says of an open file; a descriptor of the host's console is a terminal */
 static int fd_stat(u32 fd, const Fd *f, struct stat *st)
 {
     if (f->is_dir) return stat(f->path, st);
+    if (f->mem) {
+        mem_stat(st, 0, f->size, f->date);
+        return 0;
+    }
 #ifdef HOST_PS3
     if (fd <= 2) {
         memset(st, 0, sizeof *st);
@@ -394,6 +425,7 @@ u32 w2c_wasi__snapshot__preview1_fd_close(W *w, u32 fd)
     if (!f) return E_BADF;
     if (fd <= 2) return E_SUCCESS;   /* keep the host's stdio */
     if (f->host >= 0) close(f->host);
+    free(f->own);
     free(f->path);
     free_listing(f);
     memset(f, 0, sizeof *f);
@@ -523,6 +555,14 @@ u32 w2c_wasi__snapshot__preview1_fd_read(W *w, u32 fd, u32 iovs, u32 n, u32 nrea
         u32 buf = ld32(iovs + 8 * i), len = ld32(iovs + 8 * i + 4);
         if (!len) continue;
         CHECK(buf, len);
+        if (f->mem) {
+            const u32 left = f->size > f->pos ? f->size - f->pos : 0, k = len < left ? len : left;
+            mem_out(buf, f->mem + f->pos, k);
+            f->pos += k;
+            total += k;
+            if (k < len) break;
+            continue;
+        }
         int64_t r = file_to_mem(f->host, buf, len);
         if (r < 0) {
             if (total) break;
@@ -541,6 +581,7 @@ u32 w2c_wasi__snapshot__preview1_fd_write(W *w, u32 fd, u32 iovs, u32 n, u32 nwr
     Fd *f = fd_get(fd);
     if (!f) return E_BADF;
     if (f->is_dir) return E_ISDIR;
+    if (f->mem) return E_BADF;
     CHECK(iovs, 8ull * n);
     CHECK(nwritten, 4);
     if (f->append && fd > 2) lseek(f->host, 0, SEEK_END);
@@ -571,6 +612,13 @@ u32 w2c_wasi__snapshot__preview1_fd_seek(W *w, u32 fd, u64 offset, u32 whence, u
     CHECK(out, 8);
     int wh = whence == 0 ? SEEK_SET : whence == 1 ? SEEK_CUR : whence == 2 ? SEEK_END : -1;
     if (wh < 0) return E_INVAL;
+    if (f->mem) {
+        const int64_t to = (int64_t)offset + (wh == SEEK_CUR ? f->pos : wh == SEEK_END ? f->size : 0);
+        if (to < 0 || to > 0x7FFFFFFF) return E_INVAL;
+        f->pos = (uint32_t)to;
+        st64(out, (uint64_t)to);
+        return E_SUCCESS;
+    }
     off_t r = lseek(f->host, (off_t)(int64_t)offset, wh);
     if (r < 0) return werr(errno);
     st64(out, (uint64_t)r);
@@ -582,7 +630,7 @@ u32 w2c_wasi__snapshot__preview1_fd_sync(W *w, u32 fd)
     (void)w;
     Fd *f = fd_get(fd);
     if (!f) return E_BADF;
-    if (f->is_dir || fd <= 2) return E_SUCCESS;
+    if (f->is_dir || f->mem || fd <= 2) return E_SUCCESS;
     return fsync(f->host) == 0 ? E_SUCCESS : werr(errno);
 }
 
@@ -710,6 +758,94 @@ static const char *guest_path(const char *host)
     return strncmp(host, g_root, g_root_len) ? host : host[g_root_len] ? host + g_root_len : "/";
 }
 
+/* ---- files in memory */
+/* The name of a guest path from the root, without a '/' in front, taken from its letters alone. */
+static int guest_name(u32 dirfd, u32 path, u32 len, char *out)
+{
+    Fd *d = fd_get(dirfd);
+    if (!d || !d->is_dir || !d->path || len >= PATH_MAX || !mem_ok(path, len)) return 0;
+    char rel[PATH_MAX];
+    mem_in(rel, path, len);
+    rel[len] = 0;
+    if (strlen(rel) != len) return 0;
+    for (char *p = rel; *p; ++p)
+        if (*p == '\\') *p = '/';
+    const char *base = guest_path(d->path) + 1;
+    size_t n = strlen(base);
+    if (n >= PATH_MAX) return 0;
+    memcpy(out, base, n + 1);
+    char *save = NULL;
+    for (char *tok = strtok_r(rel, "/", &save); tok; tok = strtok_r(NULL, "/", &save)) {
+        if (!strcmp(tok, ".")) continue;
+        if (!strcmp(tok, "..")) {
+            while (n && out[--n] != '/') {
+            }
+            out[n] = 0;
+            continue;
+        }
+        const size_t tl = strlen(tok);
+        if (n + 1 + tl >= PATH_MAX) return 0;
+        if (n) out[n++] = '/';
+        memcpy(out + n, tok, tl + 1);
+        n += tl;
+    }
+    return n > 0;
+}
+
+/* THE KEPT FILE: settings.json. The game looks once a second whether it was changed (the PC version's player may edit
+   it meanwhile): two trips to the disk each time. On the PS3 only the game writes it, through the calls here, so its bytes
+   and its date are kept from the first look until then. SM64_HOST_KEEP=1 does it elsewhere, 0 nowhere. */
+static struct {
+    uint8_t *bytes;
+    struct stat st;
+    int valid;
+} g_kept;
+
+static int kept(const char *name)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("SM64_HOST_KEEP");
+#ifdef HOST_PS3
+        on = e ? atoi(e) != 0 : 1;
+#else
+        on = e && atoi(e) != 0;
+#endif
+    }
+    if (!on || strcasecmp(name, "settings.json")) return 0;
+    if (g_kept.valid) return 1;
+    char p[PATH_MAX];
+    if ((size_t)snprintf(p, sizeof p, "%s/settings.json", g_root) >= sizeof p) return 0;
+    const int h = open(p, O_RDONLY | O_CLOEXEC);
+    if (h < 0) return 0;
+    if (fstat(h, &g_kept.st) == 0 && S_ISREG(g_kept.st.st_mode) && g_kept.st.st_size > 0 && g_kept.st.st_size < 1 << 20) {
+        const size_t n = (size_t)g_kept.st.st_size;
+        free(g_kept.bytes);
+        g_kept.bytes = malloc(n);
+        size_t at = 0;
+        while (g_kept.bytes && at < n) {
+            const ssize_t r = read(h, g_kept.bytes + at, n - at);
+            if (r <= 0) break;
+            at += (size_t)r;
+        }
+        g_kept.valid = at == n;
+    }
+    close(h);
+    return g_kept.valid;
+}
+
+/* something is about to change at this path */
+static void changes(u32 dirfd, u32 path, u32 len)
+{
+    char name[PATH_MAX];
+    if (!guest_name(dirfd, path, len, name)) {
+        g_kept.valid = 0;
+        return;
+    }
+    if (pack_covers(name)) pack_drop(name);
+    if (!strcasecmp(name, "settings.json")) g_kept.valid = 0;
+}
+
 static u32 open_failed(const char *hp, int wr, u32 oflags, int err)
 {
     if (g_trace) host_log("[host] open %s (%s%s): %s\n", guest_path(hp), wr ? "w" : "r",
@@ -723,10 +859,45 @@ u32 w2c_wasi__snapshot__preview1_path_open(W *w, u32 fd, u32 dirflags, u32 path,
     (void)w;
     (void)rights_inh;
     char hp[PATH_MAX];
-    u32 e = resolve(fd, path, path_len, hp);
-    if (e) return e;
     CHECK(out, 4);
     int rd = (rights & RIGHT_FD_READ) != 0, wr = (rights & RIGHT_FD_WRITE) != 0;
+    if (wr || (oflags & 9)) changes(fd, path, path_len);
+    else if (guest_name(fd, path, path_len, hp)) {
+        const PackFile *pf = pack_find(hp);
+        if (pf || kept(hp)) {
+            if (oflags & 2) return E_NOTDIR;
+            uint8_t *own = NULL;
+            const uint8_t *b = pf ? pack_bytes(pf, &own) : g_kept.bytes;
+            const u32 size = pf ? pf->size : (u32)g_kept.st.st_size;
+            if (!pf && (b = own = malloc(size))) memcpy(own, g_kept.bytes, size);
+            if (b) {
+                const int slot = fd_free();
+                if (slot < 0) {
+                    free(own);
+                    return E_MFILE;
+                }
+                Fd *f = &g_fd[slot];
+                memset(f, 0, sizeof *f);
+                f->used = 1;
+                f->host = -1;
+                f->mem = b;
+                f->own = own;
+                f->size = size;
+                f->date = pf ? PACK_DATE : (uint64_t)g_kept.st.st_mtime;
+                char full[PATH_MAX + 1];
+                snprintf(full, sizeof full, "%.*s/%.*s", (int)g_root_len, g_root, (int)(PATH_MAX - g_root_len - 1), hp);
+                f->path = strdup(full);
+                st32(out, (u32)slot);
+                if (g_trace) host_log("[host] open /%s (r, in memory) -> fd %d\n", hp, slot);
+                return E_SUCCESS;
+            }
+        } else if (pack_covers(hp) && !pack_is_dir(hp)) {
+            if (g_trace) host_log("[host] open /%s (r): not in the pack\n", hp);
+            return E_NOENT;
+        }
+    }
+    u32 e = resolve(fd, path, path_len, hp);
+    if (e) return e;
     struct stat st;
     int there = stat(hp, &st) == 0, dir = there && S_ISDIR(st.st_mode);
     int h = -1;
@@ -742,12 +913,7 @@ u32 w2c_wasi__snapshot__preview1_path_open(W *w, u32 fd, u32 dirflags, u32 path,
         h = open(hp, fl, 0666);
         if (h < 0) return open_failed(hp, wr, oflags, errno);
     }
-    int slot = -1;
-    for (int i = 4; i < MAX_FDS; ++i)
-        if (!g_fd[i].used) {
-            slot = i;
-            break;
-        }
+    const int slot = fd_free();
     if (slot < 0) {
         if (h >= 0) close(h);
         return E_MFILE;
@@ -769,11 +935,31 @@ u32 w2c_wasi__snapshot__preview1_path_filestat_get(W *w, u32 fd, u32 flags, u32 
 {
     (void)w;
     char hp[PATH_MAX];
+    struct stat st;
+    CHECK(buf, 64);
+    if (guest_name(fd, path, len, hp)) {
+        const PackFile *pf = pack_find(hp);
+        const int dir = !pf && pack_is_dir(hp);
+        if (pf || dir || kept(hp)) {
+            if (pf || dir) mem_stat(&st, dir, pf ? pf->size : 0, PACK_DATE);
+            else st = g_kept.st;
+            put_filestat(buf, &st, hp);
+            if (g_trace) host_log("[host] stat /%s (in memory)\n", hp);
+            return E_SUCCESS;
+        }
+        if (pack_covers(hp)) {
+            if (g_trace) host_log("[host] stat /%s: not in the pack\n", hp);
+            return E_NOENT;
+        }
+    }
     u32 e = resolve(fd, path, len, hp);
     if (e) return e;
-    CHECK(buf, 64);
-    struct stat st;
-    if (((flags & 1) ? stat(hp, &st) : lstat(hp, &st)) != 0) return werr(errno);
+    if (((flags & 1) ? stat(hp, &st) : lstat(hp, &st)) != 0) {
+        e = werr(errno);
+        if (g_trace) host_log("[host] stat %s: not there\n", guest_path(hp));
+        return e;
+    }
+    if (g_trace) host_log("[host] stat %s\n", guest_path(hp));
     put_filestat(buf, &st, hp);
     return E_SUCCESS;
 }
@@ -782,6 +968,7 @@ u32 w2c_wasi__snapshot__preview1_path_create_directory(W *w, u32 fd, u32 path, u
 {
     (void)w;
     char hp[PATH_MAX];
+    changes(fd, path, len);
     u32 e = resolve(fd, path, len, hp);
     if (e) return e;
     return mkdir(hp, 0777) == 0 ? E_SUCCESS : werr(errno);
@@ -791,6 +978,7 @@ u32 w2c_wasi__snapshot__preview1_path_remove_directory(W *w, u32 fd, u32 path, u
 {
     (void)w;
     char hp[PATH_MAX];
+    changes(fd, path, len);
     u32 e = resolve(fd, path, len, hp);
     if (e) return e;
     return rmdir(hp) == 0 ? E_SUCCESS : werr(errno);
@@ -800,6 +988,7 @@ u32 w2c_wasi__snapshot__preview1_path_unlink_file(W *w, u32 fd, u32 path, u32 le
 {
     (void)w;
     char hp[PATH_MAX];
+    changes(fd, path, len);
     u32 e = resolve(fd, path, len, hp);
     if (e) return e;
     return unlink(hp) == 0 ? E_SUCCESS : werr(errno);
@@ -810,6 +999,8 @@ u32 w2c_wasi__snapshot__preview1_path_rename(W *w, u32 fd, u32 old_path, u32 old
 {
     (void)w;
     char a[PATH_MAX], b[PATH_MAX];
+    changes(fd, old_path, old_len);
+    changes(new_fd, new_path, new_len);
     u32 e = resolve(fd, old_path, old_len, a);
     if (e) return e;
     e = resolve(new_fd, new_path, new_len, b);

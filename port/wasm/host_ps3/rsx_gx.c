@@ -372,9 +372,8 @@ static float w_step(u32 t)
 typedef struct { u8 kind, prog, fog, eq, dw, pid, wrap; u32 tex, first, count; const Tex *t; } Draw;
 enum { K_OPAQUE, K_TL, K_TLOP, K_MASK, K_SHADOW, K_CLEAR };   /* K_TL: no pixel can be opaque; K_TLOP: some can */
 
-static void tri_put(const Frame *f, u32 t, Vert *o, const Tex *x, int eq, int mask)
+static void tri_put(const Frame *f, u32 t, Vert *o, const Tex *x, int eq, int mask, float iw, float ih)
 {
-    float iw = 2.0f / (float)f->w, ih = 2.0f / (float)f->h;
     float tu = 0, tv = 0, q = eq && f->wdepth ? 255.0f * w_step(t) : 0;
     u8 pa = ld8(t + T_ALPHA);
     if (pa == 0 || pa > 31) pa = 31;
@@ -503,11 +502,17 @@ static int list_make(const Frame *f, int *shadows)
 {
     u32 n = 0;
     int was_mask = 0, groups = 0, later = 0;
+    const float iw = 2.0f / (float)f->w, ih = 2.0f / (float)f->h;
     g_ndraw = 0;
     for (int pass = 0; pass < 2; ++pass) {
         Draw *d = NULL;
         if (pass && !later) break;
         for (u32 i = 0, t = f->tris; i < f->count; ++i, t += TRI) {
+            /* the list comes from memory, and nothing is fetched ahead unless asked (backwards: the module's memory is) */
+            const u8 *ahead = (const u8 *)mem_at(t, 4) - 3 * TRI;
+            __asm__ volatile("dcbt 0,%0" : : "r"(ahead));
+            __asm__ volatile("dcbt 0,%0" : : "r"(ahead - 128));
+            if (!pass) __asm__ volatile("dcbtst 0,%0" : : "r"(&g_vtx[n] + 9));
             int tl = ld8(t + T_TL) != 0;
             int mode = ld8(t + T_MODE), pid = ld8(t + T_POLYID) & 63;
             if (tl != pass) {
@@ -562,7 +567,7 @@ static int list_make(const Frame *f, int *shadows)
                 d->first = n;
             }
             if (n + 3 > QUAD) return 0;
-            tri_put(f, t, &g_vtx[n], x, eq, mask);
+            tri_put(f, t, &g_vtx[n], x, eq, mask, iw, ih);
             n += 3;
             d->count += 3;
         }
