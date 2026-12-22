@@ -46,6 +46,7 @@
 
 #include "MessageBank.h"
 #include "dsstate_seg.h"
+#include "host_settings.h"
 
 extern "C" {
 
@@ -92,8 +93,9 @@ static int port_message_asset_for_language(void)
    ParseMessageBankSections (_ZN7Message14SetTextGlobalsEv). Loads the real bank and pins the
    section pointers. Returns 1 on success, 0 if the file did not load. */
 /* THE GAME'S LANGUAGE, chosen once before the message bank loads. SM64DS_LANGUAGE=<eng|frn|gmn|itl|spn> (or the
-   ROM's own number 0, 2..5) wins; without it, SM64DS_SYSTEM_LANGUAGE (same values), which a console host sets from
-   the console's own system language; without either, English.
+   ROM's own number 0, 2..5) wins; without it, the player's choice in settings.json (the wasm builds; hal/host_settings.h);
+   without that, SM64DS_SYSTEM_LANGUAGE (same values as the first), which a console host sets from the console's own system
+   language; without any, English.
 
    The ROM reads it from TWO places and both are written here. GetOwnerLanguage (data_020a0f00, host memory) picks the
    message bank, the pause and HUD art and the minigames' art. OS_GetOwnerInfo (the firmware's user settings in the
@@ -119,6 +121,9 @@ static void port_language_knob(void)
     if (done) return;
     done = 1;
     int v = port_language_value(std::getenv("SM64DS_LANGUAGE"));
+#if defined(PORT_PLATFORM_WASM)
+    if (v < 0 && host_setting_language() >= 0) v = host_setting_language() ? host_setting_language() + 1 : 0;
+#endif
     if (v < 0) v = port_language_value(std::getenv("SM64DS_SYSTEM_LANGUAGE"));
     if (v < 0) return;
     data_020a0f00[0] = (unsigned char)v;
@@ -127,6 +132,10 @@ static void port_language_knob(void)
     ui_text_set_spanish(v == 5);
     std::fprintf(stderr, "[msg] language: %d\n", v);
 }
+
+#if defined(PORT_PLATFORM_WASM)
+int port_language_running(void) { return data_020a0f00[0] >= 2 && data_020a0f00[0] <= 5 ? data_020a0f00[0] - 1 : 0; }
+#endif
 
 extern "C" int port_message_bank_load(void)
 {

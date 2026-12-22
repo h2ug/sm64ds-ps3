@@ -100,9 +100,9 @@ const char *translated(const char *s)
     return s;
 }
 
-/* The atlas holds printable ASCII only. A Spanish letter is an ASCII one with its mark drawn here: read the next
-   character of UTF-8 text into the letter to draw and the mark it wants. */
-enum Mark { M_NONE, M_ACUTE, M_TILDE, M_FLIP };
+/* The atlas holds printable ASCII only. A Spanish letter (and the one in "Français") is an ASCII one with its mark drawn
+   here: read the next character of UTF-8 text into the letter to draw and the mark it wants. */
+enum Mark { M_NONE, M_ACUTE, M_TILDE, M_FLIP, M_CEDILLA };
 int next_char(const char *&s, Mark &mark)
 {
     const unsigned char c = (unsigned char)*s++;
@@ -110,6 +110,7 @@ int next_char(const char *&s, Mark &mark)
     if ((c != 0xC2 && c != 0xC3) || !*s) return c;
     const unsigned char d = (unsigned char)*s++;
     if (c == 0xC2) { mark = M_FLIP; return d == 0xBF ? '?' : d == 0xA1 ? '!' : ' '; }
+    if (d == 0xA7) { mark = M_CEDILLA; return 'c'; }
     mark = d == 0xB1 || d == 0x91 ? M_TILDE : M_ACUTE;
     switch (d) {
     case 0xA1: return 'a'; case 0xA9: return 'e'; case 0xAD: return 'i'; case 0xB3: return 'o'; case 0xBA: return 'u'; case 0xB1: return 'n';
@@ -181,6 +182,11 @@ float ui_text_draw(const UiSurface *dst, float x, float by, const char *s, float
                 if (mark == M_ACUTE && ch == 'i' && yy < iby - xh) continue;
                 const uint8_t *a = &g->a[(size_t)j * g->w];
                 for (int i = 0; i < g->w; ++i) blend(px0 + g->ox + i, yy, a[i]);
+            }
+            if (mark == M_CEDILLA) {
+                const float mid = px0 + g->ox + g->w * 0.5f;
+                stroke(mid, (float)iby, mid + em * 0.06f, iby + em * 0.09f);
+                stroke(mid + em * 0.06f, iby + em * 0.09f, mid - em * 0.07f, iby + em * 0.17f);
             }
             if (mark == M_ACUTE || mark == M_TILDE) {
                 const float mid = px0 + g->ox + g->w * 0.5f;

@@ -316,6 +316,13 @@ int host_setting_set_show_core_meter(int on);
 /* ScreenMargin: percent of the screen left black at each edge, for a CRT that draws past its glass (overscan). 0..10, default 0. */
 int host_setting_screen_margin(void);
 int host_setting_set_screen_margin(int pct);
+
+/* PORT_PLATFORM_WASM: "Language", the game's language, "eng", "frn", "gmn", "itl" or "spn" (0..4 here; the names
+   SM64DS_LANGUAGE has). -1: the file names none. hal/message_boot.cpp reads it once at boot, so what the page sets shows
+   after a restart. port_language_running (there): the one the game speaks now, 0..4. */
+int host_setting_language(void);
+int host_setting_set_language(int n);
+int port_language_running(void);
 int host_setting_gap_look(void);
 int host_setting_set_gap_look(int look);
 int host_setting_set_gap_color(unsigned rgb);

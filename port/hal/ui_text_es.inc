@@ -10,6 +10,7 @@ static const struct { const char *en, *es; } kSpanish[] = {
     { "CONTROLS", "CONTROL" },
     { "SOUND", "SONIDO" },
     { "Changes apply at once and are saved.", "Los cambios se guardan al momento." },
+    { "Language", "Idioma" },
     { "Minimap size", "Tamaño del mapa" },
     { "The minimap is the small map in the corner.", "Es el mapa pequeño de la esquina." },
     { "Puts the coin counter at the top middle, like SM64.", "Pone las monedas arriba al centro, como en SM64." },

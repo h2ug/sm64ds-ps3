@@ -781,6 +781,7 @@ int g_gap_on;                        /* default 1 */
 int g_show_fps;                      /* ShowFps, default 0 */
 int g_show_core_meter;               /* ShowCoreMeter, default 0 */
 int g_screen_margin;                 /* ScreenMargin, percent per edge, default 0 */
+int g_language = -1;                 /* Language, 0..4; -1: the file names none */
 /* 0 solid, 1 ambient, 2 custom -- the ntr::GAP_FILL_* numbering, which is what
    hal/screen_gap.cpp hands straight to ntr::stack_layout. That function
    re-validates it and reads anything it does not know as ambient, so the two
@@ -1568,6 +1569,13 @@ void load_once(void)
         g_show_core_meter = json_bool(text, "ShowCoreMeter", 0);
         g_screen_margin = json_int(text, "ScreenMargin", 0);
         if (g_screen_margin < 0 || g_screen_margin > 10) g_screen_margin = 0;
+        {
+            static const char *const names[5] = { "eng", "frn", "gmn", "itl", "spn" };
+            char word[16];
+            if (json_str(text, "Language", word, sizeof word))
+                for (int i = 0; i < 5; ++i)
+                    if (!strcmp(word, names[i])) g_language = i;
+        }
         g_gap_peek = json_bool(text, "GapPeek", 0);
         g_keep_lives = json_bool(text, "KeepLives", 0);
         g_skip_opening = json_bool(text, "SkipOpening", 0);
@@ -3074,6 +3082,24 @@ extern "C" int host_setting_set_screen_margin(int pct)
     queue_int("ScreenMargin", pct);
     return 1;
 }
+
+#if defined(PORT_PLATFORM_WASM)
+/* Language: see host_settings.h. The page's pick is for the next boot: this run goes on in the language it has. */
+static const char *const LANGUAGE_KEY[5] = { "eng", "frn", "gmn", "itl", "spn" };
+extern "C" int host_setting_language(void)
+{
+    load_once();
+    return g_language;
+}
+extern "C" int host_setting_set_language(int n)
+{
+    if (n < 0 || n > 4) return 0;
+    load_once();
+    g_language = n;
+    queue_word("Language", LANGUAGE_KEY[n]);
+    return 1;
+}
+#endif
 
 extern "C" int host_setting_set_show_fps(int on)
 {

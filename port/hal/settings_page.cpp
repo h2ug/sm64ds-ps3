@@ -603,7 +603,15 @@ const int CAM_VALS[] = { 3, 0, 1, 2 };
 const char *const GAPLOOK_LABELS[] = { "Solid", "Blur", "Peek" };
 const char *const GAPCOLOR_LABELS[] = { "Black", "White", "Gray", "Blue", "Red", "Green" };
 
+#if defined(PORT_PLATFORM_WASM)
+const char *const LANGUAGE_LABELS[] = { "English", "Fran\xC3\xA7" "ais", "Deutsch", "Italiano", "Espa\xC3\xB1ol" };
+#endif
+
 const Row ROWS_GENERAL[] = {
+#if defined(PORT_PLATFORM_WASM)
+    { R_CHOICE, "Language", SL_LANGUAGE, -1, 0, LANGUAGE_LABELS, 5 },
+    { R_NOTE, "Applies after a restart.", -1, -1, 0, 0, 0 },
+#endif
     { R_SLIDER, "Minimap size", SL_MINIMAP_SCALE, -1, 5, 0, 0 },
     { R_NOTE, "The minimap is the small map in the corner.", -1, -1, 0, 0, 0 },
     { R_NOTE, "Puts the coin counter at the top middle, like SM64.", -1, -1, 0, 0, 0 },
@@ -1127,6 +1135,9 @@ void reset_tab()
         for (int i = 0; i < n; ++i) {
             const Row &R = rows[i];
             if (R.t == R_HEAD || R.t == R_NOTE) continue;
+#if defined(PORT_PLATFORM_WASM)
+            if (R.id == SL_LANGUAGE) continue;     /* the player's own language is no default to go back to */
+#endif
             const SlInfo *a = sl_info(R.id);
             if (a && sl_get(R.id) != a->def) sl_set(R.id, a->def);
             for (int c = 1; R.t == R_BIND && c < bind_cols(R); ++c) {

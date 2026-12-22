@@ -11,6 +11,9 @@ static const char *const RUN_NAMES[3] = { "button", "analog", "auto" };
 static const char *const CAM_NAMES[4] = { "analog", "freecam", "ds", "hybrid" };   /* HYBRIDCAM1: 3 hybrid (the file says ds + CameraHybrid) */
 static const char *const GAPLOOK_NAMES[3] = { "solid", "blur", "peek" };
 static const char *const GAPCOLOR_NAMES[6] = { "black", "white", "gray", "blue", "red", "green" };
+#if defined(PORT_PLATFORM_WASM)
+static const char *const LANGUAGE_NAMES[5] = { "eng", "frn", "gmn", "itl", "spn" };
+#endif
 /* the preset colours of SL_GAP_COLOR (0xRRGGBB), in the order of GAPCOLOR_NAMES */
 static const unsigned GAP_COLORS[6] = { 0x000000, 0xFFFFFF, 0x808080, 0x2850C8, 0xC82828, 0x28A038 };
 
@@ -107,6 +110,7 @@ static const SlInfo INFO[] = {
     { "ScreenMargin",           SL_KIND_PERCENT, 0, 10, 0, 0, 1 },    /* CRT overscan */
     { "Aspect",                 SL_KIND_PERCENT, 0, 4000, 0, 0, 1 },  /* host_setting_shape */
     { "ShowCoreMeter",          SL_KIND_BOOL,    0, 1, 0, 0, 1 },     /* the core meter under the fps counter */
+    { "Language",               SL_KIND_ENUM,    0, 4, 0, LANGUAGE_NAMES, 0 },     /* saved for the next boot */
 #endif
 };
 
@@ -167,6 +171,10 @@ int sl_get(int id)
     case SL_SCREEN_MARGIN:      return host_setting_screen_margin();
     case SL_SHAPE:              return host_setting_shape();
     case SL_SHOW_CORE_METER:    return host_setting_show_core_meter();
+    case SL_LANGUAGE: {
+        const int l = host_setting_language();
+        return l >= 0 ? l : port_language_running();     /* nobody chose one: the one the game speaks */
+    }
 #endif
     case SL_MINIGAME_HIRES:     return host_setting_minigame_hires();
     case SL_MINIGAME_UPSCALE:   return host_setting_minigame_upscale();
@@ -217,6 +225,7 @@ int sl_set(int id, int v)
     case SL_SCREEN_MARGIN:      return host_setting_set_screen_margin(v);
     case SL_SHAPE:              return host_setting_set_shape(v);
     case SL_SHOW_CORE_METER:    return host_setting_set_show_core_meter(v);
+    case SL_LANGUAGE:           return host_setting_set_language(v);
 #endif
     case SL_MINIGAME_HIRES:     return host_setting_set_minigame_hires(v);
     case SL_MINIGAME_UPSCALE:   return host_setting_set_minigame_upscale(v);

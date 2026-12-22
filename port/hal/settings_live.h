@@ -68,6 +68,7 @@ enum SlId {
     SL_SCREEN_MARGIN,           /* int 0..10: ScreenMargin, percent of black at each screen edge (CRT overscan); live */
     SL_SHAPE,                   /* int: the picture's shape in thousandths, 0 the DS's, HOST_SHAPE_WINDOW the window's; live */
     SL_SHOW_CORE_METER,         /* bool: ShowCoreMeter, how busy each processor is, under the fps counter (hosts that measure it); off */
+    SL_LANGUAGE,                /* enum: Language, the game's language; not live, read at boot (message_boot.cpp) */
 #endif
     SL_COUNT
 };
