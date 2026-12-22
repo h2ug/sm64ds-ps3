@@ -56,6 +56,16 @@ def make(root, out, tops=("extracted",)):
     return len(named), at
 
 
+def public_recipe(src, dst):
+    """The recipe for romdata.bin (cart.c) as a package for everybody carries it: places and lengths. The build's own has a check
+    sum for every piece as well. That of a piece of a few bytes gives the bytes away to whoever tries them all, and nobody needs
+    them: the whole dump is checked before, and the whole table after, against the one in the first line."""
+    with open(src) as f, open(dst, "w") as g:
+        g.write(f.readline())
+        for line in f:
+            g.write("\t".join(line.rstrip("\n").split("\t")[:4]) + "\n")
+
+
 if __name__ == "__main__":
     if len(sys.argv) < 3:
         sys.exit(__doc__)

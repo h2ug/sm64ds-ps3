@@ -27,6 +27,7 @@
 #include <sys/tty.h>
 #include <sysutil/sysutil.h>
 
+#include "first.h"
 #include "host.h"
 #include "ps3.h"
 #include "testaid.h"
@@ -453,8 +454,9 @@ u32 w2c_port_atomic_add(struct w2c_port *p, u32 counter, u32 step)
 }
 
 /* -------------------------------------------------------------------------- main */
-/* The game speaks the console's language where the cartridge has it; anything else gets English (its default).
-   options.txt may say SM64DS_LANGUAGE=eng|frn|gmn|itl|spn over this. */
+/* The game speaks the console's language where the cartridge has it; anything else gets English (its default). What the player
+   chose (settings.json: the first start, first.c, or the options menu) goes before it, and options.txt may say
+   SM64DS_LANGUAGE=eng|frn|gmn|itl|spn over both. */
 static void language_read(void)
 {
     s32 lang = -1;
@@ -472,7 +474,6 @@ static void options_read(void)
     setenv("SM64DS_SUB_SCALE", "4", 1);
     /* a checksum of the captured 3D, for test reports only (ntr/ppu.cpp) */
     setenv("SM64DS_CAPTURE_HASH", "0", 1);
-    language_read();
     char path[600];
     snprintf(path, sizeof path, "%s/options.txt", g_ps3_dir);
     int f = open(path, O_RDONLY);
@@ -532,8 +533,12 @@ int main(int argc, const char *argv[])
     fresh_start();
     speed_on();   /* says what the speed test's parts are, if this is one */
     g_trace = getenv("SM64_HOST_TRACE") && atoi(getenv("SM64_HOST_TRACE"));
-    if (!wasi_init(g_ps3_dir)) host_fatal("The folder %s cannot be read.", g_ps3_dir);
     aid_init();
+#ifdef PS3_PUBLIC
+    if (!first_start(g_ps3_dir)) host_exit(0);
+#endif
+    language_read();
+    if (!wasi_init(g_ps3_dir)) host_fatal("The folder %s cannot be read.", g_ps3_dir);
     ps3_video_open();
     wasm_rt_init();
     wasm2c_sm64_instantiate(&g_inst, &g_port, &g_wasi);

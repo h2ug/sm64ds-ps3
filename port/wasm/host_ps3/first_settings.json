@@ -1,0 +1,8 @@
+{
+  "ShowFps": false,
+  "FrameRate": 60,
+  "SmoothMotion": 1,
+  "RenderScale": 1,
+  "Renderer": 0,
+  "PresentBackend": 0
+}

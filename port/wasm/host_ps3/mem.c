@@ -96,7 +96,7 @@ void wasm_rt_allocate_memory(wasm_rt_memory_t *m, uint64_t pages, uint64_t max_p
 
 bool wasm_rt_memory_is_default32(const wasm_rt_memory_t *m) { return m->page_size == WASM_DEFAULT_PAGE_SIZE && !m->is64; }
 
-u32 ps3_heap_mb(void) { return (g_backed - PROGRAM) / MB; }
+u32 ps3_heap_mb(void) { return g_backed < PROGRAM ? 0 : (g_backed - PROGRAM) / MB; }   /* 0: left before the game was there */
 
 /* The module's malloc wants more. Nothing is ever given back, so the program's part is as large
    as it ever had to be. */

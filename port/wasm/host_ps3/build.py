@@ -18,11 +18,13 @@ from it. Both stay in the gitignored build directory and are never published or 
 Needs the PSL1GHT SDK: $PS3DEV, or ~/ps3dev. What is changed in the generated C:
 host_common/w2cgen.py."""
 import argparse
+import getpass
 import glob
 import json
 import os
 import re
 import shutil
+import socket
 import struct
 import subprocess
 import sys
@@ -50,7 +52,7 @@ WASM_RT = ["-DWABT_BIG_ENDIAN=1",
            # memory comes from mem.c and is checked by hand: no mmap, no signals, no guard pages
            "-DWASM_RT_USE_MMAP=0", "-DWASM_RT_MEMCHECK_BOUNDS_CHECK=1", "-DWASM_RT_MEMCHECK_GUARD_PAGES=0",
            "-DWASM_RT_NONCONFORMING_UNCHECKED_STACK_EXHAUSTION=1"]
-LIBS = ["-lgcm_sys", "-lrsx", "-lsysutil", "-lio", "-laudio", "-lrt", "-llv2", "-lm"]
+LIBS = ["-lgcm_sys", "-lrsx", "-lsysutil", "-lio", "-laudio", "-lsysfs", "-lsysmodule", "-lrt", "-llv2", "-lm"]
 
 # What --pkg makes, each a game of its own on the console. The speed tests (speedtest.c) play by themselves,
 # the same way every time: the title, the file select, a jump into the first level, where the camera turns
@@ -273,8 +275,9 @@ def spu_program(objd):
     deps = [os.path.join(spu, f) for f in os.listdir(spu)]
     elf, out = os.path.join(objd, "spu_kernels.elf"), os.path.join(objd, "spu_kernels.s")
     if not os.path.exists(out) or os.path.getmtime(out) < max(map(os.path.getmtime, deps)):
+        # the linker writes the file's name into it: without the folder. What debuggers want has this machine's folders in it too.
         gen.run([os.path.join(PS3DEV, "spu", "bin", "spu-gcc"), "-O3", "-Wall", "-ffp-contract=off", "-ffunction-sections", "-I" + spu,
-                 "-I" + os.path.join(PS3DEV, "spu", "include"), "-o", elf] + srcs + ["-Wl,--gc-sections"])
+                 "-I" + os.path.join(PS3DEV, "spu", "include"), "-o", os.path.basename(elf)] + srcs + ["-Wl,--gc-sections,--strip-all"], cwd=objd)
         # an SPU has 256 KB for the program, its tables and its stack; an overflow hangs it without a word
         used = int(gen.run([os.path.join(PS3DEV, "spu", "bin", "spu-size"), elf]).stdout.split("\n")[1].split()[3])
         if used > 256 * 1024 - 32 * 1024:
@@ -468,16 +471,74 @@ def package(out, elf, name, title_id, title, settings, options):
     print("built %s (%.1f MB): %s, %s" % (final, os.path.getsize(final) / 1e6, title_id, title))
 
 
+# ---- the package for everybody (--public)
+# its own title ID: beside the private one on a console, never over it (nor over its save)
+PUBLIC_NAME, PUBLIC_TITLE, PUBLIC_ID = "SM64DS-PS3-publico", "SM64DS PS3", "SMDS64000"
+RECIPE = "romdata.recipe.tsv"       # from build/assets
+
+
+def public_stage(game):
+    """game/: what a package for everybody holds besides the program. Only what is named here goes in; the player's console makes
+    the rest out of their own cartridge (first.c)."""
+    shutil.rmtree(game, ignore_errors=True)
+    usr = os.path.join(game, "USRDIR")
+    for d in EMPTY_DIRS:
+        os.makedirs(os.path.join(usr, d))
+    mkpack.public_recipe(os.path.join(gen.REPO, "build", "assets", RECIPE), os.path.join(usr, RECIPE))
+    shutil.copyfile(os.path.join(HERE, "LICENCIAS.txt"), os.path.join(usr, "LICENCIAS.txt"))
+    shutil.copyfile(os.path.join(HERE, "ICON0.PNG"), os.path.join(game, "ICON0.PNG"))
+    gen.run([TOOL + "sfo", "--title", PUBLIC_TITLE, "--appid", PUBLIC_ID, "-f", os.path.join(PS3DEV, "bin", "sfo.xml"), os.path.join(game, "PARAM.SFO")])
+
+
+def public_check(rom, wasm, elf, game):
+    """It does not get to be a package with a piece of the cartridge in it, or with anything that says whose machine this is."""
+    with open(os.path.join(game, "USRDIR", RECIPE)) as f:
+        want = f.readline().split()[3]
+    files = [os.path.join(d, f) for d, _, fs in os.walk(game) for f in fs]
+    texts = {p: open(p, "rb").read() for p in files + [elf]}
+    if want.encode() not in texts[elf]:
+        sys.exit("build.py: the recipe in build/assets is not this program's (it was not built with PORT_WASM_PUBLIC=1, or another build came after it)")
+    mine = {os.path.expanduser("~"), getpass.getuser(), socket.gethostname(), "192.168."}
+    bad = ["%s: %r at 0x%x" % (p, m, t.lower().find(m.lower().encode())) for p, t in texts.items() for m in sorted(mine) if m.lower().encode() in t.lower()]
+    if bad:
+        sys.exit("build.py: names of this machine:\n  " + "\n  ".join(bad))
+    debug = os.path.join(HERE, "..", "debug")
+    r = subprocess.run([sys.executable, os.path.join(debug, "romscan.py"), "--known", os.path.join(debug, "romscan_known.tsv"), rom, wasm, elf] + files,
+                       capture_output=True, text=True)
+    print(r.stderr, end="", flush=True)
+    if r.returncode:
+        sys.exit("build.py: pieces of the cartridge (length, file, where, part of the cartridge, where):\n" + "".join(l + "\n" for l in r.stdout.splitlines()[:40]))
+
+
+def public_package(out, elf):
+    """OUT/packages/SM64DS-PS3-publico.pkg"""
+    tmp = os.path.join(out, "pkg")
+    shutil.rmtree(tmp, ignore_errors=True)
+    shutil.copytree(os.path.join(out, "game"), tmp, ignore=lambda d, names: [n for n in names if n == "EBOOT.BIN"])
+    content = "UP0001-%s_00-0000000000000000" % PUBLIC_ID
+    gen.run([TOOL + "make_self_npdrm", elf, os.path.join(tmp, "USRDIR", "EBOOT.BIN"), content])
+    final = os.path.join(out, "packages", PUBLIC_NAME + ".pkg")
+    os.makedirs(os.path.dirname(final), exist_ok=True)
+    gen.run([pkg_tool(out), "--contentid", content, tmp + "/", final])
+    gen.run([TOOL + "package_finalize", final])
+    shutil.rmtree(tmp)
+    print("built %s (%.1f MB): %s, %s" % (final, os.path.getsize(final) / 1e6, PUBLIC_ID, PUBLIC_TITLE))
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--wasm", default=os.path.join(gen.REPO, "build-wasm-ps3", "walk_window"))
-    ap.add_argument("--out", default=os.path.join(gen.REPO, "build-wasm", "ps3"))
+    ap.add_argument("--wasm")
+    ap.add_argument("--out")
+    ap.add_argument("--public", metavar="ROM", help="the program for everybody, from build-wasm-ps3-public into build-wasm/ps3-public; "
+                    "ROM: a dump of the cartridge, to check that nothing of it is in there")
     ap.add_argument("-j", type=int, default=os.cpu_count() or 4)
     ap.add_argument("--pkg", action="store_true")
     ap.add_argument("--only", action="append", default=[], help="with --pkg: only this package (its file name); repeatable")
     ap.add_argument("--checked", action="store_true")
     ap.add_argument("--profile", action="store_true", help="time every function of the module (prof.c); use its own --out")
     a = ap.parse_args()
+    a.wasm = a.wasm or os.path.join(gen.REPO, "build-wasm-ps3-public" if a.public else "build-wasm-ps3", "walk_window")
+    a.out = a.out or os.path.join(gen.REPO, "build-wasm", "ps3-public" if a.public else "ps3")
     if not os.path.exists(PPU + "gcc"):
         sys.exit("build.py: no PS3 compiler at %sgcc; set PS3DEV" % PPU)
     w2c = os.path.join(a.out, "w2c")
@@ -504,7 +565,13 @@ def main():
     host_order = ["-fno-reorder-functions"]
     rt_flags = ["-O2", "-g", "-w", "-DWASM_RT_TRAP_HANDLER=host_trap"] + host_order + common
     host_flags = ["-O2", "-g", "-Wall", "-Wno-unused-parameter", "-Wno-deprecated"] + host_order + common
-    host_h = [os.path.join(COMMON, f) for f in ("host.h", "hostmem.h", "pack.h", "testaid.h")] + [os.path.join(HERE, "ps3.h"), os.path.join(objd, "rsx_shaders.h")]
+    if a.public:
+        # an assert names its source file: from the project's folder on, not where that is on this machine
+        near = ["-fmacro-prefix-map=%s/=" % os.path.dirname(os.path.realpath(gen.REPO))]
+        gen_flags, rt_flags, host_flags = gen_flags + near, rt_flags + near, host_flags + near + [
+            "-DPS3_PUBLIC=1", "-UPS3_HOME", '-DPS3_HOME="/dev_hdd0/game/%s/USRDIR"' % PUBLIC_ID]
+    host_h = ([os.path.join(COMMON, f) for f in ("host.h", "hostmem.h", "pack.h", "cart.h", "testaid.h")] +
+              [os.path.join(HERE, f) for f in ("ps3.h", "first.h", "first_pages.h", "first_font.h")] + [os.path.join(objd, "rsx_shaders.h")])
 
     def obj(src):
         return os.path.join(objd, os.path.splitext(os.path.basename(src))[0] + ".o")
@@ -517,8 +584,10 @@ def main():
     units = [(src, obj(src), gen_flags, []) for src in gen.parts(w2c)]
     units += [(os.path.join(gen.RT, "wasm-rt-impl.c"), obj("wasm-rt-impl.c"), rt_flags, [])]
     units += [(src, obj(src), host_flags, host_h) for src in
-              [os.path.join(HERE, f) for f in ("main.c", "mem.c", "port_ps3.c", "rsx_gx.c", "speedtest.c", "spu_pool.c", "meter.c", "fiber.S")] + extra +
-              [os.path.join(COMMON, f) for f in ("wasi.c", "pack.c", "reports.c", "testaid.c")]]
+              [os.path.join(HERE, f) for f in ("main.c", "mem.c", "port_ps3.c", "rsx_gx.c", "speedtest.c", "spu_pool.c", "meter.c", "first.c", "first_pages.c", "fiber.S")] + extra +
+              [os.path.join(COMMON, f) for f in ("wasi.c", "pack.c", "cart.c", "reports.c", "testaid.c")]]
+    units += [(os.path.join(HERE, "first_data.S"), obj("first_data.S"), host_flags + ["-Wa,-I," + HERE],
+               [os.path.join(HERE, f) for f in ("first_font.png", "ICON0.PNG", "first_settings.json")])]
     units += [(spu_program(objd), obj("spu_kernels.s"), ["-mcpu=cell"], [])]
     gen.compile_units([PPU + "gcc"], units, gen.generated_headers(w2c) + [os.path.join(HERE, "w2c_ps3.h")], a.j)
 
@@ -531,10 +600,16 @@ def main():
     gen.run([PPU + "strip", elf, "-o", ready])
     gen.run([TOOL + "sprxlinker", ready])
     game = os.path.join(a.out, "game")
-    stage(game)
+    if a.public:
+        public_stage(game)
+        public_check(a.public, a.wasm, ready, game)
+    else:
+        stage(game)
     gen.run([TOOL + "make_self", ready, os.path.join(game, "USRDIR", "EBOOT.BIN")])
     print("built " + os.path.join(game, "USRDIR", "EBOOT.BIN"))
-    if a.pkg:
+    if a.pkg and a.public:
+        public_package(a.out, ready)
+    elif a.pkg:
         for p in PACKAGES:
             if not a.only or p[0] in a.only:
                 package(a.out, ready, *p)

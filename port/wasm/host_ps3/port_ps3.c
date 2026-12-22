@@ -638,21 +638,9 @@ static uint32_t buttons(const padData *d)
     return b;
 }
 
-u32 w2c_port_pad_read(P *p, u32 index, u32 out)
+/* all of them together, as things stand now; 0: there is none */
+static int pads_look(uint32_t *b, int *l2, int *r2, int16_t l[2], int16_t r[2])
 {
-    (void)p;
-    if (!mem_ok(out, 20)) return 0;
-    mem_zero(out, 20);
-    if (index != 0) return 0;
-    uint32_t b = 0;
-    int16_t l[2] = {0, 0}, r[2] = {0, 0};
-    if (aid_pad(0, &b, &l[0], &l[1])) {
-        st32(out + 0, 1);
-        st32(out + 4, b);
-        st16(out + 12, (uint16_t)l[0]);
-        st16(out + 14, (uint16_t)l[1]);
-        return 1;
-    }
     if (!g_pads_on) {
         g_pads_on = 1;
         ioPadInit(MAX_PORT_NUM);
@@ -660,7 +648,7 @@ u32 w2c_port_pad_read(P *p, u32 index, u32 out)
     padInfo2 info;
     memset(&info, 0, sizeof info);
     if (ioPadGetInfo2(&info)) return 0;
-    int any = 0, l2 = 0, r2 = 0;
+    int any = 0;
     for (u32 i = 0; i < MAX_PORT_NUM; ++i) {
         int on = info.port_status[i] & 1;
         if (on != g_pad[i].on) {
@@ -675,13 +663,32 @@ u32 w2c_port_pad_read(P *p, u32 index, u32 out)
         if (!ioPadGetData(i, &d) && d.len > 0) g_pad[i].is = d;
         if (g_menu || (info.info & 1)) pad_rest(&g_pad[i].is);   /* the system's own menu has the pads */
         const padData *s = &g_pad[i].is;
-        b |= buttons(s);
-        l2 |= s->BTN_L2;
-        r2 |= s->BTN_R2;
+        *b |= buttons(s);
+        *l2 |= s->BTN_L2;
+        *r2 |= s->BTN_R2;
         stick(l, s->ANA_L_H, s->ANA_L_V);
         stick(r, s->ANA_R_H, s->ANA_R_V);
     }
-    if (!any) return 0;
+    return any;
+}
+
+u32 w2c_port_pad_read(P *p, u32 index, u32 out)
+{
+    (void)p;
+    if (!mem_ok(out, 20)) return 0;
+    mem_zero(out, 20);
+    if (index != 0) return 0;
+    uint32_t b = 0;
+    int l2 = 0, r2 = 0;
+    int16_t l[2] = {0, 0}, r[2] = {0, 0};
+    if (aid_pad(0, &b, &l[0], &l[1])) {
+        st32(out + 0, 1);
+        st32(out + 4, b);
+        st16(out + 12, (uint16_t)l[0]);
+        st16(out + 14, (uint16_t)l[1]);
+        return 1;
+    }
+    if (!pads_look(&b, &l2, &r2, l, r)) return 0;
     st32(out + 0, 1);
     st32(out + 4, b);
     st8(out + 8, l2 ? 255 : 0);
@@ -692,6 +699,31 @@ u32 w2c_port_pad_read(P *p, u32 index, u32 out)
     st16(out + 18, (uint16_t)r[1]);
     return 1;
 }
+
+/* A page outside the game (first.c), as large as it fits in the window. It lies still in the chip's memory until there is
+   another one. A left stick pushed up or down counts as that button. */
+u32 ps3_page_turn(const u32 *px, u32 w, u32 h)
+{
+    static const u32 *last;      /* for the test pictures */
+    if (px) last = px;
+    const double waited = ps3_flip_wait();
+    if (g_chip_dead) host_fatal("the screen stopped refreshing, so the program ends instead of hanging");
+    const u32 pitch = (w * 4 + 63) & ~63u;
+    for (u32 y = 0; px && y < h; ++y) memcpy(g_pic + y * (pitch / 4), px + y * w, w * 4);
+    s32 dw = g_win_w, dh = (s32)(g_win_w * h / w);
+    if (dh > g_win_h) dh = g_win_h, dw = (s32)(g_win_h * w / h);
+    aid_present(aid_wants() ? last : NULL, (int)w, (int)h, (int)w * 4);
+    ps3_show_surface(g_pic_at, pitch, w, h, (g_win_w - dw) / 2, (g_win_h - dh) / 2, dw, dh, 0);
+    ps3_out_note(waited);
+    system_look();
+    uint32_t b = 0;
+    int l2 = 0, r2 = 0;
+    int16_t l[2] = {0, 0}, r[2] = {0, 0};
+    if (!aid_pad(0, &b, &l[0], &l[1])) pads_look(&b, &l2, &r2, l, r);
+    return b | (l[1] > 16000 ? 0x0001 : l[1] < -16000 ? 0x0002 : 0);
+}
+
+int ps3_closing(void) { return g_close != 0 || aid_over(); }
 
 /* ------------------------------------------------------------------------ sound
  * The module writes 16-bit stereo into a ring. A thread of its own wakes for every block of

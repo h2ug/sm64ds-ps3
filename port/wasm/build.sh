@@ -16,9 +16,16 @@ if [ "${PORT_WASM_PS3:-0}" = 1 ]; then
 else
     B=${PORT_WASM_BUILD:-$REPO/build-wasm}; TIER=OFF
 fi
+# PORT_WASM_PUBLIC=1: the module of a package for everybody. It holds none of the cartridge's data: its tables stay empty until
+# build/assets/romdata.bin fills them, which the player's console makes (host_common/cart.c). In build-wasm-ps3-public.
+CLEAN=OFF
+if [ "${PORT_WASM_PUBLIC:-0}" = 1 ]; then
+    [ "$TIER" = ON ] || { echo "build.sh: PORT_WASM_PUBLIC goes with PORT_WASM_PS3=1"; exit 2; }
+    B=${PORT_WASM_BUILD:-$REPO/build-wasm-ps3-public}; CLEAN=ON
+fi
 if [ ! -f "$B/build.ninja" ]; then
     cmake -S "$REPO/port" -B "$B" -G Ninja \
         -DCMAKE_TOOLCHAIN_FILE="$HERE/toolchain.cmake" -DWASI_SDK_PREFIX="$TOOLS/wasi-sdk" \
-        -DCMAKE_BUILD_TYPE=Release -DPORT_WASM_SMALL_TIER=$TIER
+        -DCMAKE_BUILD_TYPE=Release -DPORT_WASM_SMALL_TIER=$TIER -DPORT_ROM_CLEAN=$CLEAN
 fi
 exec ninja -C "$B" "$@"

@@ -6,6 +6,7 @@
 #include <strings.h>
 #include <unistd.h>
 
+#include "cart.h"
 #include "host.h"
 #include "pack.h"
 
@@ -24,6 +25,7 @@ static PackFile *g_file;
 static char *g_names;
 static uint32_t g_files, g_start, g_size;
 static char g_path[1024];
+static const char *g_what;              /* its name, for the log */
 static uint8_t *g_data;                 /* NULL: no room for it, every file is read when it is asked for */
 static volatile uint32_t g_ready;       /* so many bytes of it are there */
 static volatile int g_failed;
@@ -122,20 +124,66 @@ static int list_read(File f)
     return ok;
 }
 
+static int by_name(const void *a, const void *b) { return strcasecmp(((const PackFile *)a)->name, ((const PackFile *)b)->name); }
+
+/* The same list out of the cartridge itself (cart.h): its files lie next to each other, so that stretch of it is the data. */
+static int cart_read(File f)
+{
+    static const char top[] = "extracted/dsd/files/";
+    uint8_t h[0x200];
+    if (!read_all(f, h, sizeof h)) return 0;
+    const uint32_t fnt = le32(h + 0x40), fnts = le32(h + 0x44), fat = le32(h + 0x48), fats = le32(h + 0x4c), used = le32(h + 0x80);
+    if (fnts > 1u << 20 || fats > 1u << 20) return 0;
+    CartList l = {0};
+    uint8_t *t = malloc(fnts + fats);
+    int ok = t && file_seek(f, fnt) && read_all(f, t, fnts) && file_seek(f, fat) && read_all(f, t + fnts, fats) &&
+             cart_list(t, fnts, t + fnts, fats, used, &l) == CART_OK;
+    free(t);
+    if (!ok) return 0;
+    g_names = malloc(l.names_size + l.files * (sizeof top - 1));
+    g_file = malloc(l.files * sizeof *g_file);
+    ok = g_names && g_file;
+    uint32_t first = 0xffffffffu, last = 0;
+    char *n = g_names;
+    for (uint32_t i = 0; ok && i < l.files; ++i) {
+        const CartFile *c = &l.file[i];
+        g_file[i].name = n;
+        n += sprintf(n, "%s%s", top, l.names + c->name) + 1;
+        g_file[i].at = c->at;
+        g_file[i].size = c->size;
+        if (c->at < first) first = c->at;
+        if (c->at + c->size > last) last = c->at + c->size;
+    }
+    if (ok) qsort(g_file, l.files, sizeof *g_file, by_name);
+    for (uint32_t i = 0; ok && i < l.files; ++i) {
+        g_file[i].at -= first;
+        if (i && !by_name(&g_file[i - 1], &g_file[i])) ok = 0;
+    }
+    g_start = first;
+    g_size = last - first;
+    if (ok) g_files = l.files;
+    free(l.file);
+    free(l.names);
+    return ok;
+}
+
+static int list_from(const char *root, const char *name, int (*list)(File))
+{
+    File f;
+    if ((size_t)snprintf(g_path, sizeof g_path, "%s/%s", root, name) >= sizeof g_path || !file_open(g_path, &f)) return 0;
+    g_what = name;
+    const int ok = list(f);
+    file_close(f);
+    if (!ok) host_log("[host] %s is not one this program can read\n", name);
+    return ok;
+}
+
 void pack_start(const char *root)
 {
     const char *off = getenv("SM64_HOST_PACK");
     if (off && !strcmp(off, "0")) return;
-    if ((size_t)snprintf(g_path, sizeof g_path, "%s/files.pack", root) >= sizeof g_path) return;
-    File f;
-    if (!file_open(g_path, &f)) return;
     g_t0 = host_clock_ns(0);
-    const int ok = list_read(f);
-    file_close(f);
-    if (!ok) {
-        host_log("[host] files.pack is not one this program can read; the loose files are used\n");
-        return;
-    }
+    if (!list_from(root, "files.pack", list_read) && !list_from(root, CART_NAME, cart_read)) return;   /* the loose files are used */
     g_data = malloc(g_size ? g_size : 1);
     int started = 0;
     if (g_data) {
@@ -152,7 +200,7 @@ void pack_start(const char *root)
             g_data = NULL;
         }
     }
-    host_log("[host] files.pack: %u files, %.1f MB, the list took %.1f ms%s\n", (unsigned)g_files, g_size / 1e6,
+    host_log("[host] %s: %u files, %.1f MB, the list took %.1f ms%s\n", g_what, (unsigned)g_files, g_size / 1e6,
              (double)(host_clock_ns(0) - g_t0) / 1e6, g_data ? "" : "; not kept in memory");
 }
 
@@ -214,7 +262,7 @@ const uint8_t *pack_bytes(const PackFile *f, uint8_t **own)
                 had = g_ready;
                 moved = now;
             } else if (now - moved > 5000000000ull) {   /* five seconds without a piece: this file straight from the disk */
-                host_log("[host] files.pack: the reader has stopped at %.1f MB\n", had / 1e6);
+                host_log("[host] %s: the reader has stopped at %.1f MB\n", g_what, had / 1e6);
                 break;
             }
 #ifdef HOST_PS3
@@ -228,7 +276,7 @@ const uint8_t *pack_bytes(const PackFile *f, uint8_t **own)
         if (waited && g_trace) host_log("[host] waited %.1f ms for %s\n", (double)(host_clock_ns(0) - t0) / 1e6, f->name);
         if (!told && (g_ready == g_size || g_failed)) {
             told = 1;
-            host_log("[host] files.pack: %.1f of %.1f MB in memory %.0f ms after the start\n", g_ready / 1e6, g_size / 1e6,
+            host_log("[host] %s: %.1f of %.1f MB in memory %.0f ms after the start\n", g_what, g_ready / 1e6, g_size / 1e6,
                      (double)(g_done_ns - g_t0) / 1e6);
         }
         if (g_ready >= f->at + f->size) return g_data + f->at;
@@ -251,6 +299,6 @@ const uint8_t *pack_bytes(const PackFile *f, uint8_t **own)
 void pack_drop(const char *why)
 {
     if (!g_files) return;
-    host_log("[host] files.pack is not used any more: %s is written\n", why);
+    host_log("[host] %s is not used any more: %s is written\n", g_what, why);
     g_files = 0;      /* its bytes stay: a file that is open may be reading them */
 }

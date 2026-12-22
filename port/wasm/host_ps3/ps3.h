@@ -22,6 +22,8 @@ int ps3_room(u32 words);                 /* makes room in it; 0: more than it ho
 void ps3_video_open(void);
 void ps3_dialog(const char *text);       /* shows text until the player closes it */
 void ps3_page(const char *text, double seconds);   /* the same also in a test run; seconds > 0: closes by itself then */
+u32 ps3_page_turn(const u32 *px, u32 w, u32 h);   /* a page outside the game (first.c): shows px (NULL: the last one again), returns the buttons held */
+int ps3_closing(void);                   /* the system wants the program to end */
 u32 ps3_sound_dry(void);                 /* blocks of sound that had nothing to play, so far */
 double ps3_flip_wait(void);               /* waits until there is room for one more picture; the milliseconds it took */
 void ps3_show_surface(u32 src_at, u32 pitch, u32 sw, u32 sh, s32 dx, s32 dy, s32 dw, s32 dh, int idle);   /* a picture in chip memory to the screen, and flips */

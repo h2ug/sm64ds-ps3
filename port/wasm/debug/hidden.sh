@@ -11,7 +11,7 @@
 # The script's entries and every switch: port/wasm/host_common/testaid.c. Example, title to
 # castle grounds and a walk:
 #   hidden.sh walk 1600 200 "400:@265,645 700:@84,487 1000-1300:stick=0,1"
-# SM64_BIN picks another program.
+# SM64_BIN picks another program, SM64_ROOT another folder to copy (one that cart_test.py's "install" made, say).
 turbo=1; fps=0; new=0
 while getopts rdfn o; do case $o in r) turbo=0;; d) turbo=2;; f) fps=1;; n) new=1;; *) exit 2;; esac; done
 shift $((OPTIND - 1))
@@ -22,11 +22,11 @@ out=${SM64_OUT:-${TMPDIR:-/tmp}/sm64ds-hidden}
 name=$1 frames=$2 every=$3 script=$4; shift 4
 root=$out/root.$name
 rm -rf "$root" "$out/$name"; mkdir -p "$out/$name"
-cp -a "$repo/build-wasm/root" "$root"
+cp -a "${SM64_ROOT:-$repo/build-wasm/root}" "$root"
 if [ $new = 1 ]; then rm -rf "$root"/save/* "$root"/settings.json*; cp "$repo/port/wasm/host_ps3/settings.json" "$root/"
     export SM64_HOST_WINDOW=1280x720
 fi
-[ $fps = 0 ] && sed -i 's/"ShowFps": true/"ShowFps": false/' "$root/settings.json"
+[ $fps = 0 ] && [ -f "$root/settings.json" ] && sed -i 's/"ShowFps": true/"ShowFps": false/' "$root/settings.json"
 env "$@" SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy SM64_HOST_TURBO=$turbo SM64_HOST_FRAMES="$frames" \
     SM64_HOST_SCRIPT="$script" SM64_HOST_SHOTS="$out/$name:$every" \
     timeout 900 "$bin" --root "$root" > "$out/$name.log" 2>&1

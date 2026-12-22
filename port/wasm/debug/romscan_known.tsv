@@ -1,0 +1,79 @@
+# Number tables of the cartridge's programs that the decompiled source writes out as code (decomp/src and port/hal, both public):
+# camera paths of the opening and the credits, places of things on the minigames' tables, and the like. romscan.py --known lets
+# these through, and nothing else but names of files. part<TAB>from<TAB>to<TAB>symbols<TAB>source
+arm9	0x83765	0x83799	sCutsceneGrandStarFly sCutsceneDanceDefault sEndingMarioToPeachFocusPoints	decomp/src/KuppaScript.cpp port/hal/intro_script_records.cpp port/hal/ptr_tables.cpp
+arm9	0x83797	0x837c8	sCutsceneDanceDefault sEndingMarioToPeachFocusPoints	decomp/src/KuppaScript.cpp port/hal/intro_script_records.cpp port/hal/ptr_tables.cpp
+arm9	0x837c8	0x837f8	sTHIWigglerCreditsSplineFocusPoints	decomp/src/KuppaScript.cpp port/hal/intro_script_records.cpp
+arm9	0x837f8	0x83828	sEndingMarioToPeachPosPoints	decomp/src/KuppaScript.cpp port/hal/intro_script_records.cpp
+arm9	0x83828	0x83858	sTHIWigglerCreditsSplinePositionsPoints	decomp/src/KuppaScript.cpp port/hal/intro_script_records.cpp
+arm9	0x83c63	0x83ca0	sCutsceneCreditsCCMSlide sCCMOutsideCreditsSplineFocusPoints	decomp/src/KuppaScript.cpp port/hal/intro_script_records.cpp
+arm9	0x83ca0	0x83cd8	sBBHCreditsSplinePositionsPoints	decomp/src/KuppaScript.cpp port/hal/intro_script_records.cpp
+arm9	0x83cd8	0x83d10	sCCMOutsideCreditsSplinePositionsPoints	decomp/src/KuppaScript.cpp port/hal/intro_script_records.cpp
+arm9	0x83d10	0x83d48	sSLCreditsSplineFocusPoints	decomp/src/KuppaScript.cpp port/hal/intro_script_records.cpp
+arm9	0x83d48	0x83d80	sSLCreditsSplinePositionsPoints	decomp/src/KuppaScript.cpp port/hal/intro_script_records.cpp
+arm9	0x83d80	0x83db8	sWDWCreditsSplineFocusPoints	decomp/src/KuppaScript.cpp port/hal/intro_script_records.cpp
+arm9	0x83db8	0x83df0	sWDWCreditsSplinePositionsPoints	decomp/src/KuppaScript.cpp port/hal/intro_script_records.cpp
+arm9	0x83df0	0x83e28	sTTCCreditsSplineFocusPoints	decomp/src/KuppaScript.cpp port/hal/intro_script_records.cpp
+arm9	0x83e28	0x83e60	sTTCCreditsSplinePositionsPoints	decomp/src/KuppaScript.cpp port/hal/intro_script_records.cpp
+arm9	0x83e60	0x83e98	sRRCreditsSplineFocusPoints	decomp/src/KuppaScript.cpp port/hal/intro_script_records.cpp
+arm9	0x83e98	0x83ed0	sRRCreditsSplinePositionsPoints	decomp/src/KuppaScript.cpp port/hal/intro_script_records.cpp
+arm9	0x83ed0	0x83f08	sEndingLookAtSkyFocusPoints	decomp/src/KuppaScript.cpp port/hal/intro_script_records.cpp
+arm9	0x83f08	0x83f40	sBBHCreditsSplineFocusPoints	decomp/src/KuppaScript.cpp port/hal/intro_script_records.cpp
+arm9	0x83f80	0x83fc0	sDDDSubCreditsSplineFocusPoints	decomp/src/KuppaScript.cpp port/hal/intro_script_records.cpp
+arm9	0x83fbf	0x84000	sDDDSubCreditsSplineFocusPoints sJRBCreditsSplinePositionsPoints	decomp/src/KuppaScript.cpp port/hal/intro_script_records.cpp
+arm9	0x84000	0x84040	sCCMSlideCreditsSplineFocusPoints	decomp/src/KuppaScript.cpp port/hal/intro_script_records.cpp
+arm9	0x84040	0x84080	sDDDSubCreditsSplinePositionsPoints	decomp/src/KuppaScript.cpp port/hal/intro_script_records.cpp
+arm9	0x84080	0x840c0	sCCMSlideCreditsSplinePositionsPoints	decomp/src/KuppaScript.cpp port/hal/intro_script_records.cpp
+arm9	0x840c0	0x84100	sJRBCreditsSplineFocusPoints	decomp/src/KuppaScript.cpp port/hal/intro_script_records.cpp
+arm9	0x84100	0x84140	sBoBCreditsSplineFocusPoints	decomp/src/KuppaScript.cpp port/hal/intro_script_records.cpp
+arm9	0x84140	0x84180	sSACreditsSplineFocusPoints	decomp/src/KuppaScript.cpp port/hal/intro_script_records.cpp
+arm9	0x84180	0x841c0	sSACreditsSplinePositionsPoints	decomp/src/KuppaScript.cpp port/hal/intro_script_records.cpp
+arm9	0x841c0	0x84200	sCotMCCreditsSplineFocusPoints	decomp/src/KuppaScript.cpp port/hal/intro_script_records.cpp
+arm9	0x84200	0x84240	sBoBCreditsSplinePositionsPoints	decomp/src/KuppaScript.cpp port/hal/intro_script_records.cpp
+arm9	0x84240	0x84280	sEndingLookUpAtCastlePoints	decomp/src/KuppaScript.cpp port/hal/intro_script_records.cpp
+arm9	0x84280	0x842c0	sWFCreditsSplineFocusPoints	decomp/src/KuppaScript.cpp port/hal/intro_script_records.cpp
+arm9	0x842c0	0x84300	sCotMCCreditsSplinePositionsPoints	decomp/src/KuppaScript.cpp port/hal/intro_script_records.cpp
+arm9	0x84300	0x84340	sWFCreditsSplinePositionsPoints	decomp/src/KuppaScript.cpp port/hal/intro_script_records.cpp
+arm9	0x84380	0x843d1	sCutsceneEndingMarioLand sCutsceneDanceCloseup sVolcanoCreditsSplineFocusPoints	decomp/src/KuppaScript.cpp port/hal/intro_script_records.cpp
+arm9	0x843cc	0x84418	sCutsceneDanceCloseup sVolcanoCreditsSplineFocusPoints	decomp/src/KuppaScript.cpp port/hal/intro_script_records.cpp
+arm9	0x84418	0x84460	sVolcanoCreditsSplinePositionsPoints	decomp/src/KuppaScript.cpp port/hal/intro_script_records.cpp
+arm9	0x84460	0x844a8	sSSLCreditsSplineFocusPoints	decomp/src/KuppaScript.cpp port/hal/intro_script_records.cpp
+arm9	0x844a8	0x844f0	sSSLCreditsSplinePositionsPoints	decomp/src/KuppaScript.cpp port/hal/intro_script_records.cpp
+arm9	0x844f0	0x84538	sTTMCreditsSplineFocusPoints	decomp/src/KuppaScript.cpp port/hal/intro_script_records.cpp
+arm9	0x84538	0x84580	sTTMCreditsSplinePositionsPoints	decomp/src/KuppaScript.cpp port/hal/intro_script_records.cpp
+arm9	0x84580	0x845c8	gEndWavingFocusPoints	decomp/src/KuppaScript.cpp port/hal/intro_script_records.cpp
+arm9	0x845c8	0x84610	gEndWavingPosPoints	decomp/src/KuppaScript.cpp port/hal/intro_script_records.cpp
+arm9	0x84660	0x846b0	sHMCCreditsSplineFocusPoints	decomp/src/KuppaScript.cpp port/hal/intro_script_records.cpp
+arm9	0x846b0	0x84700	sHMCCreditsSplinePositionsPoints	decomp/src/KuppaScript.cpp port/hal/intro_script_records.cpp
+arm9	0x84700	0x84750	sDDDCreditsSplineFocusPoints	decomp/src/KuppaScript.cpp port/hal/intro_script_records.cpp
+arm9	0x84750	0x847a0	sDDDCreditsSplinePositionsPoints	decomp/src/KuppaScript.cpp port/hal/intro_script_records.cpp
+arm9	0x847a0	0x847f0	sTHIHugeCreditsSplineFocusPoints	decomp/src/KuppaScript.cpp port/hal/intro_script_records.cpp
+arm9	0x847f0	0x84840	sTHIHugeCreditsSplinePositionsPoints	decomp/src/KuppaScript.cpp port/hal/intro_script_records.cpp
+arm9	0x84840	0x84898	sEndingFlyToWindowFocusPoints	decomp/src/KuppaScript.cpp port/hal/intro_script_records.cpp
+arm9	0x84898	0x848f0	sEndingFlyToWindowPosPoints	decomp/src/KuppaScript.cpp port/hal/intro_script_records.cpp
+arm9	0x848f0	0x8494c	sCutsceneDanceFlyAway	decomp/src/KuppaScript.cpp
+arm9	0x849ab	0x84a18	sCutsceneEndingStarsFreePeach sCutsceneDanceRotate	decomp/src/KuppaScript.cpp port/hal/ptr_tables.cpp
+arm9	0x84b0c	0x84ba0	sCutsceneIntroPeachFlyToPipe sCutsceneKeyDance	decomp/src/KuppaScript.cpp
+arm9	0x84c26	0x84ccc	sCutsceneEndingMarioToPeach sEndingPeachDescentCamPosPoints	decomp/src/KuppaScript.cpp port/hal/intro_script_records.cpp
+arm9	0x84d7a	0x84e38	sCutsceneEndingPeachDescends sIntroStartToPipeFocusPoints	decomp/src/KuppaScript.cpp port/hal/intro_script_records.cpp
+arm9	0x84e38	0x84ef0	sIntroStartToPipePositionPoints	decomp/src/KuppaScript.cpp port/hal/intro_script_records.cpp
+arm9	0x851a8	0x852c0	sIntroPipeToRoofFocusPoints	decomp/src/KuppaScript.cpp port/hal/intro_script_records.cpp
+arm9	0x852c0	0x853d8	sIntroPipeToRoofPositionPoints	decomp/src/KuppaScript.cpp port/hal/intro_script_records.cpp
+arm9	0x853d8	0x854f0	gIntroLakituStartToPipeOffsetFromCameraPoints	decomp/src/KuppaScript.cpp port/hal/intro_script_records.cpp
+arm9	0x854f0	0x85608	gIntroLakituStartToPipeFocusPoints	decomp/src/KuppaScript.cpp port/hal/intro_script_records.cpp
+ov002	0x5cf18	0x5d02c	data_ov002_0210a578 data_ov002_0210a584 data_ov002_0210a590 data_ov002_0210a59c data_ov002_0210a5a8 data_ov002_0210a5b4 data_ov002_0210a5c0 data_ov002_0210a5cc data_ov002_0210a5dc data_ov002_0210a5ec data_ov002_0210a5fc data_ov002_0210a60c data_ov002_0210a61c data_ov002_0210a62c data_ov002_0210a63c data_ov002_0210a64c data_ov002_0210a65c data_ov002_0210a66c data_ov002_0210a67c	decomp/src/game/player/d_a_ply_methods.cpp port/hal/cxx_aliases.cpp
+ov002	0x5d258	0x5d330	gJumboStarKeyframes	decomp/src/game/player/d_a_ply.cpp decomp/src/game/player/d_a_ply_methods.cpp port/hal/level_boot.cpp
+ov003	0x4104	0x4124	data_ov003_020b1764 sGameOverGlyphTargetX	decomp/src/game/stages/d_s_game_over.cpp
+ov003	0x41e8	0x4229	sGameOverCompositeTemplate data_ov003_020b1888	decomp/src/game/stages/d_s_game_over.cpp
+ov006	0x6e450	0x6e474	sCoinCaptionCountInSprites sCoinBlockFrameSprites sCoinCaptionLoopSprites sCoinCaptionLoopTimes sCoinBlockFrameTimes	decomp/src/minigames/d_s_mg_coin.cpp
+ov006	0x7c1d4	0x7c218	sCupRoundTable sCupHomePositions sCupSlots sCupSwapFirst sCupSwapSecond	decomp/src/minigames/d_s_mg_cup.cpp
+ov006	0x7d218	0x7d2a8	sMemoryCardPositionsEasy sMemoryCardPositionsNormal sMemoryCardPositionsHard	decomp/src/minigames/d_s_mg_memory.cpp
+ov006	0x7f8d4	0x7f97c	sSoundNotePlaybackKinds sSoundNoteSfx	decomp/src/minigames/d_s_mg_sound.cpp
+ov018	0x1da8	0x1dc8	data_ov018_02112f48 data_ov018_02112f58	decomp/src/game/actors/d_a_obj_sm_lift.cpp
+ov036	0x19c8	0x19e8	data_ov036_02112b68 data_ov036_02112b84	decomp/src/game/actors/d_a_obj_rc_buranko.cpp port/hal/actor_classes_ov036.cpp
+ov060	0x9080	0x90a8	data_ov060_0211a980	decomp/src/game/actors/d_a_kpa3_bg.cpp
+ov075	0x7654	0x76f4	sVsPlayerTakeoffZ sVsPlayerMaxSpeeds sVsPlayerStandingX sVsPlayerExitX	decomp/src/game/stages/d_ent_obj.cpp
+ov075	0x8a34	0x8a64	data_ov075_0211c914 data_ov075_0211c924 data_ov075_0211c934	decomp/src/game/stages/d_s_entry.cpp
+ov075	0x8be4	0x8c64	data_ov075_0211cac4 data_ov075_0211cae4 data_ov075_0211cb04 data_ov075_0211cb24	decomp/src/game/stages/d_s_entry.cpp
+ov075	0x91a4	0x91e4	data_ov075_0211d084	decomp/src/game/stages/d_s_entry.cpp
+ov075	0x9262	0x9384	data_ov075_0211d104 data_ov075_0211d144 data_ov075_0211d18c data_ov075_0211d1ac data_ov075_0211d1c8 data_ov075_0211d1d4 data_ov075_0211d21c	decomp/src/game/stages/d_s_entry.cpp

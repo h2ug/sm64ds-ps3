@@ -208,8 +208,8 @@ def write_types(w2c, wasm):
             f.write(text)
 
 
-def run(cmd):
-    p = subprocess.run(cmd, capture_output=True, text=True)
+def run(cmd, cwd=None):
+    p = subprocess.run(cmd, capture_output=True, text=True, cwd=cwd)
     if p.returncode:
         sys.stderr.write(" ".join(cmd) + "\n" + p.stdout + p.stderr)
         raise SystemExit(1)

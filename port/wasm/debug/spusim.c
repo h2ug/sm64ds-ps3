@@ -1,4 +1,4 @@
-/* spusim.c -- runs the SPUs' own program (spu_kernels.elf) on the laptop, on bottom-screen jobs taken from the game, and counts
+/* spusim.c -- runs the SPUs' own program (spu_kernels.elf) on a PC, on bottom-screen jobs taken from the game, and counts
    what a real SPU would take. debug/spusim.py builds it, hands it the program and reads its answer.
      spusim TABLE IMAGE SUB_RUN DMA_GET DMA_PUT PUT_START PUT_END PARTS OUT JOB...
      spusim ................................................... random FROM N     made-up screens, held against spusim_plain.c
@@ -370,7 +370,7 @@ int main(int c, char **v)
             int turned = 0; for (int i = 0; i < 4; ++i) { const u32 *g = j.w + SJ_BG + i * SJ_BG_WORDS; ++kinds[g[BGW_KIND]]; turned += (g[BGW_KIND] == 2 || g[BGW_KIND] == 3) && g[BGW_EXT]; }
             simple += j.w[SJ_SIMPLE]; sprites += j.w[SJ_OBJ_DISPCNT] >> 12 & 1; two += turned > 1;
             memset(fb, 0x5A, 196608); for (int p = 0; p < ps; ++p) plain_run((uint64_t)(uintptr_t)&j, p, ps);
-            for (int i = 0; i < 49152; ++i) { u32 x; memcpy(&x, fb + i * 4, 4); x = __builtin_bswap32(x); memcpy(want + i * 4, &x, 4); }   /* the laptop's byte order made the console's */
+            for (int i = 0; i < 49152; ++i) { u32 x; memcpy(&x, fb + i * 4, 4); x = __builtin_bswap32(x); memcpy(want + i * 4, &x, 4); }   /* the PC's byte order made the console's */
             job_out(j.w, SJ_WORDS); memset(fb, 0xA5, 196608); for (int p = 0; p < ps; ++p) one_spu(p, ps);
             if (memcmp(want, fb, 196608)) {
                 int dots = 0, first = -1; for (int i = 0; i < 49152; ++i) if (memcmp(want + i * 4, fb + i * 4, 4)) { ++dots; first = i; }

@@ -1,12 +1,12 @@
 #!/bin/bash
-# ps3_console.sh COMMAND ... -- a real PS3, over the network: webMAN MOD's web commands and its FTP server.
+# ps3_console.sh COMMAND ... -- a real PS3 over the network: webMAN MOD's web commands and its FTP server.
 #
 #   status                 reachable or not, and the title id of the game running ("home menu" when none)
 #   install PKG            copy PKG to /dev_hdd0/packages and install it; webMAN deletes the copy when the install is done,
 #                          which is how this knows it is done
 #   put ID FILE [NAME]     copy FILE into /dev_hdd0/game/ID/USRDIR, as NAME (default: its own name)
 # DO NOT LET `run` REACH ITS LIMIT: quitting a game over the network was followed by a frozen console on 2026-12-21.
-#   run ID [SECONDS]       wait for the user to start ID from the home menu, then for it to end by itself (default 1200 s); past that, quit it to
+#   run ID [SECONDS]       wait for the player to start ID from the home menu, then for it to end by itself (default 1200 s); past that, quit it to
 #                          the home menu. Exit 0: it ended by itself; 3: it had to be quit; 2: it never started;
 #                          4: something else was running, so nothing was started
 #   fetch ID DIR           the log (sm64ds.log) and the speed test's pages (SM64DS_*.txt) into DIR
@@ -20,7 +20,7 @@
 # THERE IS NO UNINSTALL HERE, ON PURPOSE. Deleting a game's folder over the network (webMAN's delete.ps3, or FTP) does not tell
 # the home menu: on 2026-12-12 that left three empty entries that would not start and that the home menu could not delete
 # ("imposible acceder al almacenamiento del sistema") until a PARAM.SFO and ICON0.PNG were put back in each folder. A test
-# game is installed once, updated with `put`, and deleted by the user from the home menu (triangle, Delete).
+# game is installed once, updated with `put`, and deleted from the home menu (triangle, Delete).
 # PS3_HOST: the console's address (its network settings show it; it can change with every restart).
 set -u
 host=${PS3_HOST:?the console\'s address}
@@ -78,7 +78,7 @@ run)
     r=$(running)
     [ -z "$r" ] || { echo "something else is running ($r); nothing started"; exit 4; }
     # NO REMOTE START. /play.ps3?$id answered 200 on 2026-12-12 and started a different title (FAKE-08), which
-    # froze the console until it was forced off. The user starts the title from the XMB; this only waits for it.
+    # froze the console until it was forced off. The player starts the title from the XMB; this only waits for it.
     echo "waiting for $id to be started from the XMB (10 minutes at most)"
     t=0
     while [ "$(running)" != "$id" ]; do

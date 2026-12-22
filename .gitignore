@@ -26,4 +26,5 @@ desktop.ini
 # wasm32 / PS3 route: build tree and generated toolchain shims (port/wasm)
 /build-wasm/
 /build-wasm-ps3/
+/build-wasm-ps3-public/
 /port/wasm/.gen/

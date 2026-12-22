@@ -6,7 +6,10 @@
  * three). files.pack in the game's folder holds them all; its list is read at the start, its bytes follow in the
  * background, and wasi.c answers for these names from here.
  *
- * mkpack.py makes it. Little endian:
+ * Where the player's own cartridge dump lies in the folder instead (cart.nds, a package for everybody: cart.h), the same bytes
+ * are read out of that.
+ *
+ * mkpack.py makes files.pack. Little endian:
  *   "SM64PACK", then five words: version (1), files, bytes of names, where the data starts, bytes of data
  *   per file three words: its name (from the start of the names), its data (from the start of the data), its size
  *   the names, each with a 0 at its end, in the order of their small letters; then the data */
@@ -20,7 +23,7 @@ typedef struct {
     uint32_t at, size;
 } PackFile;
 
-/* files.pack in the folder root, if there is one */
+/* files.pack in the folder root, or cart.nds, if there is one */
 void pack_start(const char *root);
 /* The file of this name (no '/' in front; capitals do not matter), or NULL. */
 const PackFile *pack_find(const char *name);

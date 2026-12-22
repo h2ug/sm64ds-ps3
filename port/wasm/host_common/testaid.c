@@ -181,6 +181,7 @@ void aid_init(void)
 }
 
 uint32_t aid_shown(void) { return g_shown; }
+int aid_over(void) { return g_limit && g_shown >= g_limit; }
 
 int aid_window(int *w, int *h)
 {
