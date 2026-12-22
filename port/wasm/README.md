@@ -34,6 +34,7 @@ A 64-bit Linux, about 8 GB of free disk space, your own dump of the European car
 | `llvm-undname` (Ubuntu: `llvm-18`), CMake, Ninja, GCC | | your system |
 | [PSL1GHT](https://github.com/ps3dev/PSL1GHT) and its compilers | ppu-gcc 13.2, spu-gcc 9.5 | `~/ps3dev`, or `PS3DEV` |
 | PSL1GHT's source, for its `pkg` tool | dd4e8c9 | `~/ps3dev-src/psl1ght-ref`, or `PSL1GHT_SRC` |
+| NVIDIA's `libCg.so`, for the shaders | 3.1 | found by itself in Steam's Linux runtime; otherwise `CGLIB`, the folder it is in |
 | SDL2, for the Linux program only | 2.x | your system |
 
 `../tools` lies beside this repository; `PORT_TOOLS` names another place. If `llvm-undname` is not
