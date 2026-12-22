@@ -1,92 +1,136 @@
-# SM64DS PC Port
+<p align="center"><img src="port/docs/ps3/banner.png" alt="SM64DS PS3" width="100%"></p>
 
-A native Windows build of Super Mario 64 DS, made from the
-[sm64ds-decomp](https://github.com/tangosdev/sm64ds-decomp) decompilation. The game's own
-code, compiled for the PC, with a small platform layer in place of the DS hardware.
+<h3 align="center">Super Mario 64 DS on your PlayStation 3, with your own cartridge.</h3>
+<p align="center">Not an emulator. 60 pictures a second. Made for the controller.</p>
+<p align="center"><b>English</b> &nbsp;·&nbsp; <a href="#español">Español</a></p>
 
-This repo is the plain port: the base game, played the way the cartridge plays it.
+## How it works
 
-**Just want to play?** The official download is at
-**[tangos.dev/downloads](https://tangos.dev/downloads)**. That is the only official place to get
-the port; builds from anywhere else are not ours. You still need your own copy of the game.
+**The game is not included.** You bring the `.nds` file of your own European cartridge, and the PS3
+reads the game from it:
 
-## What is in here
+<p align="center"><img src="port/docs/ps3/first-start-en.png" alt="Pick a language, wait a few seconds, play" width="100%"></p>
 
-- `port/`: the port itself (the platform layer, the build, the tools and tests).
-- `decomp/`: the decompilation, as a git submodule pinned to the commit this port builds
-  against (`port/DECOMP_PIN` names the same commit).
+1. **Install** the `.pkg` from [Releases](../../releases) on a PS3 with custom firmware or HEN.
+2. **Copy your `.nds`** to a USB stick (FAT32), outside any folder, and plug it in.
+3. **Start the game** and pick a language. It finds the file, checks it, copies it, and you play.
+   That takes seconds and happens only once.
 
-There is no game data in this repo. No ROM, no extracted files, no Nintendo art. The build
-reads those from your own copy of the game.
+What runs is the game's own code: [decompiled](https://github.com/tangosdev/sm64ds-decomp) by its
+fans, made into a [PC game](https://github.com/tangosdev/sm64ds-pc-port) by Tango, and built here for
+the PS3.
 
-## You need
+## What you get
 
-- Your own dump of **Super Mario 64 DS, Europe** (the `.nds` file). Its SHA-1 is
-  `1367529f2cb23e76ef295cb1727333ae8f0a6cd7`. Other regions do not work.
-- Windows 10 or 11.
-- Visual Studio 2022 (Build Tools, Community, Professional or Enterprise) with the
-  "Desktop development with C++" workload, which brings the 32-bit C++ compiler, CMake and
-  Ninja. The build finds it through `vswhere`, so any install folder works.
-- Python 3.12 or newer on `PATH`, with `pip install ndspy pefile capstone==5.0.9`.
-- Git.
-- `dsd` 0.11.0 from the ds-decomp toolkit
-  (https://github.com/AetiasHax/ds-decomp/releases, release `v0.11.0`), saved as
-  `decomp\tools\bin\dsd.exe`. It is only used once, to unpack your cartridge.
+<table>
+<tr><td>⭐</td><td nowrap><b>60 pictures a second</b></td><td>Measured on a real PS3. The DS played its levels at 30.</td></tr>
+<tr><td>🎮</td><td nowrap><b>Made for the controller</b></td><td>Walk with the left stick, move the camera with the right one. No stylus needed.</td></tr>
+<tr><td>🌍</td><td nowrap><b>Five languages</b></td><td>English, French, German, Italian and Spanish.</td></tr>
+<tr><td>💾</td><td nowrap><b>Easy to update</b></td><td>Install the new package over the old one. Your save stays.</td></tr>
+<tr><td>🔒</td><td nowrap><b>Private</b></td><td>Your copy is checked on the console itself. Nothing is sent anywhere.</td></tr>
+<tr><td>📦</td><td nowrap><b>No game data</b></td><td>Not in this repository, not in the package. Every build is checked for it.</td></tr>
+</table>
 
-SDL3 is in the tree (`port/third_party/SDL3`); nothing to install for it.
+<details>
+<summary><b>Controls</b></summary>
 
-## Build
+| PS3 | Game | | PS3 | Game |
+|---|---|---|---|---|
+| Left stick | Walk, run | | R2 | Crouch |
+| Right stick | Camera | | L2 | Camera behind the character |
+| ✕ | Jump, choose | | L1, R1 | Turn the camera |
+| ○ | Attack, back | | R3 | Change the kind of camera |
+| □ | Run | | △ | Look around |
+| START | Pause and options | | | |
 
-The full steps, tested on a fresh clone, are in
-[port/docs/BUILDING.md](port/docs/BUILDING.md). In short, from a command prompt:
+Every button can be changed in the options.
+</details>
 
-    git clone --recurse-submodules https://github.com/tangosdev/sm64ds-pc-port.git
-    cd sm64ds-pc-port
+<details>
+<summary><b>Good to know</b></summary>
 
-Unpack your cartridge into the decomp, make the asset catalog and the file list (once per
-checkout). Use the full path to your `.nds` file:
+- Only the **European** version works (`.nds`, 16 MB, SHA-1 `1367529f2cb23e76ef295cb1727333ae8f0a6cd7`).
+- No USB stick? Copy the `.nds` by FTP to `/dev_hdd0/game/SMDS64000/USRDIR/`.
+- Tried on one real console (HEN, firmware 4.91) and in RPCS3. Every level and minigame starts and
+  runs in the test build for a PC, but only a part of the game has been played on a console so far.
+- It stops for a moment when you catch a star, because it saves, and when some conversations open.
+- There is no VS mode: it needs a second console.
+</details>
 
-    python decomp\tools\unpack.py "C:\path\to\your.nds"
-    decomp\tools\bin\dsd.exe rom extract --rom "C:\path\to\your.nds" --output-path decomp\extracted\dsd
-    python decomp\tools\asset_catalog.py generate "C:\path\to\your.nds" --manifest build\assets\files.tsv --handles build\assets\handles.tsv --nitrofs build\assets --file-header build\generated\NitroFileId.h --handle-header build\generated\AssetHandle.h
-    python port\tools\ntr_manifest.py
+## Unofficial
 
-Then build:
+Not made or supported by Tango, Nintendo or Sony. Please report problems of the PS3 version here,
+not to the PC project. Nearly all of this is the work of the people in [CREDITS.md](CREDITS.md); the
+licence is MIT, like the original's. To build it yourself: [port/wasm/README.md](port/wasm/README.md).
+The PC version's page: [README-PC.md](README-PC.md).
 
-    port\build-port.cmd
+<br>
 
-The game is `build\port\walk_window.exe`. Run it from the repo folder.
+---
 
-To check a build the way the project does, run the full test battery (it builds first):
+<h2 id="español" align="center">Español</h2>
+<h3 align="center">Super Mario 64 DS en tu PlayStation 3, con tu propio cartucho.</h3>
+<p align="center">No es un emulador. 60 imágenes por segundo. Hecho para el mando.</p>
 
-    python port\tools\battery.py
+## Cómo funciona
 
-It ends with `battery: ALL GREEN`.
+**El juego no viene incluido.** Tú pones el archivo `.nds` de tu propio cartucho europeo y la PS3 lee
+el juego de ahí:
 
-## Where things live
+<p align="center"><img src="port/docs/ps3/first-start-es.png" alt="Elige un idioma, espera unos segundos y juega" width="100%"></p>
 
-`decomp/` is found on its own. To build against another decomp checkout, set
-`SM64DS_DECOMP_ROOT` to it (or pass `-DDECOMP_ROOT=` to CMake). The build output stays in
-this repo's `build/` either way.
+1. **Instala** el `.pkg` de [Releases](../../releases) en una PS3 con custom firmware o HEN.
+2. **Copia tu `.nds`** a una memoria USB (FAT32), sin meterlo en ninguna carpeta, y conéctala.
+3. **Abre el juego** y elige un idioma. Encuentra el archivo, lo comprueba, lo copia y a jugar. Tarda
+   segundos y solo pasa una vez.
 
-`port/README.md` is the port's own guide: how the game boots, the save file, and the
-developer switches.
+Lo que se ejecuta es el propio código del juego: [descompilado](https://github.com/tangosdev/sm64ds-decomp)
+por sus fans, convertido por Tango en un [juego de PC](https://github.com/tangosdev/sm64ds-pc-port) y
+compilado aquí para la PS3.
 
-## Updating the decomp
+## Qué ofrece
 
-The port follows the decomp in steps. A bump moves the submodule and `port/DECOMP_PIN`
-together and re-applies the port's patches to the decomp (`port/decomp_patches/`). The
-battery fails when the two disagree, so after a `git pull` run
-`git submodule update --init` before you build.
-The full procedure is in [port/docs/DECOMP_BUMP.md](port/docs/DECOMP_BUMP.md).
+<table>
+<tr><td>⭐</td><td nowrap><b>60 imágenes por segundo</b></td><td>Medido en una PS3 real. En la DS, los niveles iban a 30.</td></tr>
+<tr><td>🎮</td><td nowrap><b>Hecho para el mando</b></td><td>Caminas con la palanca izquierda y mueves la cámara con la derecha. Sin lápiz táctil.</td></tr>
+<tr><td>🌍</td><td nowrap><b>Cinco idiomas</b></td><td>Español, inglés, francés, alemán e italiano.</td></tr>
+<tr><td>💾</td><td nowrap><b>Fácil de actualizar</b></td><td>Instala el paquete nuevo encima del anterior. Tu partida se conserva.</td></tr>
+<tr><td>🔒</td><td nowrap><b>Privado</b></td><td>Tu copia se comprueba en la propia consola. No se envía nada a ninguna parte.</td></tr>
+<tr><td>📦</td><td nowrap><b>Sin datos del juego</b></td><td>Ni en este repositorio ni en el paquete. Cada versión se revisa para confirmarlo.</td></tr>
+</table>
 
-## Credits
+<details>
+<summary><b>Controles</b></summary>
 
-[CREDITS.md](CREDITS.md) lists everyone who worked on the port and on the decomp it is built
-from, the testers, and the third-party code.
+| PS3 | Juego | | PS3 | Juego |
+|---|---|---|---|---|
+| Palanca izquierda | Caminar, correr | | R2 | Agacharse |
+| Palanca derecha | Cámara | | L2 | Cámara detrás del personaje |
+| ✕ | Saltar, elegir | | L1, R1 | Girar la cámara |
+| ○ | Atacar, volver | | R3 | Cambiar el tipo de cámara |
+| □ | Correr | | △ | Mirar alrededor |
+| START | Pausa y opciones | | | |
 
-## License
+Todos los botones se pueden cambiar en las opciones.
+</details>
 
-The original work in this repo is released under the MIT License, see [LICENSE](LICENSE).
-It grants no rights to any Nintendo material, which is not present here. Third-party code
-under `port/third_party/` keeps its own license.
+<details>
+<summary><b>Conviene saber</b></summary>
+
+- Solo funciona la versión **europea** (`.nds`, 16 MB, SHA-1 `1367529f2cb23e76ef295cb1727333ae8f0a6cd7`).
+- ¿Sin memoria USB? Copia el `.nds` por FTP a `/dev_hdd0/game/SMDS64000/USRDIR/`.
+- Probado en una consola real (HEN, firmware 4.91) y en RPCS3. Todos los niveles y minijuegos arrancan
+  y funcionan en la versión de prueba para PC, pero en una consola solo se ha jugado una parte.
+- Se detiene un instante al atrapar una estrella, porque guarda la partida, y al abrirse algunos diálogos.
+- No hay modo VS: necesita una segunda consola.
+</details>
+
+## No es oficial
+
+Ni Tango, ni Nintendo, ni Sony lo han hecho ni lo respaldan. Si algo falla en la versión de PS3,
+cuéntalo aquí y no en el proyecto de PC. Casi todo esto es trabajo de las personas de
+[CREDITS.md](CREDITS.md); la licencia es MIT, como la del original. Para compilarlo:
+[port/wasm/README.md](port/wasm/README.md) (en inglés). La página de la versión de PC:
+[README-PC.md](README-PC.md).
+
+<p align="center"><sub>Super Mario 64 DS is by Nintendo. · Super Mario 64 DS es de Nintendo.</sub></p>

@@ -36,11 +36,26 @@ Thunder, Mauricio, ExcellentGamer, eljony, KDT23, Blueji, smbfan, DieMitchell, f
 ThePoopster, KDokie, BegunKnight027, ItsGameBoy, Astr0th3man, Erableto, Davrew, weegee,
 retroeddy, mintp0p, Lilith, Zenn, Béla, mbwolt, AshurathDR, BlazeTendo and darkblood159.
 
+## PS3 version
+- **h2ug** (https://github.com/h2ug) - the PS3 version in this fork: the wasm32 route, the Linux
+  test host and the PS3 host, written with Claude, Anthropic's coding assistant. It is not part of
+  Tango's project.
+
 ## Third-party code
 - **SDL3** (https://github.com/libsdl-org/SDL), by Sam Lantinga and the SDL contributors,
   zlib license: `port/third_party/SDL3`.
 - **stb_image** and **stb_image_write** (https://github.com/nothings/stb), by Sean Barrett,
   public domain or MIT: `port/third_party/stb`.
+
+In the PS3 version only (texts: `port/wasm/host_ps3/LICENCIAS.txt`):
+- **WABT** (https://github.com/WebAssembly/wabt), by the WebAssembly Community Group, Apache 2.0:
+  turns the program into C.
+- **wasi-sdk** (https://github.com/WebAssembly/wasi-sdk): wasi-libc, and LLVM's libc++, libc++abi
+  and compiler-rt, Apache 2.0 with the LLVM exception, MIT.
+- **PSL1GHT** (https://github.com/ps3dev/PSL1GHT), by the PSL1GHT Development Team, MIT, with newlib
+  and libgcc.
+- **Comfortaa**, by Johan Aakerlund, SIL Open Font License 1.1: the letters of the first pages,
+  `port/wasm/host_ps3/first_font.png`.
 
 ## Nintendo
 Super Mario 64 DS is by Nintendo EAD. This repo holds none of Nintendo's code, art or data; the
