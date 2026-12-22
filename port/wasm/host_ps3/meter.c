@@ -94,6 +94,12 @@ void meter_flush(gcmContextData *c)
     rsxFlushBuffer(c);
 }
 
+/* the start stamp once more: the later one is what the report keeps */
+void meter_restart(gcmContextData *c)
+{
+    if (g_rsx_on > 0 && ps3_room(8)) stamp(c, REPORT_BASE + 2 * (g_open % SLOTS));
+}
+
 static void rsx_harvest(void)
 {
     for (; g_rsx_on > 0 && g_read != g_open; ++g_read) {

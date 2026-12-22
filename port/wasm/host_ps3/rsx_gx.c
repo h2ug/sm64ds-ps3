@@ -883,7 +883,7 @@ u32 w2c_port_gpu_present(struct w2c_port *p, u32 at)
     if (w != g_keep.w || h != g_keep.h || w <= 0 || h <= 0 || !fb || !mem_ok(fb, 4ull * stride * (u32)h)) return (u32)-1;
     static int verify_on = -1;
     if (verify_on < 0) verify_on = getenv("SM64_HOST_CARD_VERIFY") ? 1 : 0;
-    const double waited = ps3_flip_wait();   /* the last picture is up: the overlay, the composite and the quad are free */
+    const double waited = ps3_flip_wait();   /* the chip is through with the last picture: the overlay, the composite and the quad are free */
     if (ps3_chip_gone()) host_fatal("the screen stopped refreshing, so the program ends instead of hanging");
     const u64 t0 = __gettime();
     const u32 pitch = OV_PITCH(w);
@@ -994,7 +994,7 @@ u32 w2c_port_gpu_show(struct w2c_port *p, u32 at)
     const int k = (int)a[0];
     const s32 w = (s32)a[1], h = (s32)a[2];
     if (k < 1 || k > 2 || !g_slot[k].full || w != g_slot[k].w || h != g_slot[k].h) return (u32)-1;
-    const double waited = ps3_flip_wait();   /* the last picture is up */
+    const double waited = ps3_flip_wait();
     if (ps3_chip_gone()) host_fatal("the screen stopped refreshing, so the program ends instead of hanging");
     uint32_t aid;
     if (aid_wants()) {

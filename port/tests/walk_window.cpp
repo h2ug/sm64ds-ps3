@@ -2344,6 +2344,45 @@ static double host_waited_ms(void) { return port_wasm_present_waited_ms(); }
 static double host_waited_ms(void) { return 0.0; }
 #endif
 static int g_coop_player;           /* 0 alone, else which of the two players this game is */
+
+/* PS3 port: THE HOST'S ROW OF PICTURES (2026-12-22). The PS3 host has three screen buffers and puts a picture up at every
+   refresh by itself (port_host.h, refresh). So a step's pictures need not be handed over at even moments: the one between two
+   steps goes as soon as it is drawn, the step's own right behind it, and nothing waits for the display. (With two buffers the
+   step's own picture waited for the swap of the one before it, up to a refresh, so the next step began that much late and
+   often had no time left for its picture in between: 49 of the 63 that were missing in a run of 3,632 steps.)
+
+   What has to hold instead is that a step's first picture is there before its refresh. The pace lock (hal/pace_lock.cpp)
+   makes a step exactly so many refreshes long; row_turn() moves the steps, gently, to where that picture is usually handed
+   over ROW_EARLY of a refresh before the one it goes up at. Early costs nothing, so that is most of a refresh. Then:
+     - a picture between two steps is drawn only if it makes its refresh (g_row_slot); if not, the step's own takes its
+       place, and nothing behind it is pushed back;
+     - a step may end past its time by ROW_DEBT_MS: the row covers it and the next step, starting late, makes it up. So a
+       place where work and picture together take just about the step's time keeps its pictures;
+     - a step never hands over more pictures than it has refreshes, and never a copy of the last one: the display goes on
+       showing that by itself, and a copy would stand in the row before the next picture, for good (the menus ran at half
+       their speed on the console that way).
+   SM64DS_ROW=0: as before. Nothing here runs without such a host (Linux) or on a display that is not 60 Hz. */
+#ifdef PORT_PLATFORM_WASM
+static int g_row;                   /* refreshes in a step while this holds, else 0 */
+static int g_row_fresh = 1;         /* the grid has to find its place again: a start, a long stall */
+static long long g_row_slot;        /* the refresh this step's first picture is for (QPC) */
+static long long g_row_period;      /* one refresh (QPC) */
+static unsigned long long g_row_n;  /* pictures handed over before this step began (g_present_n) */
+static long long g_row_first;       /* when this step handed its first one over; 0: it has not yet (QPC) */
+static int g_row_skip;              /* refreshes this step was moved by: they are for what still stood in the row, so no picture is made for them */
+static const double ROW_EARLY = 0.8, ROW_DEBT_MS = 8.0, ROW_BLEND_DEBT_MS = 4.0, ROW_CHIP_MS = 1.5;
+static int row_on(void) { return g_row; }
+static void row_handed(void)
+{
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    g_row_first = t.QuadPart;
+}
+static double row_debt_ms(void) { return g_row ? ROW_DEBT_MS : 0.0; }
+#else
+static int row_on(void) { return 0; }
+static double row_debt_ms(void) { return 0.0; }
+#endif
 static int g_host_slow;            /* the display cannot show the rate asked for (host_follow) */
 
 /* run hunt8, lane MENUPACE1: SM64DS_SLOT_TRACE=1, a per-slot log of the scene/level pacer (inert unless asked for). One "[slot]" line per
@@ -2569,6 +2608,7 @@ static long long host_follow(long long qpf)
     const double w = host_waited_ms() - seen;
     seen += w;
     if (!on) return 0;
+    if (g_row) { held = 0; push = 0.0; return 0; }   /* the row places the steps itself, and a full row is not a slow display */
     held = w > 0.2 ? held + 1 : 0;
     if (g_coop_player) held = 0;             /* what holds a picture can be the other player's game */
     if (held == 60 && !g_host_slow && port_frame_rate_target() > 0) {
@@ -2585,6 +2625,79 @@ static long long host_follow(long long qpf)
         push -= add;
     }
     return (long long)(add * (double)qpf / 1000.0);
+}
+
+/* Once a step, when its work is done: where it stands against the display (see g_row). start: when the step should have
+   started, end: when the next one should. work_ms: from start to now. blend: a picture between the steps is about to be
+   drawn. Menus, and a course without pictures between its steps, have handed theirs over during the work: `mine` of the
+   pictures the display has are this step's own, and the first of them is what has to be there in time.
+   Sets g_row_slot; returns what to add to the grid (QPC). */
+static long long row_turn(long long start, long long end, double work_ms, long long qpf, int blend)
+{
+    static double use = -1.0;       /* from a step's start to its first hand-over: up quickly, down slowly, so that it covers most steps */
+    PortHostRefresh r;
+    if (!port_host_refresh(&r) || r.period <= 0) { g_row = 0; g_row_slot = 0; return 0; }
+    const double k = 1000.0 / (double)qpf;
+    const long long R = g_row_period;
+    const int mine = (int)(g_present_n - g_row_n);
+    const double h = mine > 0 && g_row_first ? (g_row_first - start) * k : work_ms + (blend ? g_ip_cost_ms : 0.0);
+    if (h < 2.5 * R * k) use = use < 0.0 ? h : use + (h > use ? 0.2 : 0.05) * (h - use);   /* a level load says nothing about the next step */
+    else if (use < 0.0) use = R * k;
+    /* where the grid puts that hand-over's refresh, and how far from a real one that is (above 0: the steps are late) */
+    const long long at = start + (long long)(use / k) + (long long)(ROW_EARLY * (double)R);
+    long long e = (at - r.last / 100) % R;
+    if (e < 0) e += R;
+    if (e >= R / 2) e -= R;
+    long long slot = at - e, add;
+    if (g_row_fresh || e > R * 9 / 20) {        /* a new grid, or so late that the next place is as near: there at once */
+        add = e > 0 ? R - e : -e;
+        g_row_fresh = 0;
+    } else {
+        const long long ms = qpf / 1000;        /* a millisecond a step at most, and one off its place is near enough */
+        add = -(e > ms ? e - ms : e < -ms ? e + ms : 0) / 4;
+        if (add > ms) add = ms;
+        if (add < -ms) add = -ms;
+        /* a step with no time left over does not start any earlier for an earlier grid, it only owes more. (The work can end
+           with the display and not with the grid: a menu that reads its 3D back from the chip, in RPCS3.) */
+        if (add < 0 && start + (long long)((h + ROW_CHIP_MS) / k) >= end) add = 0;
+    }
+    /* the display still has a picture for that refresh: something went up late, and all behind it with it. The steps move by
+       as many refreshes, once; the row covers it and nothing stays up any longer for it. */
+    const long long over = r.free / 100 - mine * R - slot;
+    long long whole = 0;
+    if (over > R / 2) {
+        whole = (over + R / 2) / R * R;
+        slot += whole;
+        add += whole;
+    }
+    g_row_skip = (int)(whole / R);
+    g_row_slot = slot;
+    char w[120];
+    _snprintf(w, sizeof w, "usual %.2f off %.2f grid %+.2f whole %d waiting %d mine %d", use, e * k, add * k, (int)(whole / R), (int)r.waiting, mine);
+    slot_log("ROW", slot, end, g_ip_cost_ms, w);
+    return add;
+}
+
+static int ip_owns_picture(void);
+static long long ip_qpc(void);
+/* the step's pictures, handed over one behind the other */
+static void row_pictures(long long end, long long qpf)
+{
+    const int rate = port_frame_rate_target();
+    g_ip_deferred = 0;
+    if (!ip_owns_picture()) { present(); return; }
+    g_pic_frame = port_rom_frame();
+    g_even_n = rate > 0 ? (int)((double)g_ip_tick_len * rate / (double)qpf + 0.5) : 1;
+    if (g_even_n < 1) g_even_n = 1;
+    g_even_k = 0;
+    for (int i = g_even_n; i > 0 && !g_ip_tick_final; --i)
+        if (ip_present_slot(ip_qpc(), end)) {
+            ++g_pic_extra;
+            g_pic_clock_ran = 1;
+            port_pic_note(ip_qpc(), qpf, 0, rate);
+        }
+    ip_pend_flush_end();
+    g_pic_due = end;            /* nothing more is due in this step */
 }
 #endif
 
@@ -2873,6 +2986,20 @@ static void frame_pace(void)
     const LONGLONG step =
         pace_lock_step((LONGLONG)(budget * (double)qpf.QuadPart / 1000.0 + 0.5),
                        qpf.QuadPart);
+#ifdef PORT_PLATFORM_WASM
+    {
+        static int on = -1, said = -1;
+        if (on < 0) { const char *e = getenv("SM64DS_ROW"); on = (e && e[0] == '0') ? 0 : 1; }
+        const int was = g_row;
+        g_row = on ? pace_lock_now(&g_row_period) * turns : 0;
+        if (g_row && !was) g_row_fresh = 1;
+        if ((g_row != 0) != (said > 0)) {
+            said = g_row ? 1 : 0;
+            fprintf(stderr, g_row ? "[row] the steps follow the display's refresh (%.3f ms); the host puts the pictures up by itself\n"
+                                  : "[row] the steps go by the clock again (%.3f ms a refresh)\n", g_row_period * 1000.0 / (double)qpf.QuadPart);
+        }
+    }
+#endif
 
     double slept = 0.0;
     double lock_work = -1.0;
@@ -2883,10 +3010,19 @@ static void frame_pace(void)
         /* the tick's work: from the turn it began in to here (its first turn) */
         if (turn == 1)
             lock_work = (now.QuadPart - next.QuadPart) * 1000.0 / (double)qpf.QuadPart;
+#ifdef PORT_PLATFORM_WASM
+        const long long began = next.QuadPart;
+#endif
         next.QuadPart += step;
-        next.QuadPart -= pace_lock_slew(next.QuadPart, qpf.QuadPart, lock_work);
+        if (!row_on()) next.QuadPart -= pace_lock_slew(next.QuadPart, qpf.QuadPart, lock_work);
 #ifdef PORT_PLATFORM_WASM
         if (turn == 1) next.QuadPart += host_follow(qpf.QuadPart);
+        if (g_row && turn == 1)
+            next.QuadPart += row_turn(began, next.QuadPart + (turns - turn) * step, lock_work, qpf.QuadPart, g_ip_deferred && ip_owns_picture());
+        if (g_row && g_ip_deferred) {
+            row_pictures(next.QuadPart + (turns - turn) * step, qpf.QuadPart);
+            QueryPerformanceCounter(&now);
+        }
 #endif
         if (next.QuadPart <= now.QuadPart) {
             lock_over = 1;
@@ -2912,8 +3048,12 @@ static void frame_pace(void)
                budget is unchanged for every tick whose work fits in one
                VBLANK (both turns sleep as before) and for every one-turn
                caller. SM64DS_PACE_FIX=0 keeps the per-turn reset. */
-            if (last || !fix)
+            if ((last || !fix) && (now.QuadPart - next.QuadPart) * 1000.0 / (double)qpf.QuadPart > row_debt_ms()) {
                 next.QuadPart = now.QuadPart;   /* overran: reset, do not sprint */
+#ifdef PORT_PLATFORM_WASM
+                g_row_fresh = 1;
+#endif
+            }
         } else {
             const double ms =
                 (next.QuadPart - now.QuadPart) * 1000.0 / (double)qpf.QuadPart;
@@ -2947,6 +3087,9 @@ static void frame_pace(void)
        `next`; a tick's alpha is measured from the turn it began in. */
     pace_lock_note_turn(lock_work < 0.0 ? 0.0 : lock_work, slept, lock_over, port_rom_frame());
     if (g_ip_deferred) ip_flush_deferred();
+#ifdef PORT_PLATFORM_WASM
+    if (last) { g_row_n = g_present_n; g_row_first = 0; }
+#endif
     g_ip_t0 = next.QuadPart;
     /* FrameRate is live (run hunt8, lane FPSLIVE1): SmoothMotion arms or stands
        down here, between two ticks, when the rate crossed zero. */
@@ -6728,6 +6871,9 @@ static void present(void)
         const int k = g_pt_kind > 0 ? 1 : 0;
         pt_push(g_pt_stage == PS_PACE ? PS_PRESENT_X : PS_PRESENT);
         present_body();
+#ifdef PORT_PLATFORM_WASM
+        if (!g_row_first) row_handed();
+#endif
         pace_lock_note_present(g_present_repeat, port_rom_frame());   /* HITCH1: the [pace] summary */
         port_gpu_present_set_repeat(0);
         pt_pop();
@@ -6738,6 +6884,9 @@ static void present(void)
         return;
     }
     present_body();
+#ifdef PORT_PLATFORM_WASM
+    if (!g_row_first) row_handed();
+#endif
     pace_lock_note_present(g_present_repeat, port_rom_frame());   /* HITCH1: the [pace] summary */
     port_gpu_present_set_repeat(0);
 }
@@ -8269,7 +8418,7 @@ static void ip_present_after(double alpha, long long q0ticks, int sample)
     const double cost = (q2.QuadPart - q0.QuadPart) * 1000.0 / (double)qf.QuadPart;
     if (sample) ip_cost_sample(cost);
     /* finished past the tick's end: this blend made the game late */
-    if (g_ip_tick_len > 0 && q2.QuadPart - g_chk_excl_q > g_ip_tick_t0 + g_ip_tick_len)
+    if (g_ip_tick_len > 0 && q2.QuadPart - g_chk_excl_q > g_ip_tick_t0 + g_ip_tick_len + (long long)(row_debt_ms() * (double)qf.QuadPart / 1000.0))
         g_ip_tick_late = 1;
     ip_note((q1.QuadPart - q0.QuadPart) * 1000.0 / (double)qf.QuadPart,
             (q2.QuadPart - q1.QuadPart) * 1000.0 / (double)qf.QuadPart);
@@ -8447,7 +8596,7 @@ static void ip_present_plain_or_skip(int *presented, long long deadline)
 {
     ip_pend_flush();     /* MENU2: pictures go to the screen in the order they were drawn */
     if (!g_ip_tick_final &&
-        (!g_ip_tick_shown ||
+        (!g_ip_tick_shown || row_on() ||
          ip_left_ms(deadline) >= g_ip_plain_ms + 0.25)) {
         const long long t0 = ip_qpc();
         ++g_ip_pictures;
@@ -8515,6 +8664,18 @@ static int ip_fits(long long deadline)
     /* MENU2: with the overlap a picture's second half (finish and show) comes after its slot call, so the call's cost (the cost
        samples) does not include it: the time before the tick's end has to cover that too */
     const double pend = (g_ip_scene_tick && ip_overlap_on()) ? g_ip_b_ms : 0.0;
+#ifdef PORT_PLATFORM_WASM
+    if (g_row && ovc <= 0.0) {
+        /* the row (see g_row): the picture has to make its refresh, and may take ROW_BLEND_DEBT_MS of the next step's time */
+        LARGE_INTEGER f;
+        QueryPerformanceFrequency(&f);
+        const long long slot = g_row_slot + (g_even_k > 1 ? g_even_k - 1 : 0) * g_row_period;
+        const double need = c * 1.05 + pend, room = (slot - ip_qpc()) * 1000.0 / (double)f.QuadPart;
+        const int fits = room >= need + ROW_CHIP_MS && ip_left_ms(deadline) + ROW_BLEND_DEBT_MS >= need + 0.5;
+        if (!fits && pend > 0.5) g_ip_b_ms *= 0.97;
+        return fits;
+    }
+#endif
     if (g_ip_scene_tick) {
         const int fits = ip_left_ms(deadline) >= c * s1 + s2 + pend;
         if (!fits && pend > 0.5) g_ip_b_ms *= 0.97;     /* a refused slot loosens the margin a little, so a stale one cannot hold the pictures off for good */
@@ -8595,7 +8756,13 @@ static int ip_present_slot(long long t, long long deadline)
 {
     if (!ip_owns_picture()) {
         ip_pend_flush();
+#ifdef PORT_PLATFORM_WASM
+        if (g_row && g_row_skip > 0) { --g_row_skip; return 0; }
+#endif
         if (sp_picture_now(1)) return 1;    /* SETPAGEINTERP1 */
+#ifdef PORT_PLATFORM_WASM
+        if (g_row) return 0;                /* no copies in the host's row */
+#endif
         g_present_repeat = 1;
         present();
         g_present_repeat = 0;
@@ -8610,7 +8777,7 @@ static int ip_present_slot(long long t, long long deadline)
         const double left = ip_left_ms(deadline) - g_ip_plain_ms - 0.5;
         double wait = (t - ip_qpc()) * 1000.0 / (double)f.QuadPart + g_ip_cost_ms - g_ip_plain_ms;
         if (wait > left) wait = left;
-        if (wait > 0.0) port_sleep_until(ip_qpc() + (long long)(wait * (double)f.QuadPart / 1000.0), f.QuadPart);
+        if (wait > 0.0 && !g_row) port_sleep_until(ip_qpc() + (long long)(wait * (double)f.QuadPart / 1000.0), f.QuadPart);
         int shown = 0;
         ip_present_plain_or_skip(&shown, deadline);
         return shown;

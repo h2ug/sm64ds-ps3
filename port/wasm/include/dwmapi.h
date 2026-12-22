@@ -1,6 +1,7 @@
 /* <dwmapi.h> for the wasm32 build. No compositor: DwmGetCompositionTimingInfo is not
- * offered through GetProcAddress (port/wasm/host/win32_shim.cpp), so the frame pacer
- * takes the display mode's refresh rate instead, as it does on a machine without DWM. */
+ * answered unless the host says when its display refreshes (port_host.h, refresh: the PS3);
+ * otherwise the frame pacer takes the display mode's refresh rate instead, as it does on a
+ * machine without DWM. */
 #ifndef PORT_WASM_DWMAPI_H
 #define PORT_WASM_DWMAPI_H
 #include <windows.h>

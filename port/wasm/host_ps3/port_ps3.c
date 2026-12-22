@@ -1,8 +1,9 @@
 /* port/wasm/host_ps3/port_ps3.c -- the "port" imports of port_host.h on a PS3.
  *
  * Picture: the module hands over a finished one. It is copied into the graphics chip's
- * memory, the chip scales it onto the next screen buffer and the two are swapped at the
- * display's refresh. The module sees a window of 1280x720 (960x720 on a 4:3 display),
+ * memory, the chip scales it onto the next screen buffer, waits for the swap before it and
+ * asks for this one: with three buffers up to two pictures wait in a row for the display and
+ * the game goes on. The module sees a window of 1280x720 (960x720 on a 4:3 display),
  * whatever the television runs at.
  * Pads: the DUALSHOCK 3 / SIXAXIS in XInput's shape. Sound: 48 kHz, as the module makes it.
  * The system's own wishes ("Quit Game") arrive as WM_CLOSE, like a window's close button. */
@@ -40,15 +41,18 @@ enum { WM_CLOSE = 0x0010 };
 #define HOST_SIZE 0x300000    /* main memory it can read; whole megabytes */
 #define PIC_W 2048            /* the largest picture it scales in one go */
 #define PIC_H 1024
+#define LABEL_ROW 203         /* the number of the last picture the chip asked a swap for (200 to 202 are rsx_gx.c's) */
+#define LABEL_SWAP 1          /* the system's: not 0 while a swap is asked for and has not happened (gcmSetWaitFlip waits for this) */
 
 static gcmContextData *g_ctx;
 static u32 g_sw, g_sh;                 /* the screen */
-static u32 *g_screen[2], g_screen_at[2];
+static u32 *g_screen[3], g_screen_at[3];
+static int g_screens;                  /* how many: three, two where the chip has no memory for the third (SM64_HOST_SCREENS=2) */
 static int g_back;                     /* the buffer the next picture goes to */
-static int g_flipping;                 /* a swap was asked for and not yet waited for */
+static int g_flipping;                 /* two buffers: a swap was asked for and not yet waited for */
 static u32 *g_pic, g_pic_at;           /* the module's picture, in the chip's memory */
 static int g_win_w, g_win_h, g_opened;
-static s32 g_dst[2][4];                /* where each buffer's picture is; what is around it is black */
+static s32 g_dst[3][4];                /* where each buffer's picture is; what is around it is black */
 static struct {
     u32 n, waits;
     double waited, longest, t0;
@@ -64,18 +68,95 @@ static void go_on_at(u32 *next)
     gcmGetControlRegister()->put = at;
 }
 
+static double now_ms(void) { return (double)host_clock_ns(0) / 1e6; }
+
 /* Room for n words of commands in one piece. The library would wait in the middle of a picture
    for the chip to leave the next 32 KB, and did not always come back. This buffer holds several
-   pictures, and the program never gets more than two ahead of the chip (flip_wait,
-   w2c_port_gpu_read), so what is at its start has been done when its end is reached. */
+   pictures and the program is hardly ever more than two ahead of the chip, but nothing else says
+   so: where the chip still reads what was written a lap ago, this waits until it is past it. */
+static u32 g_ring_at;                  /* the buffer's start as the chip counts */
+static int ring_busy(u32 at, u32 need)
+{
+    const u32 get = gcmGetControlRegister()->get;
+    return get > at && get - at <= need;
+}
+
 int ps3_room(u32 n)
 {
     if (n > RING_SIZE / 4 / 3) return 0;
     if (g_ctx->current + n + 4 > g_ctx->end) go_on_at(g_ctx->begin);
+    const u32 at = g_ring_at + (u32)(g_ctx->current - g_ctx->begin) * 4, need = (n + 64) * 4;
+    if (ring_busy(at, need)) {
+        meter_wait_begin();
+        for (int i = 0; ring_busy(at, need) && !ps3_chip_gone(); ++i) {
+            if (i == 100000) ps3_chip_dead();
+            sysUsleep(30);
+        }
+        meter_wait_end();
+    }
     return 1;
 }
 
-static double now_ms(void) { return (double)host_clock_ns(0) / 1e6; }
+/* ------------------------------------------------------------------ the display's refreshes
+ * The system calls these two from a thread of its own, at every refresh and after every swap.
+ * They note the time and nothing else. */
+#define TIMES 256
+extern void gcmSetVBlankHandlerEx(void *opd32);   /* the library's two setters turn "none" into an address */
+extern void gcmSetFlipHandlerEx(void *opd32);
+static volatile struct { u64 at; u32 i; } g_vb[TIMES];   /* the timebase at a refresh, and which one it was */
+static volatile u32 g_vb_n;                              /* noted so far */
+static volatile u64 g_vb_usual;                          /* the time between two, once it is known */
+static volatile u64 g_swap_at[TIMES];                    /* the same for the swaps */
+static volatile u32 g_swap_n;
+static u32 g_swap_fix;                                   /* what to add to that count (swaps_done) */
+static u64 g_hz;
+
+static void on_refresh(const u32 head)
+{
+    (void)head;
+    const u64 t = __gettime();
+    const u32 n = g_vb_n;
+    u32 i = 0;
+    if (n) {
+        const u64 d = t - g_vb[(n - 1) % TIMES].at, usual = g_vb_usual;
+        if (d < g_hz / 250) return;                                      /* told twice */
+        i = g_vb[(n - 1) % TIMES].i + (usual && d > usual * 3 / 2 ? (u32)((d + usual / 2) / usual) : 1);   /* some were not told */
+    }
+    g_vb[n % TIMES].at = t;
+    g_vb[n % TIMES].i = i;
+    __sync_synchronize();
+    g_vb_n = n + 1;
+}
+
+static void on_swap(const u32 head)
+{
+    (void)head;
+    const u64 t = __gettime();
+    const u32 n = g_swap_n;
+    if (n && t - g_swap_at[(n - 1) % TIMES] < g_hz / 250) return;
+    g_swap_at[n % TIMES] = t;
+    __sync_synchronize();
+    g_swap_n = n + 1;
+}
+
+/* one refresh in ticks, measured over the last four seconds, and when the last one was; 0: not known (yet, or any more) */
+static double refresh_ticks(u64 *last)
+{
+    const u32 n = g_vb_n;
+    if (n < 40) return 0;
+    __sync_synchronize();
+    const u32 span = n - 1 < TIMES - 8 ? n - 1 : TIMES - 8;
+    const u64 b = g_vb[(n - 1) % TIMES].at, a = g_vb[(n - 1 - span) % TIMES].at;
+    const u32 i = g_vb[(n - 1) % TIMES].i - g_vb[(n - 1 - span) % TIMES].i;
+    *last = b;
+    if (!i || __gettime() - b > g_hz / 10) return 0;
+    const double p = (double)(b - a) / i;
+    if (p < (double)g_hz / 130 || p > (double)g_hz / 20) return 0;
+    if (!g_vb_usual) g_vb_usual = (u64)p;
+    return p;
+}
+
+static s64 ns_of(u64 t) { return (s64)(t / g_hz * 1000000000ull + t % g_hz * 1000000000ull / g_hz); }
 
 void ps3_video_open(void)
 {
@@ -92,6 +173,7 @@ void ps3_video_open(void)
     go_on_at(ring);
     g_ctx->begin = ring;
     g_ctx->end = ring + RING_SIZE / 4;
+    rsxAddressToOffset(ring, &g_ring_at);
     memset(&st, 0, sizeof st);
     videoGetState(0, 0, &st);
     if (videoGetResolution(st.displayMode.resolution, &res)) {
@@ -107,21 +189,28 @@ void ps3_video_open(void)
     cfg.pitch = g_sw * 4;
     if (videoConfigure(0, &cfg, NULL, 0)) host_log("[ps3] screen: the mode %ux%u was refused\n", (unsigned)g_sw, (unsigned)g_sh);
     gcmSetFlipMode(GCM_FLIP_VSYNC);
-    for (int i = 0; i < 2; ++i) {
+    const char *want = getenv("SM64_HOST_SCREENS");
+    for (int i = 0; i < (want && atoi(want) == 2 ? 2 : 3); ++i) {
         g_screen[i] = rsxMemalign(64, g_sw * g_sh * 4);
+        if (!g_screen[i] && i == 2) break;
         if (!g_screen[i]) host_fatal("no graphics memory for the screen");
         memset(g_screen[i], 0, g_sw * g_sh * 4);
         rsxAddressToOffset(g_screen[i], &g_screen_at[i]);
         gcmSetDisplayBuffer((u8)i, g_screen_at[i], g_sw * 4, g_sw, g_sh);
+        g_screens = i + 1;
     }
     g_pic = rsxMemalign(64, PIC_W * PIC_H * 4);
     if (!g_pic) host_fatal("no graphics memory for the picture");
     rsxAddressToOffset(g_pic, &g_pic_at);
     gcmResetFlipStatus();
+    *(vu32 *)gcmGetLabelAddress(LABEL_ROW) = 0;
+    g_hz = sysGetTimebaseFrequency();
+    gcmSetVBlankHandler(on_refresh);
+    gcmSetFlipHandler(on_swap);
     g_win_h = 720;
     g_win_w = st.displayMode.aspect == VIDEO_ASPECT_4_3 ? 960 : 1280;
-    host_log("[ps3] screen %ux%u, aspect %s; the game's window is %dx%d\n", (unsigned)g_sw, (unsigned)g_sh,
-             g_win_w == 960 ? "4:3" : "16:9", g_win_w, g_win_h);
+    host_log("[ps3] screen %ux%u, aspect %s, %d buffers; the game's window is %dx%d\n", (unsigned)g_sw, (unsigned)g_sh,
+             g_win_w == 960 ? "4:3" : "16:9", g_screens, g_win_w, g_win_h);
 }
 
 struct _gcmCtxData *ps3_rsx(void) { return g_ctx; }
@@ -136,8 +225,9 @@ void w2c_port_touch_w(struct w2c_port *p, u32 a) { (void)p; (void)a; }
 u64 w2c_port_tb(struct w2c_port *p) { (void)p; return __gettime(); }
 u64 w2c_port_tb_hz(struct w2c_port *p) { (void)p; return sysGetTimebaseFrequency(); }
 
-/* Until the last picture is on the screen, its buffer, the chip's commands and g_pic are in
-   use. Returns the milliseconds that took. */
+/* Until there is room for one more picture. Three buffers: the chip has asked for the last one's swap (LABEL_ROW), so it is
+   through with that picture's pixels, and the swap before it has happened, so the oldest buffer is free. Two: the last picture
+   is on the screen. Returns the milliseconds that took. */
 static int g_chip_dead;   /* the chip stopped answering: nothing may wait for it any more */
 static int g_flips, g_fake_hang = -2;   /* SM64_HOST_FAKE_HANG=n: the screen stops refreshing after n swaps (a test of the above) */
 
@@ -149,13 +239,23 @@ void ps3_chip_dead(void)
 
 int ps3_chip_gone(void) { return g_chip_dead; }
 
+static int row_full(void)
+{
+    if (g_screens < 3) return gcmGetFlipStatus() != 0;
+    return *(vu32 *)gcmGetLabelAddress(LABEL_ROW) != (u32)g_flips;
+}
+
 double ps3_flip_wait(void)
 {
     if (!g_flipping || g_chip_dead) return 0;
+    if (g_screens > 2 && g_fake_hang == -1 && !row_full()) {
+        __sync_synchronize();
+        return 0;
+    }
     double t = now_ms();
     if (g_fake_hang == -2) g_fake_hang = getenv("SM64_HOST_FAKE_HANG") ? atoi(getenv("SM64_HOST_FAKE_HANG")) : -1;
     meter_wait_begin();
-    for (int i = 0; gcmGetFlipStatus() != 0 || (g_fake_hang >= 0 && g_flips > g_fake_hang); ++i) {
+    for (int i = 0; row_full() || (g_fake_hang >= 0 && g_flips > g_fake_hang); ++i) {
         if (i == 5000) host_log("[ps3] screen: no refresh for a second\n");
         if (i == 50000) {   /* ten seconds: a refresh takes 17 ms, so it is not coming */
             ps3_chip_dead();
@@ -165,9 +265,52 @@ double ps3_flip_wait(void)
         sysUsleep(200);
     }
     meter_wait_end();
-    gcmResetFlipStatus();
-    g_flipping = 0;
+    __sync_synchronize();
+    if (g_screens < 3) {
+        gcmResetFlipStatus();
+        g_flipping = 0;
+    }
     return now_ms() - t;
+}
+
+/* How many of the pictures handed over have been on the screen. The system tells of every swap (on_swap); should it ever miss
+   one or tell one twice, the two labels put the count right again. */
+static u32 swaps_done(void)
+{
+    const u32 f = (u32)g_flips, row = *(vu32 *)gcmGetLabelAddress(LABEL_ROW);
+    u32 d = g_swap_n + g_swap_fix;
+    const u32 was = d;
+    if (row == f && !*(vu32 *)gcmGetLabelAddress(LABEL_SWAP)) d = f;
+    if (row && (s32)(d - (row - 1)) < 0) d = row - 1;   /* the chip was past that swap when it wrote the label */
+    if ((s32)(d - f) > 0) d = f;
+    g_swap_fix += d - was;
+    return d;
+}
+
+/* port_host.h, refresh */
+u32 w2c_port_refresh(P *p, u32 out)
+{
+    (void)p;
+    u64 last;
+    if (g_screens < 3 || g_chip_dead || host_turbo() || !mem_ok(out, 32)) return 0;
+    const double r = refresh_ticks(&last);
+    if (r <= 0) return 0;
+    const u32 waiting = (u32)g_flips - swaps_done(), sn = g_swap_n;
+    /* counted in refreshes from the last one: the last swap, then one picture a refresh. One that should be up for more than
+       a millisecond and was not told of came too late for its refresh and goes up at the next. */
+    const double now = (double)(s64)(__gettime() - last) / r;
+    s32 at = sn ? (s32)floor((double)(s64)(g_swap_at[(sn - 1) % TIMES] - last) / r + 0.5) : 0;
+    for (u32 k = 0; k < waiting; ++k) {
+        ++at;
+        if (!k && at < now - (double)g_hz / 1000 / r) at = (s32)ceil(now);
+    }
+    const s64 period = (s64)(r * 1e9 / (double)g_hz + 0.5), last_ns = ns_of(last);
+    st64(out, (u64)last_ns);
+    st64(out + 8, (u64)period);
+    st64(out + 16, (u64)(last_ns + (at + 1) * period));
+    st32(out + 24, waiting);
+    st32(out + 28, 0);
+    return 1;
 }
 
 #ifdef PS3_PROFILE
@@ -179,17 +322,28 @@ static void flip(void)
 #ifdef PS3_PROFILE
     ps3_prof_picture(g_flips);
 #endif
+    ps3_room(256);
+    if (g_screens > 2) {
+        /* the chip waits for the swap before this one, and the game does not. It stands still meanwhile; what it is asked for
+           next is the next step's 3D, which comes later than that swap */
+        rsxSetWaitForIdle(g_ctx);
+        meter_flush(g_ctx);
+        if (g_flips) gcmSetWaitFlip(g_ctx);
+        rsxSetWriteBackendLabel(g_ctx, LABEL_ROW, (u32)g_flips + 1);
+        meter_restart(g_ctx);
+    }
     /* gcmSetFlip takes for granted that everything before it was handed over, and that its
        own commands fit before the buffer's end */
-    ps3_room(256);
     meter_flush(g_ctx);
-    gcmSetFlip(g_ctx, (u8)g_back);
+    const s32 e = gcmSetFlip(g_ctx, (u8)g_back);
+    static int said;
+    if (e && !said++) host_log("[ps3] screen: the swap was refused (%08x)\n", (unsigned)e);
     meter_flush(g_ctx);
-    /* no gcmSetWaitFlip: the chip goes on with the next 3D picture (rsx_gx.c), which touches
+    /* two buffers: no gcmSetWaitFlip, the chip goes on with the next 3D picture (rsx_gx.c), which touches
        neither screen buffer; the next present waits for this swap (flip_wait) */
     g_flipping = 1;
     ++g_flips;
-    g_back ^= 1;
+    g_back = (g_back + 1) % g_screens;
 }
 
 /* One picture row: n pixels from the module's address a (hostmem.h: they lie backwards). */
@@ -207,10 +361,46 @@ void ps3_row_copy(u32 *dst, u32 a, u32 n)
     for (; x < n; ++x) dst[x] = s[-(s32)x];
 }
 
+/* How many refreshes each picture stayed up, from the swaps' own times: at a steady 60 a second it is always one.
+   SM64_HOST_SWAPS=1 lists the others at the end, by picture. */
+static struct { u32 seen, up[5]; } g_hold;
+static struct { u32 picture, refreshes; } g_odd[2048];
+static u32 g_odds;
+
+static void holds_look(void)
+{
+    u64 last;
+    const double r = refresh_ticks(&last);
+    const u32 n = g_swap_n;
+    if (r <= 0) { g_hold.seen = n; return; }
+    if (n - g_hold.seen > TIMES / 2) g_hold.seen = n - TIMES / 2;
+    for (; g_hold.seen != n; ++g_hold.seen) {
+        if (!g_hold.seen) continue;
+        const u32 k = (u32)((double)(g_swap_at[g_hold.seen % TIMES] - g_swap_at[(g_hold.seen - 1) % TIMES]) / r + 0.5);
+        ++g_hold.up[k > 4 ? 4 : k];
+        if (k != 1 && g_odds < 2048) {
+            g_odd[g_odds].picture = g_hold.seen;      /* swap `seen` (from 0) ended the time of picture `seen` (from 1) */
+            g_odd[g_odds++].refreshes = k;
+        }
+    }
+}
+
+static void out_say(double t)
+{
+    host_log("[ps3] screen: %u pictures in %.1f s = %.2f a second; up for one refresh %u, two %u, three %u, more %u; %u waited for the "
+             "display (%.2f ms on average, %.2f the longest)\n",
+             (unsigned)g_out.n, (t - g_out.t0) / 1000.0, g_out.n * 1000.0 / (t - g_out.t0), (unsigned)g_hold.up[1], (unsigned)g_hold.up[2],
+             (unsigned)g_hold.up[3], (unsigned)g_hold.up[4], (unsigned)g_out.waits, g_out.waits ? g_out.waited / g_out.waits : 0.0, g_out.longest);
+    memset(&g_out, 0, sizeof g_out);
+    memset(g_hold.up, 0, sizeof g_hold.up);
+    g_out.t0 = t;
+}
+
 void ps3_out_note(double waited)
 {
     speed_note(waited);
     double t = now_ms();
+    holds_look();
     if (!g_out.t0) g_out.t0 = t;
     ++g_out.n;
     if (waited > 0.3) {
@@ -218,12 +408,7 @@ void ps3_out_note(double waited)
         g_out.waited += waited;
         if (waited > g_out.longest) g_out.longest = waited;
     }
-    if (t - g_out.t0 < 60000.0) return;
-    host_log("[ps3] screen: %u pictures in %.1f s = %.2f a second; %u waited for the display (%.2f ms on average, %.2f the longest)\n",
-             (unsigned)g_out.n, (t - g_out.t0) / 1000.0, g_out.n * 1000.0 / (t - g_out.t0), (unsigned)g_out.waits,
-             g_out.waits ? g_out.waited / g_out.waits : 0.0, g_out.longest);
-    memset(&g_out, 0, sizeof g_out);
-    g_out.t0 = t;
+    if (t - g_out.t0 >= 60000.0) out_say(t);
 }
 
 u32 w2c_port_window_open(P *p, u32 w, u32 h, u32 title)
@@ -799,10 +984,26 @@ void ps3_shutdown(void)
     if (g_pads_on) ioPadEnd();
     if (g_ctx && !g_chip_dead) {   /* a chip that stopped answering is left alone: waiting for it is how this would never end */
         ps3_flip_wait();
+        if (!g_chip_dead && g_screens > 2 && g_flips) {
+            /* the last picture's own swap: waited for like one more picture, which knows when to give up */
+            ps3_room(64);
+            gcmSetWaitFlip(g_ctx);
+            rsxSetWriteBackendLabel(g_ctx, LABEL_ROW, (u32)++g_flips);
+            meter_flush(g_ctx);
+            ps3_flip_wait();
+        }
         if (!g_chip_dead) {
             gcmSetWaitFlip(g_ctx);
             rsxFinish(g_ctx, 1);
         }
+    }
+    if (g_ctx) {
+        gcmSetVBlankHandlerEx(NULL);
+        gcmSetFlipHandlerEx(NULL);
+        if (g_out.n > 60) out_say(now_ms());
+        if (getenv("SM64_HOST_SWAPS"))
+            for (u32 i = 0; i < g_odds; ++i)
+                host_log("[ps3] picture %u stayed up for %u refreshes\n", (unsigned)g_odd[i].picture, (unsigned)g_odd[i].refreshes);
     }
     if (g_callback_on) sysUtilUnregisterCallback(SYSUTIL_EVENT_SLOT0);
 }

@@ -505,6 +505,12 @@ extern "C" long long pace_lock_step(long long step, long long qpf)
     return (long long)k * r.period;
 }
 
+extern "C" int pace_lock_now(long long *period)
+{
+    *period = g_ref.period;
+    return g_ref.vblank ? g_k_now : 0;
+}
+
 extern "C" long long pace_lock_slew(long long next, long long qpf, double work_ms)
 {
     (void)qpf;

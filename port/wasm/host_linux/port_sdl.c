@@ -721,6 +721,7 @@ u32 w2c_port_spu_sub_start(struct w2c_port *p, u32 at, u32 n)
 }
 u32 w2c_port_spu_sub_wait(struct w2c_port *p) { (void)p; return 0; }
 u32 w2c_port_screen_size(struct w2c_port *p) { (void)p; return 0; }
+u32 w2c_port_refresh(struct w2c_port *p, u32 at) { (void)p; (void)at; return 0; }   /* SDL does not say: the steps go by the clock */
 void w2c_port_touch(struct w2c_port *p, u32 a) { (void)p; (void)a; }
 void w2c_port_touch_w(struct w2c_port *p, u32 a) { (void)p; (void)a; }
 u64 w2c_port_tb(struct w2c_port *p) { (void)p; struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (u64)t.tv_sec * 1000000000ull + (u64)t.tv_nsec; }

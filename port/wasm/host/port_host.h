@@ -36,6 +36,17 @@ PORT_HOST_IMPORT(present) int32_t port_host_present(const void *src, int32_t src
                                                     int32_t stride, int32_t dst_x, int32_t dst_y,
                                                     int32_t dst_w, int32_t dst_h);
 
+/* THE DISPLAY'S REFRESHES (2026-12-22), on the clock of clock_time_get(MONOTONIC), in nanoseconds. A host that answers 1 keeps
+   finished pictures in a row and puts one up at every refresh by itself: a picture handed over early costs nothing, and the
+   call waits only while the row is full. last: when the last refresh was; period: how long one is, measured; free: the refresh
+   the next picture handed over would go up at if it were ready now (it can lie in the past: then the first one from now on);
+   waiting: pictures in the row. 0: this host can't say, or not yet (the Linux test host), and nothing is written. */
+typedef struct PortHostRefresh {
+    int64_t last, period, free;
+    int32_t waiting, reserved;
+} PortHostRefresh;
+PORT_HOST_IMPORT(refresh) int32_t port_host_refresh(PortHostRefresh *out);
+
 /* Window events, already in Win32 message terms (msg = WM_*, wparam / lparam as
    Windows would send them; keys as VK_* codes). Returns 1 and fills ev, or 0. */
 typedef struct PortHostEvent {

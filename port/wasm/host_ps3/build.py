@@ -120,6 +120,31 @@ def play60_run():
             "SM64DS_AUDIO_STATS=1", "SM64DS_COMPA_ZONES=1", "SM64DS_SUB_ZONES=1", "SM64DS_INTERP_TRACE=1", "SM64DS_SLOT_TRACE=1"]
 
 
+TOUR = (7, 8, 2, 12, 13, 14, 16, 18, 19, 21, 22, 24, 27, 28, 35)
+
+
+def tour60_run():
+    """Through 15 more courses at 60 (2026-12-22), about 9 seconds in each: does every one keep its pictures, and does nothing
+    stop. Whomp's Fortress, Jolly Roger Bay, the castle, Big Boo's Haunt, Hazy Maze Cave, Lethal Lava Land, Shifting Sand Land,
+    Dire Dire Docks, Snowman's Land, Wet-Dry World, Tall Tall Mountain, Tiny-Huge Island, Tick Tock Clock, Rainbow Ride, Bowser
+    in the Dark World. Counted like play60_run: the first warp leaves the castle grounds at step 640, a course has 270 steps."""
+    presses = ["%d-%d:A" % (f, f + 3) for f in list(range(90, 200, 20)) + list(range(700, 1060, 24))]
+    warps, stick, camera = [], [], []
+    for i, level in enumerate(TOUR):
+        at = 640 + 270 * i
+        warps.append("%d@%d" % (level, at))
+        if at < 1060:
+            continue                  # the sticks would reach the menus, whose steps count from 0 too
+        stick += ["%d-%d:0:32767" % (at + 40, at + 129), "%d-%d:16000:28000" % (at + 130, at + 199), "%d-%d:0:32767" % (at + 200, at + 259)]
+        camera += ["%d-%d:24000:0" % (at + 90, at + 199)]
+        presses += ["%d-%d:A" % (at + n, at + n + 8) for n in (100, 215)]
+    assert len(presses) <= 64         # all hal/input_probe.cpp takes
+    off = ("SM64DS_LIVE_WARP=", "SM64DS_PROBE_INPUT=", "SM64DS_STICK_SCRIPT=", "SM64DS_RSTICK_SCRIPT=", "SM64_HOST_FRAMES=")
+    return [o for o in play60_run() if not o.startswith(off)] + [
+        "SM64DS_LIVE_WARP=" + ",".join(warps), "SM64DS_PROBE_INPUT=" + ",".join(presses), "SM64DS_STICK_SCRIPT=" + ",".join(stick),
+        "SM64DS_RSTICK_SCRIPT=" + ",".join(camera), "SM64_HOST_FRAMES=12600", "SM64_HOST_SWAPS=1"]
+
+
 def play60_with(frames, *more):
     """The same route for another purpose: how many pictures, and what else goes into options.txt."""
     off = ("SM64_HOST_FRAMES=", "SM64DS_SLOT_TRACE=", "SM64DS_INTERP_TRACE=")
@@ -144,6 +169,7 @@ PACKAGES = [
     ("SM64DS-zones60", "SMDS00004", "SM64DS zones run 60", {"ShowFps": False, "FrameRate": 60, "SmoothMotion": 1}, MEASURE60_RUN + ["SM64DS_GX_ZONES=1", "SM64DS_INTERP_TRACE=1"]),
     # the measuring run that plays, at 60, the same steps every time (play60_run)
     ("SM64DS-play60", "SMDS00004", "SM64DS play run 60", {"ShowFps": False, "FrameRate": 60, "SmoothMotion": 1}, play60_run()),
+    ("SM64DS-tour60", "SMDS00004", "SM64DS tour 60", {"ShowFps": False, "FrameRate": 60, "SmoothMotion": 1}, tour60_run()),
     # the same route with what the SPUs and the late copies make compared against the processor's (its timings mean nothing)
     ("SM64DS-checkplay60", "SMDS00004", "SM64DS check play 60", {"ShowFps": False, "FrameRate": 60, "SmoothMotion": 1},
      play60_with(5200, "SM64DS_SPU_VERIFY=1", "SM64DS_SPU_BLIT=2", "SM64DS_SNAP_LATE=2")),

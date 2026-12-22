@@ -23,7 +23,7 @@ void ps3_video_open(void);
 void ps3_dialog(const char *text);       /* shows text until the player closes it */
 void ps3_page(const char *text, double seconds);   /* the same also in a test run; seconds > 0: closes by itself then */
 u32 ps3_sound_dry(void);                 /* blocks of sound that had nothing to play, so far */
-double ps3_flip_wait(void);               /* waits for the last picture to be on the screen; the milliseconds it took */
+double ps3_flip_wait(void);               /* waits until there is room for one more picture; the milliseconds it took */
 void ps3_show_surface(u32 src_at, u32 pitch, u32 sw, u32 sh, s32 dx, s32 dy, s32 dw, s32 dh, int idle);   /* a picture in chip memory to the screen, and flips */
 void ps3_row_copy(u32 *dst, u32 a, u32 n);   /* n pixels from the module's address a (they lie backwards) into dst */
 void ps3_out_note(double waited);          /* the screen statistics: one more picture, this long waited */
@@ -54,5 +54,6 @@ void meter_work(int thread, u64 from, u64 to);   /* METER_RASTER or METER_SOUND 
 void meter_spu(int spu, u64 ticks);      /* that SPU worked so long on the last job */
 struct _gcmCtxData;
 void meter_flush(struct _gcmCtxData *c); /* rsxFlushBuffer, with the chip's time stamps around the batch */
+void meter_restart(struct _gcmCtxData *c);   /* what stands in the batch so far was no work (a wait for a swap): it counts from here */
 
 #endif

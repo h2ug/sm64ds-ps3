@@ -1866,7 +1866,16 @@ MMRESULT WINAPI waveOutSetVolume(HWAVEOUT, DWORD) { return MMSYSERR_NOERROR; }
 HRESULT WINAPI DwmFlush(void) { return E_NOTIMPL; }
 HRESULT WINAPI DwmIsCompositionEnabled(BOOL *on) { if (on) *on = FALSE; return S_OK; }
 HRESULT WINAPI DwmSetWindowAttribute(HWND, DWORD, LPCVOID, DWORD) { return E_NOTIMPL; }
-HRESULT WINAPI DwmGetCompositionTimingInfo(HWND, DWM_TIMING_INFO *) { return E_NOTIMPL; }
+/* when the display refreshes, from a host that knows (port_host.h, refresh); in QueryPerformanceCounter's 100 ns. The pace lock
+   (hal/pace_lock.cpp) is the only one that asks. */
+HRESULT WINAPI DwmGetCompositionTimingInfo(HWND, DWM_TIMING_INFO *ti)
+{
+    PortHostRefresh r;
+    if (!ti || !port_host_refresh(&r) || r.period <= 0) return E_NOTIMPL;
+    ti->qpcRefreshPeriod = (QPC_TIME)((r.period + 50) / 100);
+    ti->qpcVBlank = (QPC_TIME)(r.last / 100);
+    return S_OK;
+}
 /* No write tracking. Fail the query (as Windows does for a range reserved without
    MEM_WRITE_WATCH) rather than answer "nothing written", so a caller falls back to
    looking at the bytes itself. */
@@ -2101,7 +2110,7 @@ static const ProcEntry kProcs[] = {
     PE(waveOutClose), PE(waveOutPrepareHeader), PE(waveOutUnprepareHeader), PE(waveOutWrite),
     PE(waveOutReset), PE(waveOutPause), PE(waveOutRestart), PE(waveOutSetVolume),
     /* psapi, dwmapi */
-    PE(GetProcessMemoryInfo), PE(DwmFlush), PE(DwmIsCompositionEnabled), PE(DwmSetWindowAttribute),
+    PE(GetProcessMemoryInfo), PE(DwmFlush), PE(DwmIsCompositionEnabled), PE(DwmSetWindowAttribute), PE(DwmGetCompositionTimingInfo),
     {0, 0}};
 #undef PE
 

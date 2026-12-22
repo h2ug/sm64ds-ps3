@@ -26,6 +26,11 @@ void pace_lock_note_present(int repeat, int tick);
    the turn overran its deadline. Feeds the summary. */
 void pace_lock_note_turn(double work_ms, double slept_ms, int overran, int tick);
 
+/* How many refreshes the last pace_lock_step made the turn, 0 while the lock is
+   off; *period: one refresh in QPC counts. For the wasm build's row of pictures
+   (tests/walk_window.cpp, row_turn), which places the steps itself. */
+int pace_lock_now(long long *period);
+
 /* The game window, once it exists. The lock follows the compositor's vblank
    only while this window is on the primary display (the compositor's timing
    is the primary display's); with no window known the lock stays off. */
