@@ -16866,7 +16866,9 @@ int main(void)
                 func_0203bc7c();
             }
             if (!b5_transport)
-                for (int b5_i = 0; b5_i < 16; ++b5_i)
+                /* PadData has four. Sixteen ran on into what lies behind, among it data_020a0f00, the console's language: every
+                   picture with letters in it was the English one once a level had started. */
+                for (int b5_i = 0; b5_i < 4; ++b5_i)
                     *(unsigned short *)((char *)data_020a0e5a + b5_i * 4) =
                         *(unsigned short *)((char *)data_020a0e58 + b5_i * 4 + 2);
             /* the menu compose layer's pad step (hal/sub_screen.cpp's banner
