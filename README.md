@@ -70,7 +70,7 @@ The PC version's page: [README-PC.md](README-PC.md).
 
 <h2 id="español" align="center">Español</h2>
 <h3 align="center">Super Mario 64 DS en tu PlayStation 3, con tu propio cartucho.</h3>
-<p align="center">No es un emulador. 60 imágenes por segundo. Hecho para el mando.</p>
+<p align="center">No es un emulador. 60 imágenes por segundo. Hecho para el control.</p>
 
 ## Cómo funciona
 
@@ -92,7 +92,7 @@ compilado aquí para la PS3.
 
 <table>
 <tr><td>⭐</td><td nowrap><b>60 imágenes por segundo</b></td><td>Medido en una PS3 real. En la DS, los niveles iban a 30.</td></tr>
-<tr><td>🎮</td><td nowrap><b>Hecho para el mando</b></td><td>Caminas con la palanca izquierda y mueves la cámara con la derecha. Sin lápiz táctil.</td></tr>
+<tr><td>🎮</td><td nowrap><b>Hecho para el control</b></td><td>Caminas con el stick izquierdo y mueves la cámara con el derecho. Sin lápiz táctil.</td></tr>
 <tr><td>🌍</td><td nowrap><b>Cinco idiomas</b></td><td>Español, inglés, francés, alemán e italiano.</td></tr>
 <tr><td>💾</td><td nowrap><b>Fácil de actualizar</b></td><td>Instala el paquete nuevo encima del anterior. Tu partida se conserva.</td></tr>
 <tr><td>🔒</td><td nowrap><b>Privado</b></td><td>Tu copia se comprueba en la propia consola. No se envía nada a ninguna parte.</td></tr>
@@ -104,8 +104,8 @@ compilado aquí para la PS3.
 
 | PS3 | Juego | | PS3 | Juego |
 |---|---|---|---|---|
-| Palanca izquierda | Caminar, correr | | R2 | Agacharse |
-| Palanca derecha | Cámara | | L2 | Cámara detrás del personaje |
+| Stick izquierdo | Caminar, correr | | R2 | Agacharse |
+| Stick derecho | Cámara | | L2 | Cámara detrás del personaje |
 | ✕ | Saltar, elegir | | L1, R1 | Girar la cámara |
 | ○ | Atacar, volver | | R3 | Cambiar el tipo de cámara |
 | □ | Correr | | △ | Mirar alrededor |
