@@ -44,7 +44,7 @@ on the `PATH`, set `PORT_LLVM_UNDNAME` to it.
 From the repository's folder. The first part is needed once; it unpacks your cartridge into
 folders that git ignores.
 
-    git submodule update --init
+    git submodule update --init --depth 1
     export PATH=$PWD/../tools/venv/bin:$PATH
     ROM=/path/to/your.nds
     python3 decomp/tools/unpack.py "$ROM"

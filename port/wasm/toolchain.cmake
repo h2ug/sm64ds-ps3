@@ -10,7 +10,7 @@
 #   PATH=<venv>/bin:$PATH cmake -S port -B build-wasm -G Ninja \
 #       -DCMAKE_TOOLCHAIN_FILE=port/wasm/toolchain.cmake -DCMAKE_BUILD_TYPE=Release
 #
-# WASI_SDK_PREFIX defaults to ../tools/wasi-sdk beside the repo.
+# WASI_SDK_PREFIX defaults to $PORT_WASI_SDK, then to ../tools/wasi-sdk beside the repo.
 
 set(CMAKE_SYSTEM_NAME WASI)
 set(CMAKE_SYSTEM_VERSION 1)
@@ -18,6 +18,10 @@ set(CMAKE_SYSTEM_PROCESSOR wasm32)
 set(CMAKE_EXECUTABLE_SUFFIX .wasm)
 
 get_filename_component(_pw_dir "${CMAKE_CURRENT_LIST_DIR}" ABSOLUTE)
+# CMake reads this file again for its own small tests, and those do not know -DWASI_SDK_PREFIX. build.sh sets the variable.
+if(NOT WASI_SDK_PREFIX AND NOT "$ENV{PORT_WASI_SDK}" STREQUAL "")
+    set(WASI_SDK_PREFIX "$ENV{PORT_WASI_SDK}")
+endif()
 if(NOT WASI_SDK_PREFIX)
     get_filename_component(WASI_SDK_PREFIX "${_pw_dir}/../../../tools/wasi-sdk" ABSOLUTE)
 endif()
