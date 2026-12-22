@@ -19,6 +19,8 @@
 #   PS3_STICK="SECONDS:FILE ..."   what is on the USB stick (dev_usb000): each FILE from so many seconds after
 #                       the program's first page on; 0: before it starts. For the first start of the package
 #                       for everybody (host_ps3/first.c). No dump from an earlier run is left on the stick.
+#   PS3_FTP="SECONDS:FILE ..."     the same for the console's /dev_hdd0/packages, where each FILE grows by 4 MB a second and
+#                       rests for 2 s after 6 MB, as one does that is sent there over the network; 0: it is there whole
 #   PS3_LIMIT=SECONDS   give up after this long (default 900; the first run after a change to the
 #                       module has 15 MB of code to translate, which takes minutes)
 #
@@ -80,8 +82,8 @@ mkdir -p "$usr/shots"; rm -f "$usr/sm64ds.log"
 { echo "SM64_HOST_TURBO=$turbo"; echo "SM64_HOST_FRAMES=$frames"; echo "SM64_HOST_SCRIPT=$script"
   echo "SM64_HOST_SHOTS=$inside/shots:$every"; for v in "$@"; do echo "$v"; done; } > "$usr/options.txt"
 
-rm -rf "${out:?}/$name"; mkdir -p "$out/$name" "$cfg/dev_usb000"
-rm -f "$cfg/dev_usb000/"*.[nN][dD][sS]
+rm -rf "${out:?}/$name"; mkdir -p "$out/$name" "$cfg/dev_usb000" "$cfg/dev_hdd0/packages"
+rm -f "$cfg/dev_usb000/"*.[nN][dD][sS] "$cfg/dev_hdd0/packages/"*.[nN][dD][sS]
 # RPCS3 keeps the code it has translated in a folder for each build, in pieces named by their content.
 # Most pieces of a new build are the old ones (host_ps3/build.py, gates): let it make the new folder,
 # stop it, and bring them along. The last three builds stay.
@@ -111,12 +113,19 @@ if [ -n "$PS3_PROF" ]; then
     run=("$rp/ps3_prof" "$usr/shots/shot_$(printf %06d "${PS3_PROF#*@}").png" "${PS3_PROF%@*}" "$out/$name.samples" "${run[@]}")
 fi
 stick=
-if [ -n "${PS3_STICK:-}" ]; then
+if [ -n "${PS3_STICK:-}${PS3_FTP:-}" ]; then
     for s in $PS3_STICK; do [ "${s%%:*}" != 0 ] || cp "${s#*:}" "$cfg/dev_usb000/"; done
+    for s in $PS3_FTP; do [ "${s%%:*}" != 0 ] || cp "${s#*:}" "$cfg/dev_hdd0/packages/"; done
     (until grep -q "first start" "$usr/sm64ds.log" 2> /dev/null; do sleep 0.3; done
      for s in $PS3_STICK; do
          [ "${s%%:*}" != 0 ] || continue
          (sleep "${s%%:*}"; cp "${s#*:}" "$cfg/dev_usb000/.coming"; mv "$cfg/dev_usb000/.coming" "$cfg/dev_usb000/$(basename "${s#*:}")") &
+     done
+     for s in $PS3_FTP; do
+         [ "${s%%:*}" != 0 ] || continue
+         (sleep "${s%%:*}"; python3 -c 'import sys, time
+a, b = open(sys.argv[1], "rb"), open(sys.argv[2], "wb", 0)
+while x := a.read(1 << 18): b.write(x); time.sleep(2 if a.tell() == 6 << 20 else 1 / 16)' "${s#*:}" "$cfg/dev_hdd0/packages/$(basename "${s#*:}")") &
      done; wait) & stick=$!
 fi
 code=0
@@ -129,7 +138,7 @@ else
         shift; "$@"; code=$?; kill $eye; exit $code' eye "$out/$name" "${run[@]}" "$usr/EBOOT.BIN" > "$rp/stdout.log" 2>&1 || code=$?
 fi
 [ -z "$stick" ] || kill $stick 2> /dev/null || true
-rm -f "$cfg/dev_usb000/"*.[nN][dD][sS] "$cfg/dev_usb000/.coming"
+rm -f "$cfg/dev_usb000/"*.[nN][dD][sS] "$cfg/dev_usb000/.coming" "$cfg/dev_hdd0/packages/"*.[nN][dD][sS]
 mv "$usr/shots/"* "$out/$name/" 2>/dev/null || true
 "$here/ps3_names.py" "$usr/sm64ds.log" > "$out/$name.log" || true
 cp "$rp/cache/rpcs3/RPCS3.log" "$out/$name.rpcs3.log"

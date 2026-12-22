@@ -74,7 +74,9 @@ stops the build, and so does this machine's user or host name.
 
 ## The first start
 
-`host_ps3/first.c` asks for the language and looks for the `.nds`; `host_common/cart.c` does the work:
+`host_ps3/first.c` asks for the language and looks for the `.nds`: in the game's own folder, in
+`/dev_hdd0/packages` and on USB sticks. One that is still being sent over the network is waited for.
+`host_common/cart.c` does the work:
 
 - The dump stays whole, as `USRDIR/cart.nds`. `host_common/pack.c` reads the game's files out of it.
 - It is right when the SHA-256 of its header and its used part is the known one.

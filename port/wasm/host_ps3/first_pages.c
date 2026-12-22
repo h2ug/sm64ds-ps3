@@ -25,38 +25,45 @@ const char *const first_lang[LANGS] = {"eng", "frn", "gmn", "itl", "spn"};
 /* ------------------------------------------------------------------ what the pages say */
 #define CROSS "\xee\x80\x80"
 #define CIRCLE "\xee\x80\x81"
-enum { T_NAME, T_PICK, T_NEED, T_NEED_WHY, T_NEED_1, T_NEED_2, T_LOOKING, T_QUIT, T_COPY, T_COPY_1, T_COPY_2, T_COPY_3, T_DONE, T_DONE_1, T_PLAY, TEXTS };
+enum { T_NAME, T_PICK, T_NEED, T_NEED_WHY, T_WAY_1, T_WAY_2, T_LOOKING, T_COMING, T_PULLED, T_QUIT, T_COPY, T_COPY_1, T_COPY_2, T_COPY_3, T_DONE, T_DONE_1, T_DONE_2, T_PLAY, TEXTS };
+/* the folder a package sent over the network goes to as well (first.c looks there) */
+#define FOLDER "/dev_hdd0/packages"
 static const char *const g_say[LANGS][TEXTS] = {
     [LANG_ENG] = {"English", CROSS " Select", "Your copy of the game is needed",
                   "This program does not include the game. It reads it from the .nds file of your own Super Mario 64 DS cartridge, European version.",
-                  "Copy the .nds file to a USB stick (FAT32).", "Plug the stick into the PS3. It will be found by itself.", "Looking for the .nds file…",
+                  "With webMAN MOD, copy the .nds file to", "Or copy it to a USB stick (FAT32) and plug it in",
+                  "Looking for the .nds file…", "The .nds file is arriving… %d %%", "Was the USB stick removed?",
                   CIRCLE " Quit", "Preparing the game", "This happens only once.", "Do not remove the USB stick or turn off the console.",
-                  "Do not turn off the console.", "All done!", "You can remove the USB stick now.", CROSS " Play"},
+                  "Do not turn off the console.", "All done!", "You can remove the USB stick now.", "The game has its own copy now. You can delete the other one.", CROSS " Play"},
     [LANG_FRN] = {"Français", CROSS " Choisir", "Il manque ta copie du jeu",
                   "Ce programme ne contient pas le jeu : il le lit dans le fichier .nds de ta propre cartouche de Super Mario 64 DS, version européenne.",
-                  "Copie le fichier .nds sur une clé USB (FAT32).", "Branche la clé sur la PS3. Elle sera détectée toute seule.", "Recherche du fichier .nds…",
+                  "Avec webMAN MOD, copie le fichier .nds dans", "Ou copie-le sur une clé USB (FAT32) et branche-la",
+                  "Recherche du fichier .nds…", "Le fichier .nds arrive… %d %%", "La clé USB a-t-elle été retirée ?",
                   CIRCLE " Quitter", "Préparation du jeu", "Cela n’arrive qu’une fois.", "Ne retire pas la clé USB et n’éteins pas la console.",
-                  "N’éteins pas la console.", "C’est prêt !", "Tu peux retirer la clé USB.", CROSS " Jouer"},
+                  "N’éteins pas la console.", "C’est prêt !", "Tu peux retirer la clé USB.", "Le jeu a maintenant sa propre copie. Tu peux effacer l’autre.", CROSS " Jouer"},
     [LANG_GMN] = {"Deutsch", CROSS " Auswählen", "Deine Kopie des Spiels fehlt",
                   "Dieses Programm enthält das Spiel nicht. Es liest es aus der .nds-Datei deines eigenen Moduls von Super Mario 64 DS, europäische Version.",
-                  "Kopiere die .nds-Datei auf einen USB-Stick (FAT32).", "Stecke den Stick in die PS3. Er wird von selbst gefunden.", "Suche nach der .nds-Datei…",
+                  "Kopiere die .nds-Datei mit webMAN MOD nach", "Oder auf einen USB-Stick (FAT32), und stecke ihn ein",
+                  "Suche nach der .nds-Datei…", "Die .nds-Datei kommt an… %d %%", "Wurde der USB-Stick entfernt?",
                   CIRCLE " Beenden", "Das Spiel wird vorbereitet", "Das geschieht nur einmal.", "Entferne den USB-Stick nicht und schalte die Konsole nicht aus.",
-                  "Schalte die Konsole nicht aus.", "Fertig!", "Du kannst den USB-Stick jetzt entfernen.", CROSS " Spielen"},
+                  "Schalte die Konsole nicht aus.", "Fertig!", "Du kannst den USB-Stick jetzt entfernen.", "Das Spiel hat jetzt seine eigene Kopie. Die andere kannst du löschen.", CROSS " Spielen"},
     [LANG_ITL] = {"Italiano", CROSS " Scegli", "Serve la tua copia del gioco",
                   "Questo programma non contiene il gioco: lo legge dal file .nds della tua cartuccia di Super Mario 64 DS, versione europea.",
-                  "Copia il file .nds su una chiavetta USB (FAT32).", "Collega la chiavetta alla PS3. Verrà trovata da sola.", "Ricerca del file .nds…",
+                  "Con webMAN MOD, copia il file .nds in", "Oppure copialo su una chiavetta USB (FAT32) e collegala",
+                  "Ricerca del file .nds…", "Il file .nds sta arrivando… %d %%", "La chiavetta USB è stata tolta?",
                   CIRCLE " Esci", "Preparazione del gioco", "Succede solo questa volta.", "Non togliere la chiavetta USB e non spegnere la console.",
-                  "Non spegnere la console.", "Tutto pronto!", "Ora puoi togliere la chiavetta USB.", CROSS " Gioca"},
+                  "Non spegnere la console.", "Tutto pronto!", "Ora puoi togliere la chiavetta USB.", "Ora il gioco ha la sua copia. Puoi cancellare l’altra.", CROSS " Gioca"},
     [LANG_SPN] = {"Español", CROSS " Elegir", "Falta tu copia del juego",
                   "Este programa no trae el juego: lo lee del archivo .nds de tu propio cartucho de Super Mario 64 DS, versión europea.",
-                  "Copia el archivo .nds a una memoria USB (FAT32).", "Conecta la memoria a la PS3. Se encontrará sola.", "Buscando el archivo .nds…",
+                  "Con webMAN MOD, copia el archivo .nds a", "O cópialo a una memoria USB (FAT32) y conéctala",
+                  "Buscando el archivo .nds…", "Está llegando el archivo .nds… %d %%", "¿Se quitó la memoria USB?",
                   CIRCLE " Salir", "Preparando el juego", "Solo se hace esta vez.", "No quites la memoria USB ni apagues la consola.",
-                  "No apagues la consola.", "¡Listo!", "Ya puedes quitar la memoria USB.", CROSS " Jugar"},
+                  "No apagues la consola.", "¡Listo!", "Ya puedes quitar la memoria USB.", "El juego ya tiene su propia copia. Puedes borrar la otra.", CROSS " Jugar"},
 };
 
 /* by cart.h's results; %s is the file's name */
 static const char *const g_wrong[LANGS][CART_STOPPED] = {
-    [LANG_ENG] = {[CART_READ] = "%s could not be read. Was the USB stick removed?",
+    [LANG_ENG] = {[CART_READ] = "%s could not be read.",
                   [CART_NOT_NDS] = "%s is not a Nintendo DS cartridge.",
                   [CART_OTHER_GAME] = "%s is another game.",
                   [CART_OTHER_REGION] = "%s is the right game, but from another region. The European version is needed.",
@@ -66,7 +73,7 @@ static const char *const g_wrong[LANGS][CART_STOPPED] = {
                   [CART_WRITE] = "The PS3 could not save the data on its disk.",
                   [CART_PACKAGE] = "The installation is incomplete. Install the package again.",
                   [CART_MEMORY] = "There is not enough memory. Quit and start again."},
-    [LANG_FRN] = {[CART_READ] = "Impossible de lire %s. La clé USB a-t-elle été retirée ?",
+    [LANG_FRN] = {[CART_READ] = "Impossible de lire %s.",
                   [CART_NOT_NDS] = "%s n’est pas une cartouche de Nintendo DS.",
                   [CART_OTHER_GAME] = "%s est un autre jeu.",
                   [CART_OTHER_REGION] = "%s est le bon jeu, mais d’une autre région. Il faut la version européenne.",
@@ -76,7 +83,7 @@ static const char *const g_wrong[LANGS][CART_STOPPED] = {
                   [CART_WRITE] = "La PS3 n’a pas pu enregistrer les données sur son disque.",
                   [CART_PACKAGE] = "L’installation est incomplète. Installe à nouveau le paquet.",
                   [CART_MEMORY] = "Il n’y a pas assez de mémoire. Quitte et relance le jeu."},
-    [LANG_GMN] = {[CART_READ] = "%s konnte nicht gelesen werden. Wurde der USB-Stick entfernt?",
+    [LANG_GMN] = {[CART_READ] = "%s konnte nicht gelesen werden.",
                   [CART_NOT_NDS] = "%s ist kein Nintendo-DS-Modul.",
                   [CART_OTHER_GAME] = "%s ist ein anderes Spiel.",
                   [CART_OTHER_REGION] = "%s ist das richtige Spiel, aber aus einer anderen Region. Nötig ist die europäische Version.",
@@ -86,7 +93,7 @@ static const char *const g_wrong[LANGS][CART_STOPPED] = {
                   [CART_WRITE] = "Die PS3 konnte die Daten nicht auf ihrer Festplatte speichern.",
                   [CART_PACKAGE] = "Die Installation ist unvollständig. Installiere das Paket noch einmal.",
                   [CART_MEMORY] = "Der Speicher reicht nicht aus. Beende das Spiel und starte es neu."},
-    [LANG_ITL] = {[CART_READ] = "Impossibile leggere %s. La chiavetta USB è stata tolta?",
+    [LANG_ITL] = {[CART_READ] = "Impossibile leggere %s.",
                   [CART_NOT_NDS] = "%s non è una cartuccia per Nintendo DS.",
                   [CART_OTHER_GAME] = "%s è un altro gioco.",
                   [CART_OTHER_REGION] = "%s è il gioco giusto, ma di un’altra regione. Serve la versione europea.",
@@ -96,7 +103,7 @@ static const char *const g_wrong[LANGS][CART_STOPPED] = {
                   [CART_WRITE] = "La PS3 non è riuscita a salvare i dati sul disco.",
                   [CART_PACKAGE] = "L’installazione è incompleta. Installa di nuovo il pacchetto.",
                   [CART_MEMORY] = "La memoria non basta. Esci e riavvia il gioco."},
-    [LANG_SPN] = {[CART_READ] = "No se pudo leer %s. ¿Se quitó la memoria USB?",
+    [LANG_SPN] = {[CART_READ] = "No se pudo leer %s.",
                   [CART_NOT_NDS] = "%s no es un cartucho de Nintendo DS.",
                   [CART_OTHER_GAME] = "%s es otro juego.",
                   [CART_OTHER_REGION] = "%s es el juego correcto, pero de otra región. Hace falta la versión europea.",
@@ -256,6 +263,12 @@ static void background(void)
     g_px = px;
 }
 
+static void fresh(void)
+{
+    memcpy(g_px, g_back, PAGE_W * PAGE_H * 4);
+    page_right = page_bottom = 0;
+}
+
 uint32_t *pages_open(void)
 {
     int w, h, n;
@@ -279,6 +292,7 @@ uint32_t *pages_open(void)
                 }
     }
     background();
+    fresh();
     return g_px;
 }
 
@@ -293,12 +307,6 @@ void pages_close(void)
 }
 
 /* ------------------------------------------------------------------ the pages */
-static void fresh(void)
-{
-    memcpy(g_px, g_back, PAGE_W * PAGE_H * 4);
-    page_right = page_bottom = 0;
-}
-
 static void hint(int right, const char *s)       /* at the bottom, to the right or in the middle */
 {
     const int w = (int)text_wide(s, s + strlen(s), 30) + 1;
@@ -317,9 +325,10 @@ void page_language(int marked)
     hint(0, g_say[marked][T_PICK]);
 }
 
-void page_need(int lang, int reason, const char *file)
+void page_need(int lang, int reason, const char *file, int stick, int percent)
 {
-    char what[700], name[120];
+    static const char *const way[2] = {"FTP", "USB"};
+    char what[700], name[120], line[160];
     const char *const *t = g_say[lang];
     int y = 74;
     fresh();
@@ -328,10 +337,10 @@ void page_need(int lang, int reason, const char *file)
     y += text(90, y, 780, 28, WHITE, 0, 1, t[T_NEED_WHY]) + 18;
     if (y < 290) y = 290;
     for (int i = 0; i < 2; ++i) {
-        const char no[2] = {(char)('1' + i), 0};
-        box(90, y, 50, 50, 25, 0, GOLD, 1);
-        text(90, y + 5, 50, 30, INK, 1, 1, no);
-        y += text(160, y + 4, PAGE_W - 160 - 90, 30, WHITE, 0, 1, t[T_NEED_1 + i]);
+        box(90, y, 92, 50, 25, 0, GOLD, 1);
+        text(90, y + 6, 92, 28, INK, 1, 1, way[i]);
+        y += text(204, y + 4, PAGE_W - 204 - 80, 30, WHITE, 0, 1, t[T_WAY_1 + i]);
+        if (!i) y += text(204, y + 4, PAGE_W - 204 - 80, 30, GOLD, 0, 1, FOLDER);
         y += 24;
     }
     if (reason > CART_OK && reason < CART_STOPPED && g_wrong[lang][reason]) {
@@ -346,29 +355,31 @@ void page_need(int lang, int reason, const char *file)
         } else {
             snprintf(name, sizeof name, "«%.110s»", p);
         }
-        snprintf(what, sizeof what, g_wrong[lang][reason], name);
+        const int k = snprintf(what, sizeof what, g_wrong[lang][reason], name);
+        if (reason == CART_READ && stick) snprintf(what + k, sizeof what - (size_t)k, " %s", t[T_PULLED]);
         const int h = text(0, 0, PAGE_W - 180 - 60, 28, 0, 0, 0, what);
         y = 604 - (h + 32);
         box(90, y, PAGE_W - 180, h + 32, 20, 0, 0x7a1626, .92f);
         box(90, y, PAGE_W - 180, h + 32, 20, 2.5f, 0xff9a7a, 1);
         text(120, y + 14, PAGE_W - 180 - 60, 28, WHITE, 0, 1, what);
     }
-    text(90, 630, 800, 28, SOFT, 0, 1, t[T_LOOKING]);
+    snprintf(line, sizeof line, t[percent < 0 ? T_LOOKING : T_COMING], percent);
+    text(90, 630, 800, 28, SOFT, 0, 1, line);
     hint(1, t[T_QUIT]);
 }
 
 enum { BAR_X = 240, BAR_Y = 520, BAR_W = PAGE_W - 480, BAR_H = 40 };
 static int g_bar;
 
-void page_copy(int lang, int update)
+void page_copy(int lang, int how)
 {
     const char *const *t = g_say[lang];
     fresh();
     icon(PAGE_W / 2 - 200, 56, 400);
     text(60, 312, PAGE_W - 120, 50, GOLD, 1, 1, t[T_COPY]);
     int y = 392;
-    if (!update) y += text(80, y, PAGE_W - 160, 30, WHITE, 1, 1, t[T_COPY_1]) + 6;
-    text(80, y, PAGE_W - 160, 30, WHITE, 1, 1, t[update ? T_COPY_3 : T_COPY_2]);
+    if (how != COPY_AGAIN) y += text(80, y, PAGE_W - 160, 30, WHITE, 1, 1, t[T_COPY_1]) + 6;
+    text(80, y, PAGE_W - 160, 30, WHITE, 1, 1, t[how == COPY_STICK ? T_COPY_2 : T_COPY_3]);
     g_bar = -1;
     page_copy_bar(0, 1);
 }
@@ -388,12 +399,12 @@ int page_copy_bar(uint32_t done, uint32_t total)
     return 1;
 }
 
-void page_done(int lang)
+void page_done(int lang, int stick)
 {
     const char *const *t = g_say[lang];
     fresh();
     icon(PAGE_W / 2 - 240, 70, 480);
     text(60, 370, PAGE_W - 120, 64, GOLD, 1, 1, t[T_DONE]);
-    text(80, 474, PAGE_W - 160, 32, WHITE, 1, 1, t[T_DONE_1]);
+    text(80, 474, PAGE_W - 160, 32, WHITE, 1, 1, t[stick ? T_DONE_1 : T_DONE_2]);
     hint(0, t[T_PLAY]);
 }

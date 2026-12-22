@@ -20,14 +20,14 @@ int main(int argc, char **argv) {
     if (!p) return 1;
     const char *longest = "Super Mario 64 DS (Europe) (En,Fr,De,Es,It) mi copia de seguridad del cartucho 2.nds";
     for (int l = atoi(argv[1]); l <= atoi(argv[1]); ++l)
-        for (int k = 0; k < 6 + CART_STOPPED; ++k) {
+        for (int k = 0; k < 8 + CART_STOPPED; ++k) {
             if (k == 0) page_language(l);
-            else if (k == 1) page_need(l, 0, NULL);
-            else if (k == 2) { page_copy(l, 0); page_copy_bar(37, 100); }
-            else if (k == 3) { page_copy(l, 1); page_copy_bar(100, 100); }
-            else if (k == 4) page_done(l);
-            else if (k == 5) page_need(l, CART_CHANGED, longest);
-            else page_need(l, k - 6, k & 1 ? longest : "SM64DS.nds");
+            else if (k == 1) page_need(l, 0, NULL, 0, -1);
+            else if (k == 2) page_need(l, 0, NULL, 0, 45);
+            else if (k <= 5) { page_copy(l, k == 3 ? COPY_DISK : k == 4 ? COPY_STICK : COPY_AGAIN); page_copy_bar(37, 100); }
+            else if (k <= 7) page_done(l, k == 7);
+            else if (k == 8) page_need(l, CART_CHANGED, longest, 0, 100);
+            else page_need(l, k - 8, k & 1 ? longest : "SM64DS.nds", 1, -1);
             fprintf(stderr, "%d %d %d %d\n", l, k, page_right, page_bottom);
             fwrite(p, 4, PAGE_W * PAGE_H, stdout);
         }
@@ -74,15 +74,15 @@ def main():
                     print("language %d, page %d: letters as far as %d, %d" % (lang, k, right, low))
         os.unlink("%s.%d" % (exe, i))
     for lang in range(5):
-        for s, ks in (("pages", (0, 1, 2, 3, 4, 5)), ("wrong", (7, 8, 9, 10, 11, 12)), ("wrong2", (13, 14, 15, 16))):
+        for s in range(0, 1 + max(k for _, k in pages), 6):
             sheet = Image.new("RGB", (1280, 1080))
-            for i, k in enumerate(ks):
-                sheet.paste(pages[lang, k].resize((640, 360), Image.LANCZOS), (i % 2 * 640, i // 2 * 360))
-            sheet.save(os.path.join(out, "%s-%d.png" % (s, lang)))
+            for i in range(6):
+                if (lang, s + i) in pages:
+                    sheet.paste(pages[lang, s + i].resize((640, 360), Image.LANCZOS), (i % 2 * 640, i // 2 * 360))
+            sheet.save(os.path.join(out, "pages-%d-%d.png" % (lang, s // 6)))
     for lang, name in ((0, "en"), (4, "es")):
-        strip([pages[lang, k] for k in (0, 2, 4)]).save(os.path.join(out, "first-start-%s.png" % name), optimize=True)
-    pages[4, 1].save(os.path.join(out, "need-spn.png"))
-    pages[4, 0].save(os.path.join(out, "language-spn.png"))
+        strip([pages[lang, k] for k in (0, 3, 6)]).save(os.path.join(out, "first-start-%s.png" % name), optimize=True)
+        pages[lang, 1].save(os.path.join(out, "need-%s.png" % name))
     print("%d pages; %s" % (len(pages), "%d BAD" % bad if bad else "all letters stay clear of the edges"))
     return bad != 0
 

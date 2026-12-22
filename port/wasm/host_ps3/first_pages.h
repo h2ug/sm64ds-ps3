@@ -15,12 +15,13 @@ uint32_t *pages_open(void);
 void pages_close(void);
 
 void page_language(int marked);
-/* What is needed, and what was wrong with the last dump that was found: one of cart.h's results and its file's name (reason 0:
-   none was found yet) */
-void page_need(int lang, int reason, const char *file);
-void page_copy(int lang, int update);            /* update: only the tables are made again, no stick has to stay in */
+/* What is needed, and what was wrong with the last dump that was found: one of cart.h's results, its file's name, and whether
+   it is on a stick (reason 0: none was found yet). percent: how much is there of a file that is being copied to the console right now; -1: none. */
+void page_need(int lang, int reason, const char *file, int stick, int percent);
+enum { COPY_STICK, COPY_DISK, COPY_AGAIN };      /* from a stick, which has to stay in; from the console's disk; only the tables are made again */
+void page_copy(int lang, int how);
 int page_copy_bar(uint32_t done, uint32_t total);   /* on that page; 0: it looks as before */
-void page_done(int lang);
+void page_done(int lang, int stick);
 /* how far to the right and down the last page's letters went, for the check */
 extern int page_right, page_bottom;
 

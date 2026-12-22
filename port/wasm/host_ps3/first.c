@@ -124,17 +124,25 @@ static int ask_language(void)
 }
 
 /* ------------------------------------------------------------------ the dump */
-static struct {
+enum { DUMPS = 24 };
+typedef struct {
     char path[1024];
     uint64_t size;
-    int why;
-} g_no[24];                                       /* dumps that will not do: not tried again while they stay as they are */
-static int g_nos;
+    int64_t time;                                 /* of its last change */
+    int why;                                      /* g_no: what is wrong with it */
+    uint64_t since;                               /* g_seen: when a look first found it as it is now, */
+    int again, grew;                              /* whether another one did after that, and whether it got longer before */
+} Dump;
+static Dump g_no[DUMPS], g_seen[DUMPS];           /* dumps that will not do: not tried again while they stay as they are; and how the last look found each */
+static int g_nos, g_seens;
 
 static struct {
     char path[1024];                              /* the one that will do; "" = none */
     int why;                                      /* else: what is wrong with the one that comes nearest */
     char file[256];
+    int stick;                                    /* and whether it is on a stick */
+    int coming;                                   /* there is one that may still be on its way here */
+    int percent;                                  /* how much of it is there; -1: not known */
 } g_found;
 
 static const char *base(const char *path)
@@ -142,6 +150,8 @@ static const char *base(const char *path)
     const char *s = strrchr(path, '/');
     return s ? s + 1 : path;
 }
+
+static int on_disk(const char *path) { return !strncmp(path, "/dev_hdd0/", 10); }
 
 /* the reason that says most to the player */
 static int weight(int why)
@@ -155,24 +165,66 @@ static void no_good(const char *path, int why)
 {
     if (weight(why) <= weight(g_found.why)) return;
     g_found.why = why;
+    g_found.stick = !on_disk(path);
     snprintf(g_found.file, sizeof g_found.file, "%s", base(path));
 }
 
 static void refuse(const char *path, int why)
 {
     struct stat st;
-    if (g_nos == 24) g_nos = 0;
-    snprintf(g_no[g_nos].path, sizeof g_no[0].path, "%s", path);
-    g_no[g_nos].size = stat(path, &st) ? 0 : (uint64_t)st.st_size;
-    g_no[g_nos++].why = why;
+    if (stat(path, &st)) return;
+    if (g_nos == DUMPS) g_nos = 0;
+    Dump *d = &g_no[g_nos++];
+    snprintf(d->path, sizeof d->path, "%s", path);
+    d->size = (uint64_t)st.st_size;
+    d->time = (int64_t)st.st_mtime;
+    d->why = why;
 }
 
+static int same(const Dump *d, const char *path, const struct stat *st)
+{
+    return d->size == (uint64_t)st->st_size && d->time == (int64_t)st->st_mtime && !strcmp(d->path, path);
+}
+
+/* how the last looks found this one, or NULL: more than DUMPS are not kept in mind */
+static const Dump *seen(const char *path, const struct stat *st)
+{
+    int i = 0;
+    while (i < g_seens && strcmp(g_seen[i].path, path)) ++i;
+    if (i == DUMPS) return NULL;
+    Dump *d = &g_seen[i];
+    if (i == g_seens) {
+        ++g_seens;
+        snprintf(d->path, sizeof d->path, "%s", path);
+    } else if (same(d, path, st)) {
+        d->again = 1;
+        return d;
+    } else {
+        d->grew = (uint64_t)st->st_size > d->size;
+    }
+    d->again = 0;
+    d->since = host_clock_ns(0);
+    d->size = (uint64_t)st->st_size;
+    d->time = (int64_t)st->st_mtime;
+    return d;
+}
+
+/* Somebody may be copying the file to the console right now, over the network. So nothing is done with one before two looks in a
+   row found it the same, and nothing bad is said of one on the console's disk before it has stayed the same for 4 s. */
 static int look_at(const char *path)
 {
     CartInfo info;
+    struct stat st;
+    if (stat(path, &st)) return 0;
+    const Dump *d = seen(path, &st);
     int r = cart_look(path, &info);
+    if (d && (r != CART_OK && on_disk(path) ? host_clock_ns(0) - d->since < 4000000000ull : !d->again)) {
+        g_found.coming = 1;
+        if (d->grew && (r == CART_OK || r == CART_SHORT)) g_found.percent = r == CART_OK ? 100 : (int)(info.size * 100 / info.used);
+        return 0;
+    }
     for (int i = 0; r == CART_OK && i < g_nos; ++i)
-        if (!strcmp(g_no[i].path, path) && g_no[i].size == info.size) r = g_no[i].why;
+        if (same(&g_no[i], path, &st)) r = g_no[i].why;
     if (r != CART_OK) {
         no_good(path, r);
         return 0;
@@ -204,7 +256,8 @@ static int look(const char *root)
     static const char *const other[] = {"/dev_sd", "/dev_cf", "/dev_ms"};
     char dev[32];
     memset(&g_found, 0, sizeof g_found);
-    if (look_in(root, 0)) return 1;
+    g_found.percent = -1;
+    if (look_in(root, 0) || look_in("/dev_hdd0/packages", 0)) return 1;     /* there, where a package goes that is sent over the network */
     for (int i = 0; i < 8; ++i) {
         snprintf(dev, sizeof dev, "/dev_usb%03d", i);
         if (look_in(dev, 1)) return 1;
@@ -223,26 +276,27 @@ static int on_work(CartWork *w)
 /* the folder gets what is missing in it; 0: the player leaves */
 static int get_ready(const char *root, int lang)
 {
-    int was = -1, wait = 0;
+    int looks = 0, wait = 0, up = 0, was = -1, stick = 0, percent = -1;      /* up: the page that says what is needed is on the screen; it says the rest */
     char file[256] = "";
+    turn(1);
     for (;;) {
         if (wait-- <= 0) {
-            const int found = look(root);
-            if (found) {
-                const int here = !strncmp(g_found.path, root, strlen(root)) && g_found.path[strlen(root)] == '/';
+            if (look(root)) {
+                const int here = !strncmp(g_found.path, root, strlen(root)) && g_found.path[strlen(root)] == '/', disk = on_disk(g_found.path);
                 CartWork work = {.step = on_work};
                 char from[1024];
                 snprintf(from, sizeof from, "%s", g_found.path);
                 host_log("[ps3] first start: %s\n", from);
-                page_copy(lang, here);
+                page_copy(lang, !disk ? COPY_STICK : here && !strcmp(base(from), CART_NAME) ? COPY_AGAIN : COPY_DISK);
                 turn(1);
+                up = 0;
                 const uint64_t t = host_clock_ns(0);
                 const int r = cart_install(from, root, &work);
                 host_log("[ps3] first start: %s, %.1f s\n", cart_said(r), (double)(host_clock_ns(0) - t) / 1e9);
                 if (r == CART_STOPPED || ps3_closing()) return 0;
                 if (r == CART_OK && here) return 1;
                 if (r == CART_OK) {
-                    page_done(lang);
+                    page_done(lang, !disk);
                     for (int changed = 1;; changed = 0) {
                         if (turn(changed) & (CROSS | START)) return 1;
                         if (ps3_closing()) return 0;
@@ -252,19 +306,26 @@ static int get_ready(const char *root, int lang)
                 if (r != CART_READ) refuse(from, r);
                 no_good(from, r);
             }
-            /* what went wrong with a stick that is out now stays on the page */
-            const int gone = !g_found.why && was == CART_READ;
-            if (!gone && (g_found.why != was || strcmp(file, g_found.file))) {
-                was = g_found.why;
-                snprintf(file, sizeof file, "%s", g_found.file);
-                if (was) host_log("[ps3] first start: %s: %s\n", file, cart_said(was));
-                page_need(lang, was, file);
-                turn(1);
-            } else if (found) {
-                page_need(lang, was, file);          /* the copying's page was up */
-                turn(1);
+            if (!looks++ && g_found.coming) {
+                wait = 15;                           /* a dump that is there already gets no page that asks for it */
+            } else {
+                /* what went wrong with a stick that is out now stays on the page */
+                const int gone = !g_found.why && was == CART_READ, news = !gone && (g_found.why != was || strcmp(file, g_found.file));
+                if (news) {
+                    was = g_found.why;
+                    stick = g_found.stick;
+                    snprintf(file, sizeof file, "%s", g_found.file);
+                    if (was) host_log("[ps3] first start: %s: %s\n", file, cart_said(was));
+                }
+                if (percent < 0 && g_found.percent >= 0) host_log("[ps3] first start: a dump is being copied to the console\n");
+                if (news || !up || percent != g_found.percent) {
+                    percent = g_found.percent;
+                    page_need(lang, was, file, stick, percent);
+                    turn(1);
+                    up = 1;
+                }
+                wait = g_found.coming ? 30 : 60;
             }
-            wait = 60;
         }
         if (turn(0) & CIRCLE) return 0;
         if (ps3_closing()) return 0;

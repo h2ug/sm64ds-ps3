@@ -11,9 +11,10 @@ reads the game from it:
 
 <p align="center"><img src="port/docs/ps3/first-start-en.png" alt="Pick a language, wait a few seconds, play" width="100%"></p>
 
-1. **Install** the `.pkg` from [Releases](../../releases) on a PS3 with custom firmware or HEN.
-2. **Copy your `.nds`** to a USB stick (FAT32), outside any folder, and plug it in.
-3. **Start the game** and pick a language. It finds the file, checks it, copies it, and you play.
+1. **Copy two files to your PS3:** the `.pkg` from [Releases](../../releases) and your `.nds`. With
+   webMAN MOD (FTP), both go to `/dev_hdd0/packages/`. A USB stick (FAT32) works too.
+2. **Install** the `.pkg` from the Package Manager. The PS3 needs custom firmware or HEN.
+3. **Start the game** and pick a language. It finds your `.nds`, checks it, copies it, and you play.
    That takes seconds and happens only once.
 
 What runs is the game's own code: [decompiled](https://github.com/tangosdev/sm64ds-decomp) by its
@@ -50,7 +51,7 @@ Every button can be changed in the options.
 <summary><b>Good to know</b></summary>
 
 - Only the **European** version works (`.nds`, 16 MB, SHA-1 `1367529f2cb23e76ef295cb1727333ae8f0a6cd7`).
-- No USB stick? Copy the `.nds` by FTP to `/dev_hdd0/game/SMDS64000/USRDIR/`.
+- The game keeps a copy of its own of your `.nds`. Afterwards you can delete the one in `packages`.
 - Tried on one real console (HEN, firmware 4.91) and in RPCS3. Every level and minigame starts and
   runs in the test build for a PC, but only a part of the game has been played on a console so far.
 - It stops for a moment when you catch a star, because it saves, and when some conversations open.
@@ -79,9 +80,10 @@ el juego de ahí:
 
 <p align="center"><img src="port/docs/ps3/first-start-es.png" alt="Elige un idioma, espera unos segundos y juega" width="100%"></p>
 
-1. **Instala** el `.pkg` de [Releases](../../releases) en una PS3 con custom firmware o HEN.
-2. **Copia tu `.nds`** a una memoria USB (FAT32), sin meterlo en ninguna carpeta, y conéctala.
-3. **Abre el juego** y elige un idioma. Encuentra el archivo, lo comprueba, lo copia y a jugar. Tarda
+1. **Copia dos archivos a tu PS3:** el `.pkg` de [Releases](../../releases) y tu `.nds`. Con webMAN MOD
+   (FTP), los dos van a la carpeta `/dev_hdd0/packages/`. También sirve una memoria USB (FAT32).
+2. **Instala** el `.pkg` desde «Administrar archivos PKG». La PS3 necesita custom firmware o HEN.
+3. **Abre el juego** y elige un idioma. Encuentra tu `.nds`, lo comprueba, lo copia y a jugar. Tarda
    segundos y solo pasa una vez.
 
 Lo que se ejecuta es el propio código del juego: [descompilado](https://github.com/tangosdev/sm64ds-decomp)
@@ -118,7 +120,7 @@ Todos los botones se pueden cambiar en las opciones.
 <summary><b>Conviene saber</b></summary>
 
 - Solo funciona la versión **europea** (`.nds`, 16 MB, SHA-1 `1367529f2cb23e76ef295cb1727333ae8f0a6cd7`).
-- ¿Sin memoria USB? Copia el `.nds` por FTP a `/dev_hdd0/game/SMDS64000/USRDIR/`.
+- El juego guarda su propia copia de tu `.nds`. Después puedes borrar la que está en `packages`.
 - Probado en una consola real (HEN, firmware 4.91) y en RPCS3. Todos los niveles y minijuegos arrancan
   y funcionan en la versión de prueba para PC, pero en una consola solo se ha jugado una parte.
 - Se detiene un instante al atrapar una estrella, porque guarda la partida, y al abrirse algunos diálogos.
