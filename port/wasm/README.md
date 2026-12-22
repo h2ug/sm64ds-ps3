@@ -59,7 +59,7 @@ Then the module and the package:
     PORT_WASM_PS3=1 PORT_WASM_PUBLIC=1 port/wasm/build.sh walk_window
     python3 port/wasm/host_ps3/build.py --public "$ROM" --pkg
 
-The result is `build-wasm/ps3-public/packages/SM64DS-PS3-publico.pkg`. On 20 threads the two take
+The result is `build-wasm/ps3-public/packages/SM64DS-PS3-1.0.pkg`. On 20 threads the two take
 about five minutes.
 
 `--public` makes a program without the cartridge's data and then checks it

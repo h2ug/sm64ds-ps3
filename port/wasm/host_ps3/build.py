@@ -473,7 +473,7 @@ def package(out, elf, name, title_id, title, settings, options):
 
 # ---- the package for everybody (--public)
 # its own title ID: beside the private one on a console, never over it (nor over its save)
-PUBLIC_NAME, PUBLIC_TITLE, PUBLIC_ID = "SM64DS-PS3-publico", "SM64DS PS3", "SMDS64000"
+PUBLIC_NAME, PUBLIC_TITLE, PUBLIC_ID = "SM64DS-PS3-1.0", "SM64DS PS3", "SMDS64000"
 RECIPE = "romdata.recipe.tsv"       # from build/assets
 
 
@@ -511,7 +511,7 @@ def public_check(rom, wasm, elf, game):
 
 
 def public_package(out, elf):
-    """OUT/packages/SM64DS-PS3-publico.pkg"""
+    """OUT/packages/PUBLIC_NAME.pkg"""
     tmp = os.path.join(out, "pkg")
     shutil.rmtree(tmp, ignore_errors=True)
     shutil.copytree(os.path.join(out, "game"), tmp, ignore=lambda d, names: [n for n in names if n == "EBOOT.BIN"])
@@ -566,8 +566,9 @@ def main():
     rt_flags = ["-O2", "-g", "-w", "-DWASM_RT_TRAP_HANDLER=host_trap"] + host_order + common
     host_flags = ["-O2", "-g", "-Wall", "-Wno-unused-parameter", "-Wno-deprecated"] + host_order + common
     if a.public:
-        # an assert names its source file: from the project's folder on, not where that is on this machine
-        near = ["-fmacro-prefix-map=%s/=" % os.path.dirname(os.path.realpath(gen.REPO))]
+        # an assert names its source file: not with this machine's folders, so that every clone makes the same program. The last map that fits counts.
+        near = ["-fmacro-prefix-map=%s/=" % d for d in dict.fromkeys(
+            f(p) for p in (os.path.join(gen.TOOLS, ".."), gen.REPO) for f in (os.path.abspath, os.path.realpath))]
         gen_flags, rt_flags, host_flags = gen_flags + near, rt_flags + near, host_flags + near + [
             "-DPS3_PUBLIC=1", "-UPS3_HOME", '-DPS3_HOME="/dev_hdd0/game/%s/USRDIR"' % PUBLIC_ID]
     host_h = ([os.path.join(COMMON, f) for f in ("host.h", "hostmem.h", "pack.h", "cart.h", "testaid.h")] +
