@@ -500,7 +500,7 @@ def package(out, elf, name, title_id, title, settings, options):
 
 # ---- the package for everybody (--public)
 # its own title ID: beside the private one on a console, never over it (nor over its save)
-PUBLIC_NAME, PUBLIC_TITLE, PUBLIC_ID = "SM64DS-PS3-1.0", "SM64DS PS3", "SMDS64000"
+PUBLIC_NAME, PUBLIC_TITLE, PUBLIC_ID = "SM64DS-PS3-1.1", "SM64DS PS3", "SMDS64000"
 RECIPE = "romdata.recipe.tsv"       # from build/assets
 
 

@@ -25,6 +25,7 @@ the PS3.
 
 <table>
 <tr><td>⭐</td><td nowrap><b>60 pictures a second</b></td><td>Measured on a real PS3. The DS played its levels at 30.</td></tr>
+<tr><td>🖼️</td><td nowrap><b>HD picture</b></td><td>The 3D has 16 times the pixels of the DS, or more on a wide screen. <i>New in 1.1</i></td></tr>
 <tr><td>🎮</td><td nowrap><b>Made for the controller</b></td><td>Walk with the left stick, move the camera with the right one. No stylus needed.</td></tr>
 <tr><td>🌍</td><td nowrap><b>Five languages</b></td><td>English, French, German, Italian and Spanish.</td></tr>
 <tr><td>💾</td><td nowrap><b>Easy to update</b></td><td>Install the new package over the old one. Your save stays.</td></tr>
@@ -55,6 +56,9 @@ Every button can be changed in the options.
 - Tried on one real console (HEN, firmware 4.91) and in RPCS3. Every level and minigame starts and
   runs in the test build for a PC, but only a part of the game has been played on a console so far.
 - It stops for a moment when you catch a star, because it saves, and when some conversations open.
+- To see it in HD, use an HDMI or component cable and set the PS3's video output to 720p or more. The
+  menus and numbers on top keep the DS's own pixels.
+- **Draw distance** in the options shows things from further away. 1.5x still runs close to 60; 4x does not.
 - There is no VS mode: it needs a second console.
 </details>
 
@@ -94,6 +98,7 @@ compilado aquí para la PS3.
 
 <table>
 <tr><td>⭐</td><td nowrap><b>60 imágenes por segundo</b></td><td>Medido en una PS3 real. En la DS, los niveles iban a 30.</td></tr>
+<tr><td>🖼️</td><td nowrap><b>Imagen en HD</b></td><td>El 3D tiene 16 veces los píxeles de la DS, o más en pantalla ancha. <i>Nuevo en la 1.1</i></td></tr>
 <tr><td>🎮</td><td nowrap><b>Hecho para el control</b></td><td>Caminas con el stick izquierdo y mueves la cámara con el derecho. Sin lápiz táctil.</td></tr>
 <tr><td>🌍</td><td nowrap><b>Cinco idiomas</b></td><td>Español, inglés, francés, alemán e italiano.</td></tr>
 <tr><td>💾</td><td nowrap><b>Fácil de actualizar</b></td><td>Instala el paquete nuevo encima del anterior. Tu partida se conserva.</td></tr>
@@ -124,6 +129,10 @@ Todos los botones se pueden cambiar en las opciones.
 - Probado en una consola real (HEN, firmware 4.91) y en RPCS3. Todos los niveles y minijuegos arrancan
   y funcionan en la versión de prueba para PC, pero en una consola solo se ha jugado una parte.
 - Se detiene un instante al atrapar una estrella, porque guarda la partida, y al abrirse algunos diálogos.
+- Para verlo en HD, usa un cable HDMI o de componentes y pon la salida de video de la PS3 en 720p o más.
+  Los menús y los números de encima conservan los píxeles de la DS.
+- La **Distancia visual** (en las opciones) muestra las cosas desde más lejos. A 1.5x sigue cerca de
+  60; a 4x, no.
 - No hay modo VS: necesita una segunda consola.
 </details>
 
