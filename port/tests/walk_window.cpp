@@ -2344,6 +2344,20 @@ static double host_waited_ms(void) { return port_wasm_present_waited_ms(); }
 static double host_waited_ms(void) { return 0.0; }
 #endif
 static int g_coop_player;           /* 0 alone, else which of the two players this game is */
+/* hal/two_players.cpp: two players in one world, each with a view and a controller of their own (SM64DS_TWO=1) */
+extern "C" {
+int port_two(void);
+int port_two_split(void);
+int port_two_second(void);
+int port_two_view_in(void);
+void port_two_view_out(void);
+void port_two_step(void);
+void port_actor_view(void);                     /* hal/actor_registry.cpp */
+#if defined(PORT_PLATFORM_WASM)
+void port_pads_apart(int on);                   /* wasm/host/pad_wasm.cpp */
+int port_pad_poll_second(PortPadState *out);
+#endif
+}
 
 /* PS3 port: THE HOST'S ROW OF PICTURES (2026-12-22). The PS3 host has three screen buffers and puts a picture up at every
    refresh by itself (port_host.h, refresh). So a step's pictures need not be handed over at even moments: the one between two
@@ -4412,6 +4426,10 @@ static void k1_level_camera_render_hook(void *cam)
     static int no_cutscene_cam = -1;
     if (no_cutscene_cam < 0)
         no_cutscene_cam = getenv("SM64DS_NO_CUTSCENE_CAM") ? 1 : 0;
+    if (port_two_second()) {      /* player 2's view: his own camera is the cartridge's; the rig below is player 1's */
+        if (ntr::widescreen) hal_camera_widen_frustum();
+        return;
+    }
     const int cutscene_cam = !no_cutscene_cam && gRunningKuppaScript != 0;
     if (cam_mode == CAM_ANALOG && g_k1_player)
         an_step_pivot(g_k1_player);
@@ -6891,6 +6909,43 @@ static void present(void)
     port_gpu_present_set_repeat(0);
 }
 
+#if defined(PORT_PLATFORM_WASM)
+/* TWO PLAYERS (hal/two_players.cpp, two_second_view below): the step's two finished pictures side by side, player 1's on the left.
+   0: this picture is one; 1: both wait on the host's graphics chip, in its held targets 1 and 2; 2: both are in the framebuffers. */
+static int g_two_pair;
+static ntr::Framebuffer *g_two_fb;      /* player 2's picture, or its 2D over the 3D on the chip; made with the first one */
+extern "C" int port_gpu_two_show(int w, int h, const int left[4], const int right[4]);   /* wasm/host/gpu_host.cpp */
+static void two_present(int cw, int ch)
+{
+    const int w = ntr::active_w, h = ntr::active_h;
+    int d[2][4];
+    for (int i = 0; i < 2; ++i) {
+        hal_present_fit(cw / 2, ch, w, h, &d[i][0], &d[i][1], &d[i][2], &d[i][3]);
+        d[i][0] += i * (cw / 2);
+    }
+    if (g_two_pair == 1) {
+        port_gpu_two_show(w, h, d[0], d[1]);
+        return;
+    }
+    static ntr::Framebuffer *both;
+    if (2 * w > ntr::SCREEN_W) return;
+    if (!both) both = new ntr::Framebuffer;
+    for (int y = 0; y < h; ++y) {
+        memcpy(&both->px[y][0], &g_present_fb->px[y][0], (size_t)w * 4);
+        memcpy(&both->px[y][w], &g_two_fb->px[y][0], (size_t)w * 4);
+    }
+    BITMAPINFO bi;
+    memset(&bi, 0, sizeof bi);
+    bi.bmiHeader.biSize = sizeof bi.bmiHeader;
+    bi.bmiHeader.biWidth = ntr::SCREEN_W;
+    bi.bmiHeader.biHeight = -ntr::SCREEN_H;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    W.StretchDIBits_(g_present_hdc, d[0][0], d[0][1], d[1][0] + d[1][2] - d[0][0], d[0][3], 0, 0, 2 * w, h, &both->px[0][0], &bi,
+                     DIB_RGB_COLORS, SRCCOPY);
+}
+#endif
+
 static void present_body(void)
 {
     /* THE PICTURE BOUNDARY the card's clock is measured over. Closing the
@@ -6932,6 +6987,9 @@ static void present_body(void)
         !g_present_stack && port_gpu_present_repeat_skip(cw, ch))
         return;
 
+#if defined(PORT_PLATFORM_WASM)
+    if (g_two_pair && cw > 0 && ch > 0) { two_present(cw, ch); return; }
+#endif
     /* WHICH IMAGE IS BEING PRESENTED. Everything below is the same fit, the
        same bars and the same blit whichever it is; only the source pointer,
        the source size and the DIB header change. Doing it this way rather
@@ -7462,7 +7520,8 @@ static void ip_arm(const ntr::Framebuffer *level_fb)
 static void ip_live_sync(void)
 {
     if (g_ip_on == 0) return;
-    if (!host_setting_smooth_motion()) { g_ip_on = 0; return; }
+    /* two players: 30 pictures a second, a step each (the chip's second held target is player 2's picture) */
+    if (!host_setting_smooth_motion() || port_two()) { g_ip_on = 0; return; }
     const int rate = port_frame_rate_target();
     /* PS3 port (2026-12-21): and above the game's own steps. A menu makes 60 a second, so at FrameRate 60 there is never a picture between
        two of them, and recording, pairing and copying for one took 3 to 5 ms of its 16.7 on the PS3. SM64DS_INTERP_IDLE=1: as before. */
@@ -13156,15 +13215,15 @@ static void coop_arrive(void *player)
     LoadLevelNoReturn(1, 0, 1, 0);          /* what the title does for a file (hal/title_entry.cpp) */
 }
 
-static void host_shape_sync(HWND hwnd)
+static void host_shape_sync(HWND hwnd, int halves)      /* halves: a level with two players, a view each */
 {
     static int was = -1, was_w, was_h;
-    const int v = g_coop_player ? (int)HOST_SHAPE_WINDOW : host_setting_shape();     /* half the window each */
+    const int v = g_coop_player || halves ? (int)HOST_SHAPE_WINDOW : host_setting_shape();     /* half the window each */
     int cw = 0, ch = 0;
     if (v == HOST_SHAPE_WINDOW) {
         RECT cr;
         if (!hwnd || !W.GetClientRect_ || !W.GetClientRect_(hwnd, &cr)) return;
-        cw = cr.right - cr.left;
+        cw = (cr.right - cr.left) / (halves ? 2 : 1);
         ch = cr.bottom - cr.top;
         if (cw < 64 || ch < 64) return;      /* minimized */
     }
@@ -13191,7 +13250,9 @@ static int scene_host_input_frame(HWND hwnd, int frame, XPad *pad,
     if (pump_messages()) return 1;   /* PAUSE2: a window drag no longer stops this loop */
 #if defined(PORT_PLATFORM_WASM)
     coop_frame(0);
-    host_shape_sync(hwnd);
+    g_two_pair = 0;
+    port_pads_apart(0);
+    host_shape_sync(hwnd, 0);
 #endif
     /* the focus edge, read once a frame BEFORE any key is. Coming back,
        every key starts stale; going away needs no work, because key_live
@@ -13879,6 +13940,65 @@ static int  g_fc_selftest;
 static unsigned short g_fc_cam_rot;      /* this frame's held rotate bits  */
 static unsigned short g_fc_cam_rot_prev; /* last frame's, for the edge     */
 
+#if defined(PORT_PLATFORM_WASM)
+/* ---- THE SECOND PLAYER'S CONTROLLER (hal/two_players.cpp) ----------------------------------------------------------------------
+   Its buttons go into record 1 of the link's input records, where a second console's would be; the ROM's own reader (func_0203bc7c,
+   Stage::CheckInput) makes them player 2's. The stick goes straight into his Ctrl record afterwards, as player 1's does below. */
+static XPad g_two_pad;
+static int g_two_live;
+extern "C" unsigned char data_020a1154[];
+static void two_pad_in(void)
+{
+    unsigned short btn = 0, raw = 0;
+    memset(&g_two_pad, 0, sizeof g_two_pad);
+    PortPadState p;
+    g_two_live = port_pad_poll_second(&p) && !settings_page_open();
+    if (g_two_live) {
+        g_two_pad.buttons = p.buttons;
+        g_two_pad.lt = p.lt; g_two_pad.rt = p.rt;
+        g_two_pad.lx = p.lx; g_two_pad.ly = p.ly; g_two_pad.rx = p.rx; g_two_pad.ry = p.ry;
+        if (pad_act(&g_two_pad, HOST_PAD_JUMP)) btn |= 2;
+        if (pad_mask_down(&g_two_pad, g_run_pad)) btn |= 0x800;
+        if (pad_act(&g_two_pad, HOST_PAD_ATTACK)) btn |= 1;
+        if (pad_act(&g_two_pad, HOST_PAD_CROUCH)) btn |= 0x400;
+        raw = (unsigned short)(host_btn_to_raw_keys(btn));
+        if (pad_act(&g_two_pad, HOST_PAD_START)) raw |= 8;
+        /* the stick is a D-pad as well, as player 1's is: standing still, the game reads only that */
+        if ((g_two_pad.buttons & 8) || g_two_pad.lx > 12000) raw |= 0x10;
+        if ((g_two_pad.buttons & 4) || g_two_pad.lx < -12000) raw |= 0x20;
+        if ((g_two_pad.buttons & 1) || g_two_pad.ly > 12000) raw |= 0x40;
+        if ((g_two_pad.buttons & 2) || g_two_pad.ly < -12000) raw |= 0x80;
+    }
+    *(unsigned short *)(data_020a1154 + 0x24 + 0x0e) = raw;
+}
+static void two_stick_out(void)
+{
+    static unsigned short was;
+    unsigned short turn = 0;
+    const int lo = 0x18;
+    if (!g_two_live) { was = 0; return; }
+    /* his camera is the cartridge's: the right stick turns it, a push down puts it behind him */
+    if (g_two_pad.rx > 16000) turn |= 0x200;
+    if (g_two_pad.rx < -16000) turn |= 0x100;
+    if (g_two_pad.ry < -24000 || (g_two_pad.buttons & 0x100)) turn |= 0x4000;
+    *(unsigned short *)((char *)data_0209f49c + lo) |= turn;
+    *(unsigned short *)((char *)data_0209f49e + lo) |= (unsigned short)(turn & ~was);
+    was = turn;
+    const int DEAD = host_setting_stick_deadzone_raw(), FULL = 32767;
+    const int dxs = g_two_pad.lx, dys = -g_two_pad.ly;
+    double len = sqrt((double)dxs * dxs + (double)dys * dys);
+    if (len > FULL) len = FULL;
+    if (len <= DEAD || !rom_ctrl_open()) return;
+    int mag = (int)(4096.0 * (len - DEAD) / (FULL - DEAD));
+    mag = host_setting_run_remap(mag > 0x1000 ? 0x1000 : mag < 0 ? 0 : mag);
+    *(short *)((char *)data_0209f4a0 + lo) = (short)mag;
+    *(short *)((char *)data_0209f4a2 + lo) = (short)((double)dxs * mag / len);
+    *(short *)((char *)data_0209f4a4 + lo) = (short)((double)dys * mag / len);
+    *(short *)((char *)data_0209f4a6 + lo) = _ZN4cstd5atan2Eii(dxs, dys);
+    *((unsigned char *)data_0209f4ac + lo) = 1;
+}
+#endif
+
 extern "C" int port_ctrl_script_wrote(int pi, int fld);   /* hal/stage_frame.cpp: PLAY093 */
 extern "C" void port_frame_ctrl_publish(void)
 {
@@ -14098,7 +14218,57 @@ extern "C" void port_frame_ctrl_publish(void)
                     *((unsigned char *)data_0209f4ac + lo) = 1;
                 }
             }
+#if defined(PORT_PLATFORM_WASM)
+    if (port_two()) { two_stick_out(); port_two_step(); }
+#endif
 }
+
+#if defined(PORT_PLATFORM_WASM)
+/* ---- THE SECOND PLAYER'S VIEW OF THE STEP (hal/two_players.cpp) ----------------------------------------------------------------
+   The step is over and player 1's picture is finished in fb. Both pictures go up together, so the first one is put away (into the
+   chip's held target 1 when it is there, else it stays in fb), and the same world is drawn once more from the other camera, 2D and
+   all, into target 2 or g_two_fb. Drawing it moves nothing: port_two_second() is asked wherever drawing used to. */
+extern "C" int port_gpu_two_hold(const unsigned int *fb, int stride_px, int w, int h, int slot, int finished);   /* wasm/host/gpu_host.cpp */
+extern "C" void port_engine_a_fade(unsigned int *px, int w, int h);
+static int two_put_away(ntr::Framebuffer &fb, int slot)
+{
+    const int w = ntr::active_w, h = ntr::active_h;
+    if (ntr::gx_card_overlay_active()) {
+        if (port_gpu_two_hold(&fb.px[0][0], ntr::SCREEN_W, w, h, slot, 0)) {
+            if (slot == 1) ntr::gx_card_retire(&fb); else ntr::gx_card_retire2(&fb);
+            return 1;
+        }
+        ntr::gx_card_settle_because("two players: the picture could not be composited on the card");
+    }
+    return port_gpu_two_hold(&fb.px[0][0], ntr::SCREEN_W, w, h, slot, 1);
+}
+static void two_second_view(ntr::Framebuffer &fb)
+{
+    if (!port_two()) return;
+    const int away = two_put_away(fb, 1);
+    if (!port_two_view_in()) return;
+    if (!g_two_fb) g_two_fb = new ntr::Framebuffer;
+    ntr::gx_reset();
+    ntr::gx_set_light(0, -0.4f, -0.6f, -0.7f, 0x7FFF);
+    ntr::gx_enable_lights(0x1);
+    port_actor_view();
+    for (int pi = 0; pi < (int)gNumPlayers; ++pi)
+        if (gPlayers[pi]) hal_render_player_world(gPlayers[pi]);
+    if (port_particle_phase5_begin()) {
+        port_frame_phase5();
+        port_particle_phase5_end();
+    }
+    port_fader_wipe_render();
+    port_gpu_twod_reset();
+    ntr::gx_card_present_allow(away && port_gpu_present_enabled());
+    ntr::gx_clear_fill(*g_two_fb);
+    ntr::gx_render(*g_two_fb);
+    port_message_composite_engine_a(g_two_fb);
+    port_engine_a_fade(&g_two_fb->px[0][0], ntr::active_w, ntr::active_h);
+    g_two_pair = two_put_away(*g_two_fb, 2) && away ? 1 : 2;
+    port_two_view_out();
+}
+#endif
 
 int main(void)
 {
@@ -15482,7 +15652,9 @@ int main(void)
         if (pump_messages()) { host_settings_save_flush(); return 0; }   /* PAUSE2: a window drag no longer stops this loop */
 #if defined(PORT_PLATFORM_WASM)
         coop_frame(1);
-        host_shape_sync(g_present_hwnd);
+        g_two_pair = 0;
+        port_pads_apart(port_two_split() && !settings_page_open());
+        host_shape_sync(g_present_hwnd, port_two_split());
 #endif
 #ifndef PORT_ROM_CLEAN
         list_click_test_apply(frame);   /* MOUSELOCK1: the proof knob's click lands where a pumped WM_LBUTTONDOWN does */
@@ -16855,7 +17027,9 @@ int main(void)
                below, into its own slot, unchanged. */
             const int b5_transport = port::comms_transport() != 0;
             const int b5_fan = comms_fanout_on() ? 1 : 0;
-            
+#if defined(PORT_PLATFORM_WASM)
+            if (port_two()) two_pad_in();
+#endif
             if (b5_fan) {
                 data_0209d50c = 0x16;
                 func_0203bb60();
@@ -20808,6 +20982,9 @@ int main(void)
         if (g_ip_on > 0) ip_probe(frame, port_rom_frame());
         if (stacked )
             stack_present_arm(stack_img, hwnd);
+#if defined(PORT_PLATFORM_WASM)
+        if (k1_rom && !stacked) two_second_view(fb);
+#endif
 
         pt_mark(PS_PRESENT);
         

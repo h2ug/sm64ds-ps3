@@ -1,7 +1,15 @@
 diff --git a/src/game/player/d_a_ply_methods.cpp b/src/game/player/d_a_ply_methods.cpp
 --- a/src/game/player/d_a_ply_methods.cpp
 +++ b/src/game/player/d_a_ply_methods.cpp
-@@ -466,8 +466,15 @@
+@@ -180,6 +180,7 @@
+ extern u8 data_0209f4ab[];
+ extern u8 data_0209fc5c[];
+ extern s32 data_0209fc68;
++extern "C" int port_two(void); /* port/hal/two_players.cpp: two players share this adventure */
+ extern u8 data_ov002_020ff0ec[];
+ extern unsigned char data_ov002_020ff0f0[];
+ extern unsigned char data_ov002_020ff0f4[];
+@@ -466,8 +467,15 @@
  }
  
  extern void func_02035860(dBgCh_Actr *, const Vector3 *);
@@ -17,7 +25,7 @@ diff --git a/src/game/player/d_a_ply_methods.cpp b/src/game/player/d_a_ply_metho
  extern "C" {
  extern u8 gMeterShownHealth;
  extern unsigned char gShowRaceTimer[];
-@@ -729,15 +736,25 @@
+@@ -729,15 +737,25 @@
  
  /* Free handlers are stored as their actual function pointers; the union gives
   * them the PMF spelling the descriptor tables use. */
@@ -48,7 +56,7 @@ diff --git a/src/game/player/d_a_ply_methods.cpp b/src/game/player/d_a_ply_metho
      void (daPly_c::*pmf)();
  };
  union PlayerStateFn {
-@@ -759,7 +776,7 @@
+@@ -759,7 +777,7 @@
  
  /* func_ov002_020e1e70 stays a free C-linkage body; the table slot is a PMF. */
  union PlayerFreeCleanupTarget {
@@ -57,7 +65,7 @@ diff --git a/src/game/player/d_a_ply_methods.cpp b/src/game/player/d_a_ply_metho
      void (daPly_c::*pmf)();
  };
  extern "C" {
-@@ -768,7 +785,7 @@
+@@ -768,7 +786,7 @@
  AnimScriptStep data_ov002_0210a3dc[] = {{1, 0}};
  int data_ov002_0210a424[] = {19, 21};
  AnimScriptStep data_ov002_0210a434[] = {{188, 0}};
@@ -66,7 +74,7 @@ diff --git a/src/game/player/d_a_ply_methods.cpp b/src/game/player/d_a_ply_metho
  PlayerFreeCleanupTarget data_ov002_0210a47c = {func_ov002_020e1e70};
  AnimScriptStep data_ov002_0210a4bc[] = {{191, 0}};
  
-@@ -1136,6 +1153,16 @@
+@@ -1136,6 +1154,16 @@
      }
      val |= data_0209f498[gActivePlayerSlot].held;
      data_0209f498[this->mPlayerNo].held = val;
@@ -83,7 +91,7 @@ diff --git a/src/game/player/d_a_ply_methods.cpp b/src/game/player/d_a_ply_metho
      return 1;
  }
  
-@@ -1200,7 +1227,18 @@
+@@ -1200,7 +1228,18 @@
          int pi = this->mPlayerNo * 0x18;
          *(u8*)(data_0209f4ac + pi) = 1;
          }
@@ -103,7 +111,43 @@ diff --git a/src/game/player/d_a_ply_methods.cpp b/src/game/player/d_a_ply_metho
          return 1;
      }
  }
-@@ -5928,7 +5966,7 @@
+@@ -4207,7 +4246,7 @@
+         if (t != 0) {
+             if (t == 1) {
+                 mVertAccel = -0x4000;
+-                if (mPlayerNo == gLocalPlayerId) {
++                if (mPlayerNo == gLocalPlayerId && !port_two()) {
+                     FUN_02029980();
+                     mStateWaitTimer = 0x26;
+                 }
+@@ -4230,7 +4269,7 @@
+         break;
+     case 2:
+         if (mStateWaitTimer == 0) {
+-            if (mPlayerNo == gLocalPlayerId) {
++            if (mPlayerNo == gLocalPlayerId && !port_two()) {
+                 FUN_02029934();
+             }
+             this->ChangeState(daPly_c::ST_WAIT);
+@@ -5293,7 +5332,7 @@
+         break;
+     case 2:
+         if (this->FinishedAnim() != 0) {
+-            if (gMeterShownHealth == 0) {
++            if ((port_two() && mPlayerNo) || gMeterShownHealth == 0) {
+                 KillPlayer();
+                 mStateWork = 3;
+             }
+@@ -5570,7 +5609,7 @@
+             func_ov002_020db8bc(1);
+             this->ChangeState(data_ov002_0211013c);
+         }
+-        if (gMeterShownHealth != 0)
++        if (gMeterShownHealth != 0 && !(port_two() && mPlayerNo))
+             break;
+         KillPlayer();
+         (*(u8 *)(int)((char *)&mStateArg))++;
+@@ -5928,7 +5967,7 @@
  /* recovered: shared common types, declarations from a shared header */
  /* recovered: shared common types */
  extern "C" {
@@ -112,7 +156,7 @@ diff --git a/src/game/player/d_a_ply_methods.cpp b/src/game/player/d_a_ply_metho
  {
      unsigned char* r4 = (unsigned char*)thisptr;
      daPly_c *player = (daPly_c *)r4;
-@@ -7257,7 +7295,7 @@
+@@ -7257,7 +7296,7 @@
  }
  
  extern "C" {
@@ -121,7 +165,7 @@ diff --git a/src/game/player/d_a_ply_methods.cpp b/src/game/player/d_a_ply_metho
      ((daPly_c *)(c))->func_ov002_020bdd9c();
      ((daPly_c *)(c))->func_ov002_020bdef0();
      ((daPly_c *)(c))->func_ov002_020bdd2c();
-@@ -9023,6 +9061,10 @@
+@@ -9023,6 +9062,10 @@
  
  int daPly_c::St_Swim_Main() {
      extern int *func_02037dc4(int);
@@ -132,7 +176,7 @@ diff --git a/src/game/player/d_a_ply_methods.cpp b/src/game/player/d_a_ply_metho
      extern ControllerInput data_0209f498[];
      /* Raw on purpose: data_0209ee90 (untyped arm9 .bss, 8 TUs) has no recovered layout. */
      extern char data_0209ee90[];
-@@ -9852,7 +9894,11 @@
+@@ -9852,7 +9895,11 @@
  
  int daPly_c::St_OnWall_Main() {
      extern ControllerInput data_0209f498[];
@@ -144,7 +188,16 @@ diff --git a/src/game/player/d_a_ply_methods.cpp b/src/game/player/d_a_ply_metho
      u16 f = mStateFlags;
      u16 b0 = f & 1;
      if (b0 != 0) {
-@@ -17156,7 +17202,11 @@
+@@ -12572,7 +12619,7 @@
+    mwccarm 6az wall, runbook section 7 -- so it stays extern "C" with scalars
+    in those slots. */
+ int daPly_c::St_BurnLava_Main() {
+-    if (gMeterShownHealth == 0 && mStateArg == 0) {
++    if ((port_two() && mPlayerNo ? this->GetHealth() == 0 : gMeterShownHealth == 0) && mStateArg == 0) {
+         KillPlayer();
+         mStateArg = 1;
+         mIsBodyClsnEnabled = 0;
+@@ -17156,7 +17203,11 @@
   */
  
  int daPly_c::St_GroundPound_Main() {
@@ -156,7 +209,7 @@ diff --git a/src/game/player/d_a_ply_methods.cpp b/src/game/player/d_a_ply_metho
      void PlayerNewSimpleHold14(unsigned int id, int x, int y, int z);
      extern dCamera_c *gCamera;
      extern char data_0209f4a0[];
-@@ -19200,7 +19250,7 @@
+@@ -19200,7 +19251,7 @@
  }
  
  extern "C" {
@@ -165,7 +218,7 @@ diff --git a/src/game/player/d_a_ply_methods.cpp b/src/game/player/d_a_ply_metho
      extern unsigned char data_0209f49c[];
      daPly_c *player = (daPly_c *)c;
      player->mVertAccel = -0x4000;
-@@ -19234,7 +19284,7 @@
+@@ -19234,7 +19285,7 @@
  }
  
  extern "C" {
@@ -174,7 +227,7 @@ diff --git a/src/game/player/d_a_ply_methods.cpp b/src/game/player/d_a_ply_metho
      extern unsigned char data_0209f49c[];
      daPly_c *player = (daPly_c *)c;
      player->mVertAccel = player->func_ov002_020bf27c(-0x4000);
-@@ -19939,7 +19989,16 @@
+@@ -19939,7 +19990,16 @@
      }
      {
          if (mTrailPos != 0)
@@ -191,3 +244,30 @@ diff --git a/src/game/player/d_a_ply_methods.cpp b/src/game/player/d_a_ply_metho
          if (mTrailFlags != 0)
              ::operator delete[](mTrailFlags);
          if (mHeldObjQueue != 0)
+@@ -20687,7 +20747,7 @@
+         mdCcAcPos_c.flags &= ~0x10;
+ 
+     // duplicating the player-slot store grows this function 0x868 -> 0x874
+-    if (data_0209fc68 == 0) {
++    if (data_0209fc68 == 0 && !port_two()) {
+         if (gRunningKuppaScript != 0)
+             r0 = 1;
+         else
+@@ -20747,7 +20807,7 @@
+         s32 stride = 0x18;
+         mPrevDesiredAngleY = ang;
+         mDesiredAngleY = *(s16 *)((char *)&data_0209f4a6 + gActivePlayerSlot * stride);
+-        if (data_0209fc68 == 0) {
++        if (data_0209fc68 == 0 && !port_two()) {
+             s16 add = GetAngleToCamera(0);
+             s16 *p = (s16 *)LAU((char *)&mDesiredAngleY);
+             *p = (s16)(*p + add);
+@@ -20863,7 +20923,7 @@
+     if (mIsBodyClsnEnabled != 0)
+         mdCcAcPos_c.Update();
+ 
+-    if (data_0209fc68 == 0)
++    if (data_0209fc68 == 0 && !port_two())
+         gActivePlayerSlot = 0;
+     else
+         gActivePlayerSlot = gLocalPlayerId;

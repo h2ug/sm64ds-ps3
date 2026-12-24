@@ -67,6 +67,8 @@ typedef struct PortHostPad {
     uint8_t lt, rt, reserved0, reserved1;
     int16_t lx, ly, rx, ry;
 } PortHostPad;
+/* index 0: all the controllers as if they were one; PORT_PAD_ALONE + n: the n-th connected one by itself (two players) */
+#define PORT_PAD_ALONE 16
 PORT_HOST_IMPORT(pad_read) int32_t port_host_pad_read(int32_t index, PortHostPad *out);
 PORT_HOST_IMPORT(pad_name) int32_t port_host_pad_name(int32_t index, char *buf, int32_t cap);
 
@@ -177,6 +179,8 @@ typedef struct PortGpuCard {
     int32_t dst[4];              /* x, y, w, h in window coordinates */
     int32_t fade;                /* 0..4096 in 1/4096 steps (EVY * 256): 0 none */
     int32_t white;               /* the fade goes to white */
+    const uint8_t *mask;         /* which pixels the fade takes (hal/message_compositor.cpp, g_bm_card), or null: all of them */
+    int32_t mask_stride, shown3d, clear_opaque;
 } PortGpuCard;
 typedef struct PortGpuSettle {
     uint32_t *fb;
@@ -197,11 +201,17 @@ PORT_HOST_IMPORT(gpu_settle) int32_t port_host_gpu_settle(const PortGpuSettle *s
    changed, and the target keeps the picture until the next compose into the same slot. Returns 1, or 0 if it could not (the module
    then does it on the processor). gpu_show() puts held target `slot` on the screen in dst like present(): the microseconds it
    waited, or -1 if that slot holds nothing of this size. A host without them says 0 to gpu_compose(). */
+/* Two players (2026-12-24): gpu_compose() with slot | PORT_GPU_FINISHED takes fb as the whole picture, nothing kept is asked for;
+   gpu_show() with slot | PORT_GPU_MORE puts its picture into the coming screen and waits for the next gpu_show(), which swaps. */
+#define PORT_GPU_FINISHED 0x100
+#define PORT_GPU_MORE 0x100
 typedef struct PortGpuCompose {
     const uint32_t *fb;          /* the overlay, as PortGpuCard */
     int32_t stride, w, h;
     int32_t fade, white;         /* as PortGpuCard */
     int32_t slot;                /* 1 or 2 */
+    const uint8_t *mask;         /* as PortGpuCard */
+    int32_t mask_stride, shown3d, clear_opaque;
 } PortGpuCompose;
 typedef struct PortGpuShow {
     int32_t slot, w, h;

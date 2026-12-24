@@ -12,11 +12,16 @@ static unsigned long g_packet;
 int port_pad_init(void) { return 1; }
 void port_pad_device_changed(void) {}
 
-int port_pad_poll(PortPadState *out)
+/* Two players in a level (hal/two_players.cpp): each has a controller of their own (port_host.h, PORT_PAD_ALONE). In a menu, and with
+   one player, all of them work as one. */
+static int g_apart;
+extern "C" void port_pads_apart(int on) { g_apart = on; }
+
+static int poll(int index, PortPadState *out)
 {
     PortHostPad p;
     memset(&p, 0, sizeof p);
-    if (!port_host_pad_read(0, &p) || !p.connected) {
+    if (!port_host_pad_read(index, &p) || !p.connected) {
         memset(out, 0, sizeof *out);
         return 0;
     }
@@ -30,6 +35,9 @@ int port_pad_poll(PortPadState *out)
     out->ry = p.ry;
     return 1;
 }
+
+int port_pad_poll(PortPadState *out) { return poll(g_apart ? PORT_PAD_ALONE : 0, out); }
+extern "C" int port_pad_poll_second(PortPadState *out) { return poll(PORT_PAD_ALONE + 1, out); }
 
 const char *port_pad_describe(void)
 {

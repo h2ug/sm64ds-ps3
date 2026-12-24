@@ -1162,6 +1162,7 @@ extern "C" void port_fader_wipes_load(void)
    is rasterised (tests/walk_window.cpp). Nothing queued, nothing drawn. */
 extern "C" void port_gx_interp_screen_begin(void);   /* ntr/gx.cpp */
 extern "C" void port_gx_interp_screen_end(void);
+extern "C" int port_two_split(void), port_two_second(void);     /* hal/two_players.cpp */
 extern "C" void port_fader_wipe_render(void)
 {
     if (!g_wipe_draw)
@@ -1179,7 +1180,7 @@ extern "C" void port_fader_wipe_render(void)
     _ZN15ModelComponents6RenderEP9Matrix4x3P7Vector3(
         (char *)g_wipe_draw + 0x18, mtx, 0);
     port_gx_interp_screen_end();
-    g_wipe_draw = 0;
+    g_wipe_draw = port_two_split() && !port_two_second() ? g_wipe_draw : 0;     /* two players: once more, over the second view */
 }
 
 /* Start a COLOR fade on the installed color fader (gSceneColorFader) and put it in

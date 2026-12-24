@@ -1,0 +1,45 @@
+diff --git a/src/game/stages/LevelObjects.cpp b/src/game/stages/LevelObjects.cpp
+--- a/src/game/stages/LevelObjects.cpp
++++ b/src/game/stages/LevelObjects.cpp
+@@ -26,6 +26,7 @@
+ #include "PathPtr.h"
+ #include "Vector3s.h"
+ #include "SaveData.h"
++#include "nitro/fx/fx_trig.h"
+ 
+ /* The old per-loader files disagreed on four externs. One TU can keep
+  * one spelling of each. */
+@@ -135,6 +136,9 @@
+     }
+ }
+ 
++/* port/hal/two_players.cpp: two players share this adventure; the second one comes in beside the first */
++extern "C" int port_two(void);
++extern "C" void port_two_spawned(void);
+ /* Spawn entrance actors and the entrance-controller dBase_c. Walks
+  * StandardEntry records like LoadStandardObjects, but the third argument is an
+  * entry index OFFSET into the table rather than a free parameter: the walk
+@@ -147,8 +151,14 @@
+     entranceKind = 0;
+     int entranceId = 0xf;
+ 
+-    for (u8 playerIndex = 0; playerIndex < gNumPlayers; entry++, playerIndex++) {
++    for (u8 playerIndex = 0; playerIndex < gNumPlayers; entry += port_two() ? 0 : 1, playerIndex++) {
+         Vector3 pos(entry->x << 12, entry->y << 12, entry->z << 12);
++        if (port_two() && playerIndex) { /* to the right of the first one, as the entrance faces */
++            port_two_spawned();
++            const int a = (u16)entry->rot.y >> 4;
++            pos.x += FX_CosIdx(a) * 120;
++            pos.z -= FX_SinIdx(a) * 120;
++        }
+ 
+         u16 param = entry->param;
+         entranceKind = (param >> 7) & 0xf;
+@@ -159,6 +169,7 @@
+             savedCharacter = 3;
+             playerCharacter = 3;
+         }
++        if (port_two() && playerIndex) savedCharacter = playerCharacter = savedCharacter == 1 ? 0 : 1;   /* the other brother */
+         u32 spawnParam =
+             savedCharacter | (playerCharacter << 3) | (playerIndex << 6) | (entranceKind << 8);
+ 

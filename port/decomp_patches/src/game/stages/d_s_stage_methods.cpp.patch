@@ -454,3 +454,14 @@ diff --git a/src/game/stages/d_s_stage_methods.cpp b/src/game/stages/d_s_stage_m
      data_0209caa0.file.controllerMode = mode;
  }
  
+@@ -3956,8 +4202,9 @@
+ extern "C" void func_0203083c(void);
+ void func_ov001_020aaf40(void);
+ extern "C" void func_0203db3c(int i, int v);
++extern "C" int port_two_second(void); /* port/hal/two_players.cpp: the step is being drawn again, for player 2 */
+ int dScStage_c::Render() {
+-    if (((gVsExitScreenActive | (gGamePaused | data_0209f20c)) & 0xff) == 0) {
++    if (((gVsExitScreenActive | (gGamePaused | data_0209f20c)) & 0xff) == 0 && !port_two_second()) {
+         StageArea *area = mAreas;
+         int areaIndex;
+         for (areaIndex = 0; areaIndex < ((LevelInfo *)data_0209f340)->count; areaIndex++, area++) {

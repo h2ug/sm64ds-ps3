@@ -313,6 +313,21 @@ def linear_colour(obj):
     return bytes(obj)
 
 
+def colour_whole(obj):
+    """Whether red, green and blue of what a fragment program puts out (register 0) come from the same instruction. cgcomp keeps
+    the finished colour and what it still works out in the same registers without looking: until 2026-12-24 the alpha of a
+    translucent pixel in fog was made in its red, and dust was light blue."""
+    count, = struct.unpack_from(">H", obj, 10)
+    at, = struct.unpack_from(">I", obj, 20)
+    i, last = 0, {}
+    while i < count:
+        w = [(x & 0xFFFF) << 16 | x >> 16 for x in struct.unpack_from(">4I", obj, at + 16 * i)]
+        if not w[0] >> 30 & 1 and not w[0] >> 1 & 127:          # it has a destination, and that is the whole register 0
+            last.update((part, i) for part in range(3) if w[0] >> 9 + part & 1)
+        i += 2 if 2 in [x & 3 for x in w[1:]] else 1
+    return len(last) == 3 and len(set(last.values())) == 1
+
+
 def shaders(objd):
     """rsx_shaders.h: gx.vcg, gx.fcg once for every way to draw (rsx_gx.c, Prog) and comp.fcg. cgcomp needs
     NVIDIA's libCg.so: $CGLIB (a folder), or the one that comes with Steam's runtime."""
@@ -339,19 +354,22 @@ def shaders(objd):
         data = open(b, "rb").read()
         if kind == "-f":
             data = linear_colour(data)
+            if not colour_whole(data):
+                sys.exit("build.py: %s: the compiler wrote over a part of the finished colour" % name)
         return "static const unsigned char %s[] __attribute__((aligned(16))) = {%s};\n" % (name, ",".join(map(str, data)))
 
     text = "/* made by build.py: shaders() */\n" + make("-v", open(src[0]).read(), "gx_vpo")
     fcg = open(src[1]).read()
     rows = []
-    for p in range(4):
+    for p in range(5):
         for t, (toon, smooth) in enumerate(((0, 0), (1, 0), (1, 1), (2, 0), (2, 1))):
             for f in range(2):
                 name = "gx_fpo_%d%d%d" % (p, t, f)
                 text += make("-f", "#define PASS %d\n#define TOON %d\n#define SMOOTH %d\n#define FOG %d\n" % (p, toon, smooth, f) + fcg, name)
                 rows.append(name)
-    text += "static const unsigned char *const gx_fpo[4][5][2] = {%s};\n" % ", ".join(rows)
-    text += make("-f", open(src[2]).read(), "gx_cfpo")
+    text += "static const unsigned char *const gx_fpo[5][5][2] = {%s};\n" % ", ".join(rows)
+    for h in range(3):
+        text += make("-f", "#define HOW %d\n" % h + open(src[2]).read(), "gx_cfpo%d" % h)
     open(out, "w").write(text)
 
 

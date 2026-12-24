@@ -1193,6 +1193,7 @@ inline bool msg_fast() {
     return v != 0;
 }
 
+extern "C" int port_two_second(void);     /* hal/two_players.cpp */
 namespace hudelem {
 
 // The dilation radii, in DS pixels. See the bridge discussion above.
@@ -1202,9 +1203,17 @@ const int kBridgeX = 16, kBridgeY = 8;
 // Label 0 is "no element" and is never read for a hit pixel; it holds the
 // centred offset so that a stray read is placed rather than thrown.
 const int kMaxLabels = 4096;
-int g_off[kMaxLabels];
-int g_offy[kMaxLabels];      /* the same, down: 0 except in a tall level (tall_margin) */
-int16_t g_lbl[192][256];
+/* TWO PLAYERS (hal/two_players.cpp) have a HUD each, and the two are drawn by turns: with one of these for both, each view threw away
+   what the other had just worked out, 3.5 ms a view on the PS3. The second one is made with the second player's first picture. */
+struct Places {
+    int off[kMaxLabels];
+    int offy[kMaxLabels];    /* the same, down: 0 except in a tall level (tall_margin) */
+    int16_t lbl[192][256];
+    uint8_t mask[192][256];  /* what they were worked out from, with the four numbers below */
+    int bl, br, mg, vm;
+    bool ok;
+};
+Places g_places1, *g_places = &g_places1;
 
 // Union-find over provisional labels, flattened by path halving. The label
 // count is bounded by kMaxLabels; a mask fragmented past that (which no HUD
@@ -1213,6 +1222,8 @@ int16_t g_lbl[192][256];
 // placed and whole rather than unlabelled.
 int g_par[kMaxLabels];
 int g_nlab;
+
+inline int placed(const int *off, int y, int x) { const int l = g_places->lbl[y][x]; return off[l > 0 ? l : 0]; }
 
 int find_root(int a) {
     while (g_par[a] != a) { g_par[a] = g_par[g_par[a]]; a = g_par[a]; }
@@ -1245,21 +1256,23 @@ void resolve(int band_l, int band_r, int margin)
     /* HITCH9C: THE ELEMENT PASS IS A FUNCTION OF THE "ON" MASK AND THE THREE NUMBERS, NOTHING ELSE, and the mask is
        the same picture after picture for as long as a HUD or a message box stands still (the passes below were the
        biggest single cost of a dialogue frame: 3-4 ms of labelling an unchanged mask sixty times a second). The mask is
-       built once here; if it and band_l / band_r / margin match the last call's, g_lbl and g_off are still what that
+       built once here; if it and band_l / band_r / margin match the last call's, lbl and off are still what that
        call left (nothing else writes them) and the passes are skipped. SM64DS_MSG_FAST=0 never skips. */
     static uint8_t on_mask[192][256];
-    static uint8_t last_mask[192][256];
-    static int last_bl, last_br, last_mg, last_vm;
+    static Places *second;
+    if (port_two_second() && !second) second = new Places();
+    Places &p = *(g_places = port_two_second() ? second : &g_places1);
+    int *const g_off = p.off, *const g_offy = p.offy;
+    int16_t (*const g_lbl)[256] = p.lbl;
     const int vm = tall_margin() ? tall_margin() * 2 + (tall_counters() ? 1 : 0) : 0;     /* what the places down hang on */
-    static bool last_ok;
     for (int y = 0; y < 192; ++y)
         for (int x = 0; x < 256; ++x)
             on_mask[y][x] = (g_a[y][x].hit && !msg_layer_px(y, x) && !(g_hud_erase && g_hud_row_live && g_hud_row[y][x])) ? 1 : 0;
-    if (msg_fast() && last_ok && band_l == last_bl && band_r == last_br && margin == last_mg && vm == last_vm &&
-        std::memcmp(on_mask, last_mask, sizeof on_mask) == 0)
+    if (msg_fast() && p.ok && band_l == p.bl && band_r == p.br && margin == p.mg && vm == p.vm &&
+        std::memcmp(on_mask, p.mask, sizeof on_mask) == 0)
         return;
-    std::memcpy(last_mask, on_mask, sizeof on_mask);
-    last_bl = band_l; last_br = band_r; last_mg = margin; last_vm = vm; last_ok = true;
+    std::memcpy(p.mask, on_mask, sizeof on_mask);
+    p.bl = band_l; p.br = band_r; p.mg = margin; p.vm = vm; p.ok = true;
     HITCH_SCOPE(HK_MSGRESOLVE);
     for (int y = 0; y < 192; ++y) {
         int run = kBridgeX + 1;
@@ -4730,8 +4743,8 @@ extern "C" void port_message_composite_engine_a(void *fbp)
         for (int i = 0; i < g_slide_n && i < 2; ++i) {
             const int x0 = g_slide_ds[i][0], y0 = g_slide_ds[i][1], x1 = g_slide_ds[i][2], y1 = g_slide_ds[i][3];
             int off = 0;
-            if (ntr::widescreen) off = hudelem::g_off[hudelem::g_lbl[y0][x0] > 0 ? hudelem::g_lbl[y0][x0] : 0];
-            const int down = tall_margin() ? hudelem::g_offy[hudelem::g_lbl[y0][x0] > 0 ? hudelem::g_lbl[y0][x0] : 0] : 0;
+            if (ntr::widescreen) off = hudelem::placed(hudelem::g_places->off, y0, x0);
+            const int down = tall_margin() ? hudelem::placed(hudelem::g_places->offy, y0, x0) : 0;
             HudSlideRect &r = g_note.r[g_note.n++];
             r.x0 = ntr::widescreen ? ds_col_x0(x0) + off : x0 * sxs;
             r.x1 = ntr::widescreen ? ds_col_x0(x1 + 1) + off : (x1 + 1) * sxs;
@@ -4766,8 +4779,8 @@ extern "C" void port_message_composite_engine_a(void *fbp)
                 }
             if (bx1 >= 0 && g_note.n < 3) {
                 const int sxs = ntr::active_w / 256;
-                const int off = ntr::widescreen ? hudelem::g_off[hudelem::g_lbl[fy][fx] > 0 ? hudelem::g_lbl[fy][fx] : 0] : 0;
-                const int down = tall_margin() ? hudelem::g_offy[hudelem::g_lbl[fy][fx] > 0 ? hudelem::g_lbl[fy][fx] : 0] : 0;
+                const int off = ntr::widescreen ? hudelem::placed(hudelem::g_places->off, fy, fx) : 0;
+                const int down = tall_margin() ? hudelem::placed(hudelem::g_places->offy, fy, fx) : 0;
                 HudSlideRect &r = g_note.r[g_note.n++];
                 r.x0 = ntr::widescreen ? ds_col_x0(bx0) + off : bx0 * sxs;
                 r.x1 = ntr::widescreen ? ds_col_x0(bx1 + 1) + off : (bx1 + 1) * sxs;
@@ -4858,6 +4871,7 @@ extern "C" void port_message_composite_engine_a(void *fbp)
     const bool mc_native = ntr::present_native();
     const bool mc_tall = tall_margin() > 0;      /* a tall level: every cell has a place down as well (ntr/ppu.h) */
     const int mc_half = tall_half();
+    const hudelem::Places &el = *hudelem::g_places;
     for (int i = 0; i <= 256; ++i) mc_col_x0[i] = ds_col_x0(i);
     for (int i = 0; i <= 192; ++i) mc_row_y0[i] = ds_row_y0(i);
     bool spu_blit_done = false;
@@ -4970,7 +4984,7 @@ extern "C" void port_message_composite_engine_a(void *fbp)
                           : pass
                           ? (g_hud_mid ? ux0 + margin / 2 : ux0 + margin)   /* the moved coin block rides the right edge with the star counter; HUDMENU2: in a wide picture the centre anchor, beside the meter */
                           : !bandsplit
-                          ? ux0 + hudelem::g_off[hudelem::g_lbl[y][x]]
+                          ? ux0 + el.off[el.lbl[y][x]]
                           : (x < band_l) ? ux0
                           : (x >= band_r) ? ux0 + margin
                                           : ux0 + margin / 2;
@@ -4999,7 +5013,7 @@ extern "C" void port_message_composite_engine_a(void *fbp)
                the middle, the moved coin block at the top with the counters. */
             const int down = !mc_tall ? 0
                            : (msg_layer_px(y, x) || !shown3d || bandsplit) ? mc_half
-                           : pass ? 0 : hudelem::g_offy[hudelem::g_lbl[y][x]];
+                           : pass ? 0 : el.offy[el.lbl[y][x]];
             const int hy0 = down + mc_row_y0[y], hy1 = down + mc_row_y0[y + 1];
             const unsigned lcow = gc.owner;
             const int lcv = lc_overlay_verdict(lcow);

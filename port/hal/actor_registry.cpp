@@ -1267,6 +1267,19 @@ extern "C" void port_actor_frame(int level_camera)
     if (level_camera) ++g_k1_n_rom_level; else ++g_k1_n_rom_scene;
 }
 
+/* THE RENDER WALK ONCE MORE, for the second player's view of the step just walked (tests/walk_window.cpp two_second_view): the Camera
+   first, through the level loop's own seat, then everything else on the list. It is not part of the frame's account below. */
+extern "C" void port_actor_view(void)
+{
+    const unsigned was = g_k1_list_disp[3];
+    g_k1_rom_camera = 1;
+    data_02099f24[0] = 5;
+    _ZN14Absorb02043fdc13func_02043fdcEPNS_21ProcessListDescriptorE(data_020a4b98);
+    data_02099f24[0] = 0;
+    g_k1_rom_camera = 0;
+    g_k1_list_disp[3] = was;
+}
+
 /* The loops call this at their phase-4 point, before either shape runs. What
    the lists saw earlier in the same frame is hal/level_change.cpp's teardown
    convergence (it calls the split tick and the scene pass in a loop of its own

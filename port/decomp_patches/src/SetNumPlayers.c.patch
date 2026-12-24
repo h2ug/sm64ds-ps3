@@ -1,0 +1,13 @@
+diff --git a/src/SetNumPlayers.c b/src/SetNumPlayers.c
+--- a/src/SetNumPlayers.c
++++ b/src/SetNumPlayers.c
+@@ -1,7 +1,9 @@
+ extern void func_020308d0(int n);
+ extern unsigned char data_0208a0e0;
+ 
++extern int port_two(void); /* port/hal/two_players.cpp: two players share this adventure */
+ void SetNumPlayers(int n) {
++    if (n == 1 && port_two()) n = 2;
+     data_0208a0e0 = n;
+     func_020308d0(n);
+ }

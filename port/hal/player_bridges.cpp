@@ -493,8 +493,10 @@ extern "C" void _ZN15dExtAnmTexPat_c6UpdateER15ModelComponents(void *seq,
 extern "C" int _ZN7daPly_c19func_ov002_020bea7cEv(char *self);
 extern "C" int port_player_render_hidden(const void *player);  /* below, hoisted */
 
+extern "C" int port_two_second(void);    /* hal/two_players.cpp: the step is being drawn again, for player 2: nothing advances */
 static void hal_player_texseq_body(char *c)
 {
+    if (port_two_second()) return;
     if (*(int *)(c + 0x8) != 1) return;            /* param1: Luigi only */
     char *mdl = *(char **)(c + 0xe0);              /* body model, slot 1 */
     if (mdl)
@@ -504,6 +506,7 @@ static void hal_player_texseq_body(char *c)
 
 static void hal_player_texseq_head(char *c, unsigned hid)
 {
+    if (port_two_second()) return;
     if (*(int *)(c + 0x8) == 1) {                  /* param1: Luigi only */
         char *mdl = *(char **)(c + 0x158);         /* head with cap */
         if (mdl)

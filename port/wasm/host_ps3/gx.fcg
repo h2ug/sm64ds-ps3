@@ -1,7 +1,7 @@
 /* One pixel as ntr/gx.cpp draws it (the model is hal/gpu_raster.hlsl, shade_full and fog_apply).
  * build.py makes a program for each combination of
  *   PASS  0 opaque polygon  1 the translucent pixels of a translucent one  2 its opaque pixels
- *         3 shadow
+ *         3 shadow  4 opaque polygon, a texture without holes
  * cz: the vertex colour 0..255 and z; at: the polygon's alpha 0..31 and w.
  *   TOON  0 no  1 toon  2 highlight     SMOOTH  blend between toon entries     FOG  0 1 */
 float4 main(float2 uv : TEXCOORD0, float4 cz : TEXCOORD1, float2 at : TEXCOORD2,
@@ -17,7 +17,7 @@ float4 main(float2 uv : TEXCOORD0, float4 cz : TEXCOORD1, float2 at : TEXCOORD2,
     float4 t = tex2D(tex, uv);
     float ta = floor(t.a * 255.0 + 0.5);
     float sa = floor((floor(at.x + 0.5) * ta + 127.5) / 255.0);
-#if PASS != 3
+#if PASS < 3
     if (ta < 0.5) discard;
 #endif
 #if PASS == 1
@@ -47,26 +47,22 @@ float4 main(float2 uv : TEXCOORD0, float4 cz : TEXCOORD1, float2 at : TEXCOORD2,
 #endif
     float3 c = floor(v * t.rgb + 0.5);
 #if TOON == 2
-    c += floor(e + 0.5);
+    c = min(c + floor(e + 0.5), 255.0);
 #endif
-    c = clamp(c, 0.0, 255.0);
 #if FOG
-    /* fogp: x = 2^shift, y = offset, z = W's scale or 0 for a frame that goes by Z */
-    float dep = fogp.z > 0.0 ? fogp.z * at.y : cz.w * 33554430.0;
-    float z = floor(clamp(dep, 0.0, 16777215.0)) - fogp.y;
-    float k = z < 0.0 ? 0.0 : min(floor(z / 4.0) * fogp.x / 131072.0, 32.0);
-    float id = floor(k);
-    float2 d2 = tex2D(fogt, float2((id + 0.5) / 64.0, 0.5)).rg * 255.0;
-    float d = floor(lerp(d2.x, d2.y, k - id) + 0.001);
-    if (d >= 127.0) d = 128.0;
-    c = floor((c * (128.0 - d) + fogc.rgb * d) / 128.0);
+    /* how much fog there is at each depth is in the table (rsx_gx.c, fog_line), 0..128; fogp: where in it by W, by Z, and its start */
+    float d = tex2D(fogt, float2(dot(float3(at.y, cz.w, 1.0), fogp.xyz), 0.5)).r * (255.0 / 128.0);
+    c = floor(c + (fogc.rgb - c) * d + 0.002);
 #endif
-    c = c / 255.0;
-#if PASS == 1
-    return float4(c, max(sa / 31.0, 1.0 / 255.0));
-#elif PASS == 3
-    return float4(c, ta < 0.5 ? 0.0 : max(sa / 31.0, 1.0 / 255.0));
+    /* the colour and its alpha in one go: worked out one after the other, cgcomp made the alpha in the finished colour's red
+       (build.py, colour_whole, looks for that) */
+#if PASS == 1 || PASS == 3
+    float4 o = max(float4(c, sa) * float4(1.0 / 255.0, 1.0 / 255.0, 1.0 / 255.0, 1.0 / 31.0), float4(0, 0, 0, 1.0 / 255.0));
+#if PASS == 3
+    if (ta < 0.5) o.a = 0;
+#endif
+    return o;
 #else
-    return float4(c, 1.0);
+    return float4(c / 255.0, 1.0);
 #endif
 }

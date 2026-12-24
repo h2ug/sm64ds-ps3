@@ -15,6 +15,9 @@ u32 ps3_heap_mb(void);                   /* behind the program's data and heap, 
 
 /* rsx_gx.c */
 void rsx_gx_report(void);
+enum { CLK_3D, CLK_COMPOSE, CLK_SCREEN, CLK_KINDS };
+void rsx_clock_begin(int kind);          /* the chip notes its own time around a part of a picture (SM64_HOST_GPU_CLOCK=1) */
+void rsx_clock_end(void);
 
 /* port_ps3.c */
 struct _gcmCtxData *ps3_rsx(void);       /* the chip's command buffer, NULL without a screen */
@@ -26,7 +29,8 @@ u32 ps3_page_turn(const u32 *px, u32 w, u32 h);   /* a page outside the game (fi
 int ps3_closing(void);                   /* the system wants the program to end */
 u32 ps3_sound_dry(void);                 /* blocks of sound that had nothing to play, so far */
 double ps3_flip_wait(void);               /* waits until there is room for one more picture; the milliseconds it took */
-void ps3_show_surface(u32 src_at, u32 pitch, u32 sw, u32 sh, s32 dx, s32 dy, s32 dw, s32 dh, int idle);   /* a picture in chip memory to the screen, and flips */
+enum { SHOW_IDLE = 1, SHOW_MORE = 2 };   /* the 3D engine drew it: wait for that first; another picture follows into the same screen */
+void ps3_show_surface(u32 src_at, u32 pitch, u32 sw, u32 sh, s32 dx, s32 dy, s32 dw, s32 dh, int how);   /* a picture in chip memory to the screen, and flips */
 void ps3_row_copy(u32 *dst, u32 a, u32 n);   /* n pixels from the module's address a (they lie backwards) into dst */
 void ps3_out_note(double waited);          /* the screen statistics: one more picture, this long waited */
 int ps3_chip_gone(void);                   /* ps3_chip_dead was called */

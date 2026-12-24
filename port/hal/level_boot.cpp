@@ -2157,6 +2157,7 @@ void _Z21LoadStarCameraObjectsRN11LVL_Overlay11ObjSubTableEaj(void *, int, unsig
 
 }  /* extern "C" */
 
+extern "C" int port_two(void);                        /* hal/two_players.cpp */
 static void port_load0(void *t, int a, unsigned b)
 { port_loader_enter(0, t); _Z19LoadStandardObjectsRN11LVL_Overlay11ObjSubTableEaj(t, a, b); }
 /* run mg16 lane MP3: the spawn loop's own inputs, declared here because the
@@ -2302,7 +2303,7 @@ static void port_load1(void *t, int a, unsigned b)
     const int want_players = (int)gNumPlayers;
     {
         const int have_records = (int)((const unsigned char *)t)[1] - (int)b;
-        int fit = have_records < 1 ? 1 : have_records;
+        int fit = port_two() ? 2 : have_records < 1 ? 1 : have_records;   /* two players: both from the one record */
         if (want_players > fit)
             gNumPlayers = (unsigned char)fit;
     }
@@ -4179,8 +4180,9 @@ static int __fastcall ps_binit(void *s, void *)
 { return _ZN8dActor_c19BeforeInitResourcesEv(s); }
 static void __fastcall ps_ainit(void *s, void *, unsigned a)
 { _ZN8dActor_c18AfterInitResourcesEj(s, a); }
+extern "C" int two_player_behavior(void *s);          /* hal/two_players.cpp: hal_player_behavior, for either of two players */
 static int __fastcall ps_behavior(void *s, void *)
-{ return hal_player_behavior(s); }
+{ return two_player_behavior(s); }
 /* Slots 7 and 8, read out of ov002's own _ZTV7daPly_c at 0x0210a83c with its
    relocation table applied: 0x02010fd4 = Actor::BeforeBehavior and 0x02010fc8
    = Actor::AfterBehavior. The second is a `ldr ip,[pc]; bx ip' veneer onto
@@ -5260,7 +5262,7 @@ static void port_a2_seat_body(int make_stage)
        keeps player 0's body by; the per-player input gate stays clear. */
     data_0209fc68[0] = 0;
     SetNumPlayers(1);
-    gNumPlayers = 1;
+    gNumPlayers = port_two() ? 2 : 1;
     gLocalPlayerId = (unsigned char)func_0203da9c();
     /* data_0209caa0[0x41], which is byte 0xf of data_0209cad2 -- the third
        symbol of the run. Spelled at its owner rather than as an index past

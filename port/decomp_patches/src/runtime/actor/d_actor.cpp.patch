@@ -1,7 +1,16 @@
 diff --git a/src/runtime/actor/d_actor.cpp b/src/runtime/actor/d_actor.cpp
 --- a/src/runtime/actor/d_actor.cpp
 +++ b/src/runtime/actor/d_actor.cpp
-@@ -196,6 +196,170 @@
+@@ -183,6 +183,8 @@
+ }
+ 
+ extern int data_0209fc68;
++extern "C" int port_two(void);
++#define SESSION (data_0209fc68 != 0 || port_two())
+ /* nonzero forces the actor to think anyway */
+ extern Matrix4x3 data_0209b3ec;
+ /* world -> camera */
+@@ -196,6 +198,170 @@
  /* This frame's actor update mask, copied from gNextActorUpdateMask; see
     ACTOR_UPDATE_MASK_STAGE_ENDING in dActor_c.h. */
  extern u32 gActorUpdateMask;
@@ -172,7 +181,7 @@ diff --git a/src/runtime/actor/d_actor.cpp b/src/runtime/actor/d_actor.cpp
  
  /* Culls the actor for this frame: flags 0x38 plus a far-away camera position
     when its area is hidden or the dClipper rejects it, then the pause and
-@@ -206,6 +370,9 @@
+@@ -206,6 +372,9 @@
          return 0;
  
      data_0209b458 = 0;
@@ -182,19 +191,19 @@ diff --git a/src/runtime/actor/d_actor.cpp b/src/runtime/actor/d_actor.cpp
  
      signed char areaId = mAreaId;
      if (areaId >= 0 && !IsAreaShowing(areaId)) {
-@@ -213,8 +380,10 @@
+@@ -213,8 +382,10 @@
          mCamSpacePosX = 0x7fffffff;
          mCamSpacePosY = 0x7fffffff;
          mCamSpacePosZ = 0x7fffffff;
 -        if (data_0209fc68 == 0 || (mFlags & 0x10000))
-+        if (data_0209fc68 == 0 || (mFlags & 0x10000)) {
++        if (!SESSION || (mFlags & 0x10000)) {
 +            HOST_WAKE(this, 0);
              return 0;
 +        }
      } else {
          if (mClipRadius != 0) {
              Vector3 tmp;
-@@ -228,10 +397,30 @@
+@@ -228,10 +399,30 @@
              int thresh = mClipDistance;
              if (data_0209f274)
                  thresh <<= 1;
@@ -226,7 +235,7 @@ diff --git a/src/runtime/actor/d_actor.cpp b/src/runtime/actor/d_actor.cpp
              } else {
                  mFlags &= ~0x38;
                  if (r > mFarDistance)
-@@ -242,11 +431,14 @@
+@@ -242,11 +433,14 @@
          }
      }
  
@@ -234,7 +243,7 @@ diff --git a/src/runtime/actor/d_actor.cpp b/src/runtime/actor/d_actor.cpp
 +    if (((PAUSE_THINK_BYTE | data_0209f20c | gVsExitScreenActive) & 0xff) != 0 ||
          (((mFlags & 9) == 9 || (gActorUpdateMask != 0 && (mFlags & gActorUpdateMask) == 0)) &&
 -         data_0209fc68 == 0))
-+         data_0209fc68 == 0)) {
++         !SESSION)) {
 +        HOST_WAKE(this, 0);
          return 0;
 +    }
@@ -243,9 +252,42 @@ diff --git a/src/runtime/actor/d_actor.cpp b/src/runtime/actor/d_actor.cpp
      mPrevPosX = mPosX;
      mPrevPosY = mPosY;
      mPrevPosZ = mPosZ;
-@@ -268,8 +460,19 @@
+@@ -258,6 +452,30 @@
+     fBase_c::AfterBehavior(vfSuccess);
+ }
+ 
++/* Two players, two views (port/hal/two_players.cpp): what BeforeBehavior asked of the view, asked again of the one about to be drawn */
++static void HostSeeNow(dActor_c *a)
++{
++    HOST_DRAW_BYTE(a) = 0;
++    if (a->mAreaId >= 0 && !IsAreaShowing(a->mAreaId)) {
++        a->mFlags |= 0x38; a->mCamSpacePosX = a->mCamSpacePosY = a->mCamSpacePosZ = 0x7fffffff;
++        return;
++    }
++    if (a->mClipRadius != 0) {
++        Vector3 tmp;
++        tmp.x = a->mPosX >> 3; tmp.y = (a->mPosY + a->mClipOffsetY) >> 3; tmp.z = a->mPosZ >> 3;
++        MTX_MultVec43(&tmp, &data_0209b3ec, &a->mCamSpacePos);
++    }
++    if (!(a->mFlags & 0x10003)) { a->mFlags &= ~0x38; return; }
++    int r = data_0209f43c.ClipSphere(a->mCamSpacePos, a->mClipRadius, &a->mClipResult), thresh = a->mClipDistance;
++    if (data_0209f274) thresh <<= 1;
++    if (r > thresh) {
++        const int rw = HostWidenUpdate(a, r, thresh, &a->mCamSpacePos, a->mClipRadius);
++        if (rw != 0x7fffffff && !((a->mFlags & 0x20) && !HostWouldThink(a))) r = thresh = rw;
++    }
++    if (r > thresh) { a->mFlags |= 0x18; HostWidenDraw(a, r, thresh, &a->mCamSpacePos, a->mClipRadius); }
++    else { a->mFlags &= ~0x38; if (r > a->mFarDistance) a->mFlags |= 0x10; }
++}
++
+ /* Skips render when the area is not showing (0x20), or when the actor is off
+    screen (0x08) and mFlags has the profile's 0x02 skip-render bit. */
+ int dActor_c::BeforeRender()
+@@ -267,9 +485,21 @@
+     if (!fBase_c::BeforeRender())
          return 0;
  
++    if (port_two()) HostSeeNow(this);
      flags = mFlags;
 +#ifdef _MSC_VER
 +    if ((flags & 0x20) && HOST_DRAW_BYTE(this) != 2)     /* 2 = the host's draw distance saw the area showing past a stale 0x20 */
@@ -263,3 +305,12 @@ diff --git a/src/runtime/actor/d_actor.cpp b/src/runtime/actor/d_actor.cpp
      return 1;
  }
  
+@@ -1224,7 +1454,7 @@
+ /* True only while the actor is off screen (mFlags 0x08), nothing forces it to
+    think, and the closest player is at least threshold away. */
+ int dActor_c::IsTooFarAwayFromPlayer(fx32 threshold) {
+-    if (data_0209fc68 == 0) {
++    if (!SESSION) {
+         int offScreen = (mFlags & 8) != 0;
+         if (offScreen != 0) {
+             if (DistToCPlayer() >= threshold)

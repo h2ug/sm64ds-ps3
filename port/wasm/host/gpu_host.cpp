@@ -52,6 +52,14 @@ int card_ok()
     return port_host_gpu_card_ok() ? 1 : 0;
 }
 
+template <class T> void mask_in(T &to, const Card &from)
+{
+    to.mask = from.mask;
+    to.mask_stride = from.mask_stride;
+    to.shown3d = from.shown3d;
+    to.clear_opaque = from.clear_opaque;
+}
+
 int backend(const ntr::GxGpuFrame *f)
 {
     if (!f) return 0;
@@ -69,10 +77,7 @@ int backend(const ntr::GxGpuFrame *f)
         s.outside_argb = f->outside_argb;
         s.fade = g_card.e256;
         s.white = g_card.white;
-        s.mask = g_card.mask;
-        s.mask_stride = g_card.mask_stride;
-        s.shown3d = g_card.shown3d;
-        s.clear_opaque = g_card.clear_opaque;
+        mask_in(s, g_card);
         const int ok = port_host_gpu_settle(&s);
         g_kept = 0;
         std::memset(&g_card, 0, sizeof g_card);
@@ -188,8 +193,7 @@ extern "C" int port_gpu_card_fade_recorded(void) { return g_kept && g_card.e256 
 extern "C" int port_gpu_present_card_frame(void *, const void *fb, int stride, int w, int h, int dx, int dy, int dw, int dh, int, int,
                                            double, int)
 {
-    /* a brightness mask limits the fade pixel by pixel: that is the processor's work */
-    if (!g_kept || !fb || w != g_kept_w || h != g_kept_h || g_card.mask) return 0;
+    if (!g_kept || !fb || w != g_kept_w || h != g_kept_h) return 0;
     PortGpuCard c;
     std::memset(&c, 0, sizeof c);
     c.fb = (const uint32_t *)fb;
@@ -199,6 +203,7 @@ extern "C" int port_gpu_present_card_frame(void *, const void *fb, int stride, i
     c.dst[0] = dx; c.dst[1] = dy; c.dst[2] = dw; c.dst[3] = dh;
     c.fade = g_card.e256;
     c.white = g_card.white;
+    mask_in(c, g_card);
     return port_wasm_present_card(&c);
 }
 
@@ -206,18 +211,18 @@ extern "C" int port_gpu_present_card_frame(void *, const void *fb, int stride, i
    hal/gpu_raster.h's held pictures (runs CARDSM1 and GPUINTERP1 of the PC's card): a level's tick held on the chip is composed into
    held target 1 as soon as its 2D is done (port_tests walk_window ip_retire_tick), each picture between two ticks into target 2 with
    the same tick's overlay, and a picture is shown from its target. A view is the slot number. What the chip here does not do (the
-   HUD's glide, a dialogue box's line scroll or its opening, a brightness mask) is refused, and the module does that picture on the
+   HUD's glide, a dialogue box's line scroll or its opening) is refused, and the module does that picture on the
    processor as before. */
 namespace {
 struct Held {
     int ok[3];                          /* the target holds this tick's / this picture's composite */
-    int tick_e256, tick_white;          /* the tick's own fade, for the pictures between (port_gpu_card_inter_fade_off) */
+    Card tick;                          /* the tick's own fade and mask, for the pictures between */
     int inter_on, inter_e256, inter_white;
     int refuse_cut, refuse_glide, refuse_scroll;
 };
 Held g_held;
 
-void *held_compose(const unsigned int *overlay, int stride_px, int slot, int e256, int white)
+void *held_compose(const unsigned int *overlay, int stride_px, int slot, const Card &say)
 {
     if (!g_kept || !overlay) return nullptr;
     PortGpuCompose c;
@@ -226,9 +231,10 @@ void *held_compose(const unsigned int *overlay, int stride_px, int slot, int e25
     c.stride = stride_px;
     c.w = g_kept_w;
     c.h = g_kept_h;
-    c.fade = e256;
-    c.white = white;
+    c.fade = say.e256;
+    c.white = say.white;
     c.slot = slot;
+    mask_in(c, say);
     if (!port_host_gpu_compose(&c)) return nullptr;
     g_held.ok[slot] = 1;
     return (void *)(uintptr_t)slot;
@@ -238,10 +244,9 @@ void *held_compose(const unsigned int *overlay, int stride_px, int slot, int e25
 extern "C" void *port_gpu_card_compose(const unsigned int *overlay, int stride_px)
 {
     g_held.ok[1] = g_held.ok[2] = 0;
-    if (!card_ok() || g_card.mask) return nullptr;    /* the brightness mask is the processor's work */
-    g_held.tick_e256 = g_card.e256;
-    g_held.tick_white = g_card.white;
-    return held_compose(overlay, stride_px, 1, g_card.e256, g_card.white);
+    if (!card_ok()) return nullptr;
+    g_held.tick = g_card;
+    return held_compose(overlay, stride_px, 1, g_card);
 }
 
 extern "C" void *port_gpu_card_retained_view(int slot)
@@ -253,9 +258,12 @@ extern "C" void *port_gpu_card_compose_inter(const unsigned int *overlay, int st
 {
     g_held.ok[2] = 0;
     if (!card_ok() || !g_held.ok[1] || g_held.refuse_cut || g_held.refuse_glide || g_held.refuse_scroll) return nullptr;
-    const int e = g_held.inter_on ? g_held.inter_e256 : g_held.tick_e256;
-    const int w = g_held.inter_on ? g_held.inter_white : g_held.tick_white;
-    return held_compose(overlay, stride_px, 2, e, w);
+    Card say = g_held.tick;
+    if (g_held.inter_on) {
+        say.e256 = g_held.inter_e256;
+        say.white = g_held.inter_white;
+    }
+    return held_compose(overlay, stride_px, 2, say);
 }
 
 extern "C" void port_gpu_card_inter_fade(int evy, int white)
@@ -289,6 +297,42 @@ extern "C" int port_gpu_present_retained_frame(void *, const void *view, int src
     sh.w = src_w;
     sh.h = src_h;
     sh.dst[0] = dst_x; sh.dst[1] = dst_y; sh.dst[2] = dst_w; sh.dst[3] = dst_h;
+    return port_wasm_present_held(&sh);
+}
+
+/* ---- TWO PLAYERS (tests/walk_window.cpp two_second_view) --------------------------------------------------------------------------
+   Each step's two pictures wait in the held targets, player 1's in 1 and player 2's in 2, and go up side by side in one swap.
+   finished 0: the 2D of a picture whose 3D is on the chip; 1: a whole picture, which the processor finished. 0 when the host has no
+   such targets, or this picture is the processor's work. */
+extern "C" int port_gpu_two_hold(const unsigned int *fb, int stride_px, int w, int h, int slot, int finished)
+{
+    g_held.ok[slot] = 0;
+    if (!card_ok() || !fb || (slot != 1 && slot != 2)) return 0;
+    if (!finished) return held_compose(fb, stride_px, slot, g_card) ? 1 : 0;
+    PortGpuCompose c;
+    std::memset(&c, 0, sizeof c);
+    c.fb = (const uint32_t *)fb;
+    c.stride = stride_px;
+    c.w = w;
+    c.h = h;
+    c.slot = slot | PORT_GPU_FINISHED;
+    if (!port_host_gpu_compose(&c)) return 0;
+    g_held.ok[slot] = 1;
+    return 1;
+}
+
+extern "C" int port_gpu_two_show(int w, int h, const int left[4], const int right[4])
+{
+    if (!g_held.ok[1] || !g_held.ok[2]) return 0;
+    PortGpuShow sh;
+    std::memset(&sh, 0, sizeof sh);
+    sh.w = w;
+    sh.h = h;
+    sh.slot = 1 | PORT_GPU_MORE;
+    for (int i = 0; i < 4; ++i) sh.dst[i] = left[i];
+    if (!port_wasm_present_held(&sh)) return 0;
+    sh.slot = 2;
+    for (int i = 0; i < 4; ++i) sh.dst[i] = right[i];
     return port_wasm_present_held(&sh);
 }
 

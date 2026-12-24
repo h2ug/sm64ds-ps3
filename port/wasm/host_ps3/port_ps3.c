@@ -434,15 +434,18 @@ static int g_shown;   /* a picture has been flipped to (ps3_show_surface): a rep
 static s32 scale_to(s32 v, s32 from, s32 to) { return (s32)((s64)v * to / from); }
 
 /* A finished picture in the chip's memory (src_at, pitch; sw x sh) goes to the screen in the window's rectangle dx, dy, dw, dh and is
-   flipped to. idle: the chip's 3D engine drew it, and has to be done before the transfer engine reads it. */
-void ps3_show_surface(u32 src_at, u32 pitch, u32 sw, u32 sh, s32 dx, s32 dy, s32 dw, s32 dh, int idle)
+   flipped to. how: SHOW_IDLE, the chip's 3D engine drew it, and has to be done before the transfer engine reads it; SHOW_MORE, it is
+   the first of two side by side (two players), and the second one flips. */
+void ps3_show_surface(u32 src_at, u32 pitch, u32 sw, u32 sh, s32 dx, s32 dy, s32 dw, s32 dh, int how)
 {
+    static int second;      /* the first of two is in this screen already */
     ps3_room(128);
     s32 d[4] = {scale_to((s32)dx, g_win_w, (s32)g_sw), scale_to((s32)dy, g_win_h, (s32)g_sh),
                 scale_to((s32)dw, g_win_w, (s32)g_sw), scale_to((s32)dh, g_win_h, (s32)g_sh)};
-    if (memcmp(g_dst[g_back], d, sizeof d)) {
+    const s32 key[4] = {d[0], d[1], how & SHOW_MORE ? -d[2] : d[2], d[3]};     /* two: told by the first one's place */
+    if (!second && memcmp(g_dst[g_back], key, sizeof key)) {
         memset(g_screen[g_back], 0, g_sw * g_sh * 4);
-        memcpy(g_dst[g_back], d, sizeof d);
+        memcpy(g_dst[g_back], key, sizeof key);
     }
     gcmTransferScale s;
     gcmTransferSurface to;
@@ -469,9 +472,13 @@ void ps3_show_surface(u32 src_at, u32 pitch, u32 sw, u32 sh, s32 dx, s32 dy, s32
     to.format = GCM_TRANSFER_SURFACE_FORMAT_A8R8G8B8;
     to.pitch = (u16)(g_sw * 4);
     to.offset = g_screen_at[g_back];
-    if (idle) rsxSetWaitForIdle(g_ctx);   /* the 3D engine is done with the picture before the transfer engine reads it */
+    if (how & SHOW_IDLE) rsxSetWaitForIdle(g_ctx);   /* the 3D engine is done with the picture before the transfer engine reads it */
+    rsx_clock_begin(CLK_SCREEN);
     rsxSetTransferScaleMode(g_ctx, GCM_TRANSFER_LOCAL_TO_LOCAL, GCM_TRANSFER_SURFACE);
     rsxSetTransferScaleSurface(g_ctx, &s, &to);
+    rsx_clock_end();
+    second = how & SHOW_MORE;
+    if (second) return;
     flip();
     g_shown = 1;
 }
@@ -638,8 +645,8 @@ static uint32_t buttons(const padData *d)
     return b;
 }
 
-/* all of them together, as things stand now; 0: there is none */
-static int pads_look(uint32_t *b, int *l2, int *r2, int16_t l[2], int16_t r[2])
+/* all of them together (only < 0), or the only-th connected one, as things stand now; 0: there is none */
+static int pads_look(int only, uint32_t *b, int *l2, int *r2, int16_t l[2], int16_t r[2])
 {
     if (!g_pads_on) {
         g_pads_on = 1;
@@ -648,7 +655,7 @@ static int pads_look(uint32_t *b, int *l2, int *r2, int16_t l[2], int16_t r[2])
     padInfo2 info;
     memset(&info, 0, sizeof info);
     if (ioPadGetInfo2(&info)) return 0;
-    int any = 0;
+    int any = 0, nth = 0;
     for (u32 i = 0; i < MAX_PORT_NUM; ++i) {
         int on = info.port_status[i] & 1;
         if (on != g_pad[i].on) {
@@ -657,11 +664,12 @@ static int pads_look(uint32_t *b, int *l2, int *r2, int16_t l[2], int16_t r[2])
             host_log("[ps3] controller %u: %s, type %u\n", (unsigned)i + 1, on ? "here" : "gone", (unsigned)info.device_type[i]);
         }
         if (!on) continue;
-        any = 1;
         padData d;
         memset(&d, 0, sizeof d);
         if (!ioPadGetData(i, &d) && d.len > 0) g_pad[i].is = d;
         if (g_menu || (info.info & 1)) pad_rest(&g_pad[i].is);   /* the system's own menu has the pads */
+        if (only >= 0 && nth++ != only) continue;
+        any = 1;
         const padData *s = &g_pad[i].is;
         *b |= buttons(s);
         *l2 |= s->BTN_L2;
@@ -677,18 +685,19 @@ u32 w2c_port_pad_read(P *p, u32 index, u32 out)
     (void)p;
     if (!mem_ok(out, 20)) return 0;
     mem_zero(out, 20);
-    if (index != 0) return 0;
+    const int only = index >= 16 ? (int)index - 16 : -1;       /* port_host.h, PORT_PAD_ALONE */
+    if (index != 0 && only < 0) return 0;
     uint32_t b = 0;
     int l2 = 0, r2 = 0;
     int16_t l[2] = {0, 0}, r[2] = {0, 0};
-    if (aid_pad(0, &b, &l[0], &l[1])) {
+    if (only < 2 && aid_pad(only > 0 ? only : 0, &b, &l[0], &l[1])) {
         st32(out + 0, 1);
         st32(out + 4, b);
         st16(out + 12, (uint16_t)l[0]);
         st16(out + 14, (uint16_t)l[1]);
         return 1;
     }
-    if (!pads_look(&b, &l2, &r2, l, r)) return 0;
+    if (!pads_look(only, &b, &l2, &r2, l, r)) return 0;
     st32(out + 0, 1);
     st32(out + 4, b);
     st8(out + 8, l2 ? 255 : 0);
@@ -719,7 +728,7 @@ u32 ps3_page_turn(const u32 *px, u32 w, u32 h)
     uint32_t b = 0;
     int l2 = 0, r2 = 0;
     int16_t l[2] = {0, 0}, r[2] = {0, 0};
-    if (!aid_pad(0, &b, &l[0], &l[1])) pads_look(&b, &l2, &r2, l, r);
+    if (!aid_pad(0, &b, &l[0], &l[1])) pads_look(-1, &b, &l2, &r2, l, r);
     return b | (l[1] > 16000 ? 0x0001 : l[1] < -16000 ? 0x0002 : 0);
 }
 

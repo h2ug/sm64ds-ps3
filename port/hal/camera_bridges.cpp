@@ -222,12 +222,14 @@ extern "C" int port_cam_turn_quiet(void *cam)
     return 1;
 }
 
+extern "C" void two_cam_behavior(void *cam);          /* hal/two_players.cpp: the second player's camera, inert without one */
 static int __fastcall cs_frame_behavior(void *s, void *)
 {
     if (port_actor_frame_camera_rom()) {
         const int r = _ZN9dCamera_c8BehaviorEv(s);
         if (port_level_camera_behavior_hook)
             port_level_camera_behavior_hook(s);
+        two_cam_behavior(s);
         return r;
     }
     return 1;

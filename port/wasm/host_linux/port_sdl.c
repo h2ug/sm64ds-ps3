@@ -583,10 +583,12 @@ u32 w2c_port_pad_read(P *p, u32 index, u32 out)
     (void)p;
     if (!mem_ok(out, 20)) return 0;
     mem_zero(out, 20);
-    if (index) return 0;
+    const int only = index >= 16 ? (int)index - 16 : -1;       /* port_host.h, PORT_PAD_ALONE */
+    if ((index && only < 0) || only > 1) return 0;
     CoopPad c;
     devices();
-    coop_pad(&c);
+    if (only >= 0) pad_now(only, &c);
+    else coop_pad(&c);
     if (!c.connected) return 0;
     st32(out + 0, 1);
     st32(out + 4, c.buttons);
