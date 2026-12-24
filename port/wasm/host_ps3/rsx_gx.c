@@ -31,6 +31,7 @@
 #include "ps3.h"
 #include "testaid.h"
 #include "rsx_shaders.h"   /* build.py: gx.vcg and gx.fcg */
+#include "spu/job.h"
 
 #define MAX_W 1376
 #define MAX_H 768
@@ -39,7 +40,8 @@
                                       and 8 for each held target's (QUAD + 8 * slot: gpu_compose), so no compose rewrites a quad the chip
                                       may still have to draw */
 #define LABEL 200
-#define WDEPTH (1.0f / 256.0f)
+#define WDEPTH GEO_WDEPTH
+#define GEO_AT (VERTS / 2)         /* an SPU's vertices (gpu_geo): behind most pictures' own, which the chip may still be drawing */
 #define TEX_MAX 2048               /* a power of two */
 
 /* GxTriangle and GxVertex (gpu_host.cpp checks these) */
@@ -62,6 +64,7 @@ typedef struct {
     u32 fog_offset, fog_rgb[3], fog_tab, retired;
     s32 nretired;
     s32 keep;
+    s32 geo;
 } Frame;
 
 enum { P_OPAQUE, P_TL, P_TLOP, P_SHADOW };
@@ -84,7 +87,7 @@ static Prog g_prog[4][5][2];       /* pass; no toon, toon, smooth toon, highligh
 static void *g_vp_code;
 static Tex g_tex[TEX_MAX];
 static u32 g_ntex, g_gen, g_tex_bytes;
-static u32 g_label, g_frame;
+static u32 g_label, g_frame, g_top; /* g_top: where the last picture's vertices end */
 /* THE PICTURE KEPT ON THE CHIP (port_host.h, PortGpuCard). on: the 3D of the last picture lies in the target, nothing was copied back,
    and the target stays as it was drawn until the next picture: every present composes from it again, and a settle reads it. */
 static struct { int on; s32 w, h; u32 clear; } g_keep;
@@ -497,6 +500,46 @@ static Draw *draw_new(void)
     return &g_draw[g_ndraw++];
 }
 
+/* The draw that triangles with this state belong to, from vertex n on: d, the last one, if it is drawn alike and ends there,
+   or a new one. plain: no shadow and nothing translucent has been met, so nobody asks for an opaque one's ID. */
+static inline Draw *draw_for(const Frame *f, Draw *d, u32 n, int pass, int mode, int pid, int alpha, int eq, int fog, int dw, int wrap,
+                             const Tex *x, int plain)
+{
+    const int mask = mode == 3 && !pid;
+    u8 kind = !pass ? K_OPAQUE : mode == 3 ? mask ? K_MASK : K_SHADOW : alpha == 0 || alpha >= 31 ? K_TLOP : K_TL;
+    u8 toon = mode == 2 && f->toon ? f->toon == 1 ? 1 : 3 : 0;
+    if (toon && f->toon_blend && f32at(f->toon_blend + 31 * 4) > 0.5f) ++toon;
+    fog = f->fog && kind <= K_TLOP && fog;
+    eq = mode != 3 && eq;
+    dw = kind <= K_TLOP && dw;
+    if (!x) wrap = 0;
+    if (kind == K_OPAQUE && plain) pid = 0;
+    if (d && d->kind == kind && d->prog == toon && d->fog == fog && d->eq == eq && d->dw == dw && d->pid == pid && d->wrap == wrap && d->t == x &&
+        d->first + d->count == n)
+        return d;
+    if (!(d = draw_new())) return NULL;
+    d->kind = kind; d->prog = toon; d->fog = (u8)fog; d->eq = (u8)eq; d->dw = (u8)dw; d->pid = (u8)pid; d->wrap = (u8)wrap;
+    d->t = x;
+    d->first = n;
+    return d;
+}
+
+/* the mask taken off the whole picture: a triangle that covers it, at vertex n */
+static int draw_clear(u32 n)
+{
+    static const float big[3][2] = {{-1, 1}, {3, 1}, {-1, -3}};
+    Draw *d = draw_new();
+    if (!d) return 0;
+    for (int k = 0; k < 3; ++k) {
+        Vert v = {big[k][0], big[k][1], 0.5f, 1, 0, 0, 0, 0, 0, 31, 0};
+        g_vtx[n + k] = v;
+    }
+    d->kind = K_CLEAR;
+    d->first = n;
+    d->count = 3;
+    return 1;
+}
+
 /* The list as vertices and runs of triangles that are drawn alike; 0 if it can't be drawn here. */
 static int list_make(const Frame *f, int *shadows)
 {
@@ -524,15 +567,7 @@ static int list_make(const Frame *f, int *shadows)
             int mask = mode == 3 && !pid;
             if (pass) {
                 if (mask && !was_mask && groups++) {
-                    if (n + 3 > QUAD || !(d = draw_new())) return 0;
-                    static const float big[3][2] = {{-1, 1}, {3, 1}, {-1, -3}};
-                    for (int k = 0; k < 3; ++k) {
-                        Vert v = {big[k][0], big[k][1], 0.5f, 1, 0, 0, 0, 0, 0, 31, 0};
-                        g_vtx[n + k] = v;
-                    }
-                    d->kind = K_CLEAR;
-                    d->first = n;
-                    d->count = 3;
+                    if (n + 3 > QUAD || !draw_clear(n)) return 0;
                     n += 3;
                     d = NULL;
                 }
@@ -552,28 +587,166 @@ static int list_make(const Frame *f, int *shadows)
                     if (!x) return 0;
                 }
             }
-            u8 alpha = ld8(t + T_ALPHA);
-            u8 kind = !pass ? K_OPAQUE : mode == 3 ? mask ? K_MASK : K_SHADOW : alpha == 0 || alpha >= 31 ? K_TLOP : K_TL;
-            u8 toon = mode == 2 && f->toon ? f->toon == 1 ? 1 : 3 : 0;
-            if (toon && f->toon_blend && f32at(f->toon_blend + 31 * 4) > 0.5f) ++toon;
-            u8 fog = f->fog && kind <= K_TLOP && ld8(t + T_FOG);
-            u8 eq = mode != 3 && ld8(t + T_EQ), dw = kind <= K_TLOP && ld8(t + T_DTL), wrap = x ? ld8(t + T_WRAP) : 0;
-            u8 p = kind == K_OPAQUE && !*shadows && !later ? 0 : (u8)pid;
-            if (!d || d->kind != kind || d->prog != toon || d->fog != fog || d->eq != eq || d->dw != dw || d->pid != p ||
-                d->wrap != wrap || d->t != x) {
-                if (!(d = draw_new())) return 0;
-                d->kind = kind; d->prog = toon; d->fog = fog; d->eq = eq; d->dw = dw; d->pid = p; d->wrap = wrap;
-                d->t = x;
-                d->first = n;
-            }
-            if (n + 3 > QUAD) return 0;
+            const int eq = mode != 3 && ld8(t + T_EQ);
+            d = draw_for(f, d, n, pass, mode, pid, ld8(t + T_ALPHA), eq, ld8(t + T_FOG), ld8(t + T_DTL), ld8(t + T_WRAP), x, !*shadows && !later);
+            if (!d || n + 3 > QUAD) return 0;
             tri_put(f, t, &g_vtx[n], x, eq, mask, iw, ih);
             n += 3;
             d->count += 3;
         }
     }
     g_st.tris += n / 3;
+    g_top = n;
     return 1;
+}
+
+/* ---- the vertices an SPU made (port_host.h, PortGpuGeo; spu/geo.c) */
+typedef struct { u32 first, attr, bind, seen; } Run;
+static Run g_run[GEO_RUNS + 2] __attribute__((aligned(128)));
+static GeoJob g_geo __attribute__((aligned(128)));
+static struct { u32 n, refused[GEO_ROOM + 1], tris, far, none; float px, w, uv, z; int col; } g_gst;
+
+/* list_make for them: whole runs of triangles, in the order they were sent, so the same draws in the same order */
+static int geo_make(const Frame *f, int *shadows)
+{
+    const u32 n = g_run[0].first;
+    int was_mask = 0, groups = 0, later = 0;
+    g_ndraw = 0;
+    for (int pass = 0; pass < 2; ++pass) {
+        Draw *d = NULL;
+        if (pass && !later) break;
+        for (const Run *r = g_run + 1; r <= g_run + n; ++r) {
+            if (r[1].seen == r->seen) continue;                /* all behind the camera: the list has none of them */
+            const u32 a = r->attr, b = r->bind == ~0u ? 0 : g_geo.binds + 28 * r->bind, count = r[1].first - r->first;   /* b: IpBind */
+            const u32 tex = b ? ld32(b) : 0, fmt = b ? ld32(b + 20) >> 26 & 7 : 0;
+            const int mode = a >> 4 & 3, pid = a >> 24 & 63, alpha = a >> 16 & 31, mask = mode == 3 && !pid;
+            const int tl = (alpha >= 1 && alpha <= 30) || (tex && (fmt == 1 || fmt == 6)) || mode == 3;   /* gx.cpp, fill_tri_state */
+            if (tl != pass) {
+                later |= tl;
+                if (tl && mode == 3) *shadows = 1;
+                continue;
+            }
+            if (mask && !was_mask && groups++ && !draw_clear(QUAD - 3)) return 0;
+            was_mask = mask;
+            if (!count) continue;
+            const Tex *x = NULL;
+            if (tex && !mask && (s32)ld32(b + 4) > 0 && (s32)ld32(b + 8) > 0) {
+                const u32 id = ld32(b + 16);
+                if (!id || !(x = tex_get(id, tex, ld32(b + 4), ld32(b + 8)))) return 0;
+            }
+            d = draw_for(f, d, GEO_AT + r->first, pass, mode, pid, alpha, a >> 14 & 1, a >> 15 & 1, a >> 11 & 1, b ? ld8(b + 12) : 0, x,
+                         !*shadows && !later);
+            if (!d) return 0;
+            d->count += count;
+        }
+    }
+    g_st.tris += g_run[0].attr / 3;
+    g_top = GEO_AT + g_run[0].attr;
+    return 1;
+}
+
+/* SM64DS_GEO=2: both ways have made the picture. The same triangles, drawn alike, in the same order? One that only one of them
+   drops for having no area is passed over. */
+typedef struct { const Draw *d, *end; u32 i; } Walk;
+static const Vert *walk(Walk *w)                /* the next triangle */
+{
+    while (w->d < w->end && w->i >= w->d->count) ++w->d, w->i = 0;
+    return w->d < w->end ? g_vtx + w->d->first + w->i : NULL;
+}
+static float walk_area(const Vert *v, float sx, float sy)      /* twice its pixels, as seen from the eye (walk_same) */
+{
+    double c[3][3];
+    for (int k = 0; k < 3; ++k) {
+        const double big = fmaxf(fabsf(v[k].w), fmaxf(fabsf(v[k].x), fabsf(v[k].y)));
+        c[k][0] = v[k].x / big; c[k][1] = v[k].y / big; c[k][2] = v[k].w / big;
+    }
+    return (float)fabs(c[0][0] * (c[1][1] * c[2][2] - c[1][2] * c[2][1]) - c[0][1] * (c[1][0] * c[2][2] - c[1][2] * c[2][0]) +
+                       c[0][2] * (c[1][0] * c[2][1] - c[1][1] * c[2][0])) * sx * sy;
+}
+/* are two triangles as good as the same? With note, the worst difference of those that are */
+static int walk_same(const Walk *a, const Vert *v, const Walk *b, const Vert *u, float sx, int note)
+{
+    if (!v || !u) return !v && !u;
+    const Draw *d = a->d, *e = b->d;
+    if (d->kind != e->kind || d->prog != e->prog || d->fog != e->fog || d->eq != e->eq || d->dw != e->dw || d->pid != e->pid || d->wrap != e->wrap || d->t != e->t) return 0;
+    float px = 0, w = 0, uv = 0, z = 0;
+    int col = 0;
+    for (int k = 0; k < 3; ++k) {
+        const Vert *p = v + k, *q = u + k;
+        /* how far the corner has turned as seen from the eye, in pixels: on the screen that is its shift there, and one close to
+           the eye's own plane, whose place on the screen is thousands of pixels away, counts for what its edges move */
+        const float big = fmaxf(fabsf(p->w), fmaxf(fabsf(p->x), fabsf(p->y)));
+        px = fmaxf(px, fmaxf(fabsf(p->w - q->w), fmaxf(fabsf(p->x - q->x), fabsf(p->y - q->y))) / big * sx);
+        w = fmaxf(w, fabsf(p->w - q->w) / big);
+        z = fmaxf(z, fabsf(p->z - q->z) / fmaxf(fabsf(p->z), 1e-6f));
+        if (d->t) uv = fmaxf(uv, fmaxf(fabsf(p->u - q->u) * (float)d->t->w, fabsf(p->v - q->v) * (float)d->t->h));
+        for (int c = 0; c < 4; ++c) { const int x = abs((&p->r)[c] - (&q->r)[c]); if (x > col) col = x; }
+    }
+    if (px > 0.25f || uv > 0.25f || z > 0.001f || col > 4) return 0;
+    if (note) {
+        g_gst.px = fmaxf(g_gst.px, px); g_gst.w = fmaxf(g_gst.w, w); g_gst.uv = fmaxf(g_gst.uv, uv); g_gst.z = fmaxf(g_gst.z, z);
+        if (col > g_gst.col) g_gst.col = col;
+    }
+    return 1;
+}
+static const Vert *walk_on(Walk *w, int n) { const Vert *v = walk(w); while (n-- > 0 && v) { w->i += 3; v = walk(w); } return v; }
+static void walk_log(const char *who, const Walk *w, const Vert *p, float sx, float sy)
+{
+    static int said;
+    if (!p || said++ > 60) return;
+    host_log("[geo] picture %u, %s: kind %d id %d texture %u eq %d, %.3g pixels:", (unsigned)g_gst.n, who, w->d->kind, w->d->pid,
+             (unsigned)(w->d->t ? w->d->t->id : 0), w->d->eq, (double)walk_area(p, sx, sy) / 2);
+    for (int c = 0; c < 3; ++c)
+        host_log(" (%.6g %.6g %.6g %.6g | %.4g %.4g | %d %d %d %d)", (double)p[c].x, (double)p[c].y, (double)p[c].z, (double)p[c].w, (double)p[c].u, (double)p[c].v,
+                 p[c].r, p[c].g, p[c].b, p[c].a);
+    host_log("\n");
+}
+static void geo_compare(const Frame *f)
+{
+    static Draw *old;
+    const float sx = (float)f->w / 2, sy = (float)f->h / 2;
+    int sh = 0, sh2 = 0;
+    if (!list_make(f, &sh)) return;
+    const u32 n = g_ndraw;
+    free(old);
+    old = malloc(n * sizeof *old + 1);
+    if (!old) return;
+    memcpy(old, g_draw, n * sizeof *old);
+    if (!geo_make(f, &sh2)) return;
+    if (sh != sh2) host_log("[geo] picture %u: only one of the two has shadows\n", (unsigned)g_gst.n), ++g_gst.far;
+    Walk a = {old, old + n, 0}, b = {g_draw, g_draw + g_ndraw, 0};
+    for (;; ++g_gst.tris) {
+        const Vert *v = walk(&a), *u = walk(&b);
+        if (!v && !u) break;
+        if (!walk_same(&a, v, &b, u, sx, 1)) {
+            int i = 0, j = 0;              /* the nearest place where they agree again: i further in the list, j in the SPU's */
+            for (int far = 1; far < 80 && !(i | j); ++far)
+                for (int k = 0; k <= far; ++k) {
+                    Walk x = a, y = b;
+                    const Vert *p = walk_on(&x, k), *q = walk_on(&y, far - k);
+                    if (walk_same(&x, p, &y, q, sx, 0)) { i = k; j = far - k; break; }
+                }
+            if (!(i | j)) {
+                walk_log("from here on not the same, the list's", &a, v, sx, sy);
+                walk_log("from here on not the same, the SPU's ", &b, u, sx, sy);
+                ++g_gst.far;
+                return;
+            }
+            for (int k = 0; k < i + j; ++k) {
+                Walk *w = k < i ? &a : &b;
+                const Vert *p = walk(w);
+                if (!p) continue;
+                if (walk_area(p, sx, sy) < 0.02f) ++g_gst.none;
+                else ++g_gst.far, walk_log(k < i ? "only in the list" : "only from the SPU", w, p, sx, sy);
+                w->i += 3;
+            }
+            v = walk(&a); u = walk(&b);
+            if (!v || !u) break;
+            walk_same(&a, v, &b, u, sx, 1);
+        }
+        a.i += 3;
+        b.i += 3;
+    }
 }
 
 /* until the chip has reached the label of the last picture it was given */
@@ -604,6 +777,24 @@ static u32 refuse(const char *why)
     return 0;
 }
 
+u32 w2c_port_gpu_geo(struct w2c_port *p, u32 at)
+{
+    (void)p;
+    GeoJob *j = &g_geo;
+    if (g_state <= 0 || !ps3_spu_count() || !mem_ok(at, 4 * GEO_WORDS)) return 0;
+    ps3_spu_finish_job(SPU_JOB_GEO);             /* one nobody asked for still reads the job */
+    for (u32 i = 0; i < GEO_WORDS; ++i) ((u32 *)j)[i] = ld32(at + 4 * i);
+    if (!mem_ok(j->ev, 12ull * j->nev + GEO_PAST) || !mem_ok(j->par, 4ull * j->npar + GEO_PAST) ||
+        !mem_ok(j->binds, 28ull * j->nbinds + GEO_PAST) || !mem_ok(j->mtx, 4ull * j->nmtx + GEO_PAST)) return 0;
+    if (g_pending && g_top > GEO_AT) label_wait();                 /* the chip still reads the vertices there */
+    j->mem_end = (u64)(uintptr_t)g_inst.w2c_memory.data_end;
+    j->vtx = (u64)(uintptr_t)(g_vtx + GEO_AT);
+    j->room = (QUAD - 3 - GEO_AT) * sizeof(Vert);
+    j->runs = (u64)(uintptr_t)g_run;
+    ps3_spu_start_job(SPU_JOB_GEO, j, sizeof *j);
+    return 1;
+}
+
 u32 w2c_port_gpu_draw(struct w2c_port *p, u32 at)
 {
     (void)p;
@@ -615,6 +806,12 @@ u32 w2c_port_gpu_draw(struct w2c_port *p, u32 at)
     if (f.w <= 0 || f.h <= 0 || f.w > MAX_W || f.h > MAX_H) return refuse("its size");
     if (f.filter) return refuse("texture filtering");
     if (!mem_ok(f.tris, (u64)f.count * TRI)) return refuse("its list");
+    if (f.geo) {
+        if (!ps3_spu_finish_job(SPU_JOB_GEO)) return refuse("no answer from the SPU that makes its vertices");
+        const u32 why = g_run[0].bind;
+        if (why) { ++g_gst.refused[why <= GEO_ROOM ? why : 0]; return 0; }
+        ++g_gst.n;
+    }
     /* a picture that stayed on the chip may still be drawing: its vertices, tables and textures are in use until its label */
     if (g_pending) label_wait();
     /* the module waited for the last picture, so the chip uses nothing of it any more */
@@ -624,11 +821,13 @@ u32 w2c_port_gpu_draw(struct w2c_port *p, u32 at)
     }
     for (s32 i = 0; i < f.nretired; ++i) tex_forget(ld32(f.retired + 4 * (u32)i));
     int shadows = 0;
-    if (!list_make(&f, &shadows)) {
+    int (*const make)(const Frame *, int *) = f.geo ? geo_make : list_make;
+    if (f.geo == 2) geo_compare(&f);
+    if (!make(&f, &shadows)) {
         /* too much at once: start over with no texture kept, once */
         tex_forget_all();
         shadows = 0;
-        if (!list_make(&f, &shadows)) return refuse("too many triangles or textures");
+        if (!make(&f, &shadows)) return refuse("too many triangles or textures");
     }
     if (!ps3_room(4096 + g_ndraw * 160)) return refuse("too many draws");
     ++g_frame;
@@ -1065,6 +1264,15 @@ void rsx_gx_report(void)
     if (g_st.held[0] || g_st.held[1])
         host_log("[card] SmoothMotion on the chip: %u ticks and %u pictures between ticks composed there, %u pictures shown from them\n",
                  (unsigned)g_st.held[0], (unsigned)g_st.held[1], (unsigned)g_st.shown_held);
+    const u32 *no = g_gst.refused;
+    if (g_gst.n || no[0] + no[1] + no[2] + no[3] + no[4] + no[5])
+        host_log("[geo] the vertices of %u pictures made by an SPU; not made by it: %u for a command it does not know, %u for the viewport, "
+                 "%u for a material changed inside a primitive, %u for too many materials, %u for too many vertices\n", (unsigned)g_gst.n, (unsigned)no[GEO_EVENT],
+                 (unsigned)no[GEO_VIEWPORT], (unsigned)no[GEO_INSIDE], (unsigned)no[GEO_MANY], (unsigned)no[GEO_ROOM]);
+    if (g_gst.tris)
+        host_log("[geo] %u triangles compared: %u only one way has, and %u without a surface; the others differ at most by %.4f pixels, %.2g of w, %.2g of the depth, "
+                 "%.4f texels and %d of 255 in a colour\n", (unsigned)g_gst.tris, (unsigned)g_gst.far, (unsigned)g_gst.none, (double)g_gst.px, (double)g_gst.w,
+                 (double)g_gst.z, (double)g_gst.uv, g_gst.col);
     host_log("[rsx] the processor's slowest wait for the chip: %.2f ms (the mean above is the chip's time less what the processor did meanwhile)\n",
              (double)g_st.wait_max * ms * g_st.n);
     memset(&g_st, 0, sizeof g_st);

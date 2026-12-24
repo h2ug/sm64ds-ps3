@@ -44,6 +44,9 @@ void ps3_spu_start(void);
 int ps3_spu_count(void);   /* 0: there are none to use, do the work here */
 void ps3_spu_run(u32 kernel, u32 arg, const void *job, u32 job_size);
 int ps3_spu_wait(void);    /* 0: one did not answer */
+/* a job left on its way, and the wait for it (0: it failed, or there is none). The parameters stay as they are until then. */
+void ps3_spu_start_job(u32 kernel, const void *job, u32 job_size);
+int ps3_spu_finish_job(u32 kernel);
 void ps3_spu_stop(void);   /* before the program ends */
 
 /* meter.c: how busy each processor is, for the on-screen meter (port_core_meter) */

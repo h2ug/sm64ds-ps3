@@ -134,10 +134,32 @@ typedef struct PortGpuFrame {
     const uint32_t *retired;     /* textures that won't be used again */
     int32_t nretired;
     int32_t keep;                /* 1: leave the picture on the chip (see PortGpuCard); nothing is written to fb or cover */
+    int32_t geo;                 /* 1: the triangles are the last gpu_geo's, not the list's; 2: both are there, compare them */
 } PortGpuFrame;
 PORT_HOST_IMPORT(gpu_ready) int32_t port_host_gpu_ready(void);
 PORT_HOST_IMPORT(gpu_draw) int32_t port_host_gpu_draw(const PortGpuFrame *f);
 PORT_HOST_IMPORT(gpu_read) void port_host_gpu_read(uint32_t *fb, uint8_t *cover);
+
+/* A PICTURE'S GEOMETRY MADE BY THE HOST (2026-12-23). gpu_geo() hands over a recorded frame (ntr/gx.cpp, IpRec) with the matrices of
+   the picture wanted, and returns at once: 1, a processor of the host's makes the chip's vertices of it by gx.cpp's own rules
+   (host_ps3/spu/geo.c) while the module goes on; 0, it has none. The record stays as it is until the gpu_draw with geo = 1, which
+   waits for them; if that answers 0 (something the host does not do) the module makes the list as usual and draws that. */
+typedef struct PortGpuGeo {
+    float proj[16];              /* what holds from picture to picture: the projection, */
+    float light[4][6];           /* the lights (direction, colour) and light_mask */
+    float place[4];              /* the viewport: the picture's x is place[0] * x + place[1] * w, y the same with 2 and 3 */
+    float widen;                 /* of x under a perspective projection */
+    const void *ev;              /* IpEv[nev] */
+    uint32_t nev;
+    const uint32_t *par;         /* the commands' words */
+    uint32_t npar;
+    const void *binds;           /* IpBind[nbinds] */
+    uint32_t nbinds;
+    const float *mtx;            /* the words of every matrix command in turn, as this picture has them */
+    uint32_t nmtx;
+    uint32_t light_mask, wdepth;
+} PortGpuGeo;
+PORT_HOST_IMPORT(gpu_geo) int32_t port_host_gpu_geo(const PortGpuGeo *g);
 
 /* THE PICTURE STAYS ON THE CHIP. gpu_card_ok(): 1 if the host can keep a drawn picture and present it from
    there; asked for every frame, and its answer changes only between two pictures (a frame drawn with keep = 1 is answered 2 and written nowhere; the module's 2D then goes into a

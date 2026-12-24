@@ -386,6 +386,9 @@ struct GxGpuFrame {
     //         and leave fb alone. Both answer 1, or 0 when the card cannot
     //         (then the 3D of that one frame is the clear colour).
     int keep;
+    // geo     1: the triangles are not in tris but the host's own (GEOSPU1, gx.cpp geo_start);
+    //         2: in both, to compare. A backend that has none refuses.
+    int geo;
     int settle;
     // slot    with settle 3 (run hunt8, lane GPUINTERP1): 1 the retained tick's
     //         composite, 2 the retained picture between two ticks

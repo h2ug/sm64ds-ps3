@@ -12,7 +12,8 @@
 
 #define SPUS 5   /* a game gets six; one stays free for the system's sake */
 
-extern const u8 spu_kernels_elf[];
+extern const u8 spu_kernels_elf[], spu_geo_bin[];   /* build.py, spu_program */
+extern const u32 spu_geo_bin_size;
 
 static SpuSlot g_slot[SPUS] __attribute__((aligned(128)));
 static sys_spu_thread_t g_thread[SPUS];
@@ -26,15 +27,15 @@ static inline u64 ticks(void) { return __builtin_ppc_get_timebase(); }
 static struct { u64 ticks, worst; u32 jobs; } g_time[8];
 static u64 g_started;
 
-/* A JOB LEFT ON ITS WAY (w2c_port_spu_sub_start): nobody has waited for it yet. Any other job, or another start, waits for it
-   first (one job at a time, and the parameters are reused); what that wait said is kept for the owner's own wait. */
-static int g_open, g_open_waited, g_open_ok;
+/* A JOB LEFT ON ITS WAY (ps3_spu_start_job): nobody has waited for it yet. Any other job, or another start, waits for it first
+   (one job at a time, and the parameters are reused); what that wait said is kept, by the job's kind, for its owner's own. */
+static u32 g_open;
+static int g_open_ok[8];
 static void open_collect(void)
 {
-    if (!g_open) return;
+    const u32 k = g_open;
     g_open = 0;
-    g_open_ok = ps3_spu_wait();
-    g_open_waited = 1;
+    if (k) g_open_ok[k] = ps3_spu_wait();
 }
 
 void ps3_spu_run(u32 kernel, u32 arg, const void *job, u32 job_size)
@@ -46,6 +47,7 @@ void ps3_spu_run(u32 kernel, u32 arg, const void *job, u32 job_size)
         SpuCtl *c = &g_slot[i].ctl;
         c->kernel = kernel; c->part = (u32)i; c->parts = (u32)g_spus; c->arg = arg;
         c->job_ea = (u64)(uintptr_t)job; c->job_size = job_size;
+        c->geo = (u32)(uintptr_t)spu_geo_bin; c->geo_size = spu_geo_bin_size;
         __asm__ volatile("sync");
         sysSpuThreadWriteSignal(g_thread[i], 0, g_seq);
     }
@@ -90,15 +92,31 @@ int ps3_spu_wait(void)
 
 int ps3_spu_count(void) { return g_spus; }
 
+void ps3_spu_start_job(u32 kernel, const void *job, u32 job_size)
+{
+    ps3_spu_run(kernel, 0, job, job_size);
+    g_open = kernel;
+}
+
+int ps3_spu_finish_job(u32 kernel)
+{
+    if (g_open == kernel) open_collect();
+    const int ok = g_open_ok[kernel];
+    g_open_ok[kernel] = 0;
+    return ok;
+}
+
 void ps3_spu_stop(void)
 {
     static int stopped;
     if (!g_group || stopped) return;
     stopped = 1;
-    for (int k = SPU_JOB_SUB; k <= SPU_JOB_BLIT; ++k)
+    static const char *const name[] = {[SPU_JOB_SUB] = "bottom screen", [SPU_JOB_MIX] = "sound", [SPU_JOB_BLIT] = "top screen's blit",
+                                       [SPU_JOB_GEO] = "geometry"};
+    for (int k = SPU_JOB_SUB; k <= SPU_JOB_GEO; ++k)
         if (g_time[k].jobs)
             host_log("[spu] %s: %u jobs, mean %.0f microseconds, worst %.0f, %.0f ms in all\n",
-                     k == SPU_JOB_SUB ? "bottom screen" : k == SPU_JOB_MIX ? "sound" : "top screen's blit", (unsigned)g_time[k].jobs,
+                     name[k], (unsigned)g_time[k].jobs,
                      (double)g_time[k].ticks / g_time[k].jobs / 79.8, (double)g_time[k].worst / 79.8,
                      (double)g_time[k].ticks / 79800.0);
     g_spus = 0;
@@ -166,26 +184,13 @@ u32 w2c_port_spu_sub_start(struct w2c_port *p, u32 at, u32 n)
 {
     (void)p;
     open_collect();
-    g_open_waited = 0;
+    g_open_ok[SPU_JOB_SUB] = 0;
     if (!sub_job_take(at, n)) return 0;
-    ps3_spu_run(SPU_JOB_SUB, 0, &g_subjob, sizeof g_subjob);
-    g_open = 1;
+    ps3_spu_start_job(SPU_JOB_SUB, &g_subjob, sizeof g_subjob);
     return 1;
 }
 
-u32 w2c_port_spu_sub_wait(struct w2c_port *p)
-{
-    (void)p;
-    if (g_open) {
-        g_open = 0;
-        return (u32)ps3_spu_wait();
-    }
-    if (g_open_waited) {
-        g_open_waited = 0;
-        return (u32)g_open_ok;
-    }
-    return 0;
-}
+u32 w2c_port_spu_sub_wait(struct w2c_port *p) { (void)p; return (u32)ps3_spu_finish_job(SPU_JOB_SUB); }
 
 u32 w2c_port_spu_sub(struct w2c_port *p, u32 at, u32 n)
 {

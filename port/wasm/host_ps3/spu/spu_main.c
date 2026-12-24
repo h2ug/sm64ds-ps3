@@ -61,6 +61,12 @@ int main(uint64_t slot_ea, uint64_t a1, uint64_t a2, uint64_t a3)
         case SPU_JOB_MIX: mix_run(ctl.job_ea, ctl.job_size, ctl.part, ctl.parts); break;
         case SPU_JOB_SUB: sub_run(ctl.job_ea, ctl.part, ctl.parts); break;
         case SPU_JOB_BLIT: blit_run(ctl.job_ea, ctl.part, ctl.parts); break;
+        case SPU_JOB_GEO:   /* work for one; its program comes into the arena, where build.py linked it for */
+            if (ctl.part) break;
+            dma_get(arena, ctl.geo, (ctl.geo_size + 15) & ~15u);
+            spu_sync();
+            ((void (*)(uint64_t))(uintptr_t)arena)(ctl.job_ea);
+            break;
         }
         done.ticks = (uint32_t)(t0 - spu_readch(SPU_RdDec));
         done.done = seq;

@@ -64,11 +64,29 @@ typedef struct {
     uint32_t w[SJ_WORDS];
 } __attribute__((aligned(16))) SubJob;
 
+#define SPU_JOB_GEO 5    /* a recorded frame's geometry -> the chip's vertices (geo.c), parameters: GeoJob */
+#define GEO_RUNS 2048
+#define GEO_WDEPTH (1.0f / 256.0f)
+enum { GEO_EVENT = 1, GEO_VIEWPORT, GEO_INSIDE, GEO_MANY, GEO_ROOM };   /* why it could not */
+/* It leaves four words for each run of triangles that are drawn alike, {first vertex, POLYGON_ATTR, texture's index or ~0,
+   triangles so far that were not wholly behind the camera}, from runs[1] on, one more where the last ends, and in runs[0]
+   {runs, vertices, why not}. */
+typedef struct {
+    float proj[4][4], light[4][6], place[4], widen;                                       /* the module's words (port_host.h, */
+    uint32_t ev, nev, par, npar, binds, nbinds, mtx, nmtx, light_mask, wdepth;            /* PortGpuGeo), in its order */
+    uint32_t room;                     /* bytes for the vertices */
+    uint64_t mem_end, vtx, runs;
+} __attribute__((aligned(16))) GeoJob;
+#define GEO_WORDS 55                   /* of them the module's */
+#define GEO_PAST (8192 + 128)          /* what may be fetched past a list's end */
+
 /* one per SPU, on a line of its own (the SPU reads and writes whole lines) */
 typedef struct {
     uint32_t kernel, part, parts, arg;
     uint64_t job_ea;              /* the kernel's own parameters, if it has some */
-    uint32_t job_size, pad[25];
+    uint32_t job_size;
+    uint32_t geo, geo_size;       /* geo.c's program, which its SPU fetches */
+    uint32_t pad[23];
 } SpuCtl;
 
 /* written by the SPU alone, on a second line */

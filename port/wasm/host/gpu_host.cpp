@@ -134,6 +134,7 @@ int backend(const ntr::GxGpuFrame *f)
     g.retired = retired;
     g.nretired = ntr::gx_take_retired_textures(retired, 256);
     g.keep = f->keep ? 1 : 0;
+    g.geo = f->geo;
     if (!port_host_gpu_draw(&g)) return 0;
     if (g.keep) {
         g_kept = 1;

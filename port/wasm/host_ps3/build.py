@@ -270,20 +270,29 @@ def number_functions(out, w2c):
 def spu_program(objd):
     """The SPUs' program (spu/*.c) built with their own compiler and laid into an assembly file the PS3 program
     links as data (spu_kernels_elf, spu_pool.c). Made again only when a source is newer."""
-    spu = os.path.join(HERE, "spu")
-    srcs = [os.path.join(spu, f) for f in sorted(os.listdir(spu)) if f.endswith(".c")]
+    spu, tool = os.path.join(HERE, "spu"), os.path.join(PS3DEV, "spu", "bin", "spu-")
+    srcs = [os.path.join(spu, f) for f in sorted(os.listdir(spu)) if f.endswith(".c") and f != "geo.c"]
     deps = [os.path.join(spu, f) for f in os.listdir(spu)]
     elf, out = os.path.join(objd, "spu_kernels.elf"), os.path.join(objd, "spu_kernels.s")
     if not os.path.exists(out) or os.path.getmtime(out) < max(map(os.path.getmtime, deps)):
         # the linker writes the file's name into it: without the folder. What debuggers want has this machine's folders in it too.
-        gen.run([os.path.join(PS3DEV, "spu", "bin", "spu-gcc"), "-O3", "-Wall", "-ffp-contract=off", "-ffunction-sections", "-I" + spu,
-                 "-I" + os.path.join(PS3DEV, "spu", "include"), "-o", os.path.basename(elf)] + srcs + ["-Wl,--gc-sections,--strip-all"], cwd=objd)
+        flags = ["-O3", "-Wall", "-ffp-contract=off", "-ffunction-sections", "-I" + spu, "-I" + os.path.join(PS3DEV, "spu", "include"), "-Wl,--gc-sections"]
+        gen.run([tool + "gcc", *flags, "-o", os.path.basename(elf), *srcs], cwd=objd)
+        # geo.c does not fit beside the others: linked by itself for the arena, where spu_main.c fetches it; what it calls is theirs
+        names = dict((w[2], int(w[0], 16)) for w in map(str.split, gen.run([tool + "nm", elf]).stdout.splitlines()) if len(w) == 3)
+        size = int(re.search(r"#define ARENA_SIZE (\w+?)u?\n", open(os.path.join(spu, "kernel.h")).read()).group(1), 0)
+        with open(os.path.join(objd, "spu_geo.ld"), "w") as f:
+            f.write("SECTIONS { . = %#x; .code : { *(.text.geo_run) *(.text*) *(.rodata*) *(.data*) } .bss : { *(.bss*) *(COMMON) } }\n"
+                    "ASSERT(. <= %#x, \"geo.c does not fit into the arena\")\n" % (names["arena"], names["arena"] + size))
+        gen.run([tool + "gcc", *flags, "-nostdlib", "-fno-tree-loop-distribute-patterns", "-Wl,-e,geo_run,-R,spu_kernels.elf,-T,spu_geo.ld", "-o", "spu_geo.elf", os.path.join(spu, "geo.c"), "-lgcc"], cwd=objd)
+        gen.run([tool + "objcopy", "-O", "binary", "-j", ".code", "spu_geo.elf", "spu_geo.bin"], cwd=objd)
+        gen.run([tool + "strip", elf])
         # an SPU has 256 KB for the program, its tables and its stack; an overflow hangs it without a word
-        used = int(gen.run([os.path.join(PS3DEV, "spu", "bin", "spu-size"), elf]).stdout.split("\n")[1].split()[3])
+        used = int(gen.run([tool + "size", elf]).stdout.split("\n")[1].split()[3])
         if used > 256 * 1024 - 32 * 1024:
             raise SystemExit("spu_kernels.elf takes %d bytes of an SPU's 262144: less than 32 KB left for its stack" % used)
         with open(out, "w") as f:
-            f.write(gen.run([TOOL + "bin2s", "-a", "128", elf]).stdout)
+            f.write(gen.run([TOOL + "bin2s", "-a", "128", elf, os.path.join(objd, "spu_geo.bin")]).stdout)
     return out
 
 
@@ -572,7 +581,7 @@ def main():
         gen_flags, rt_flags, host_flags = gen_flags + near, rt_flags + near, host_flags + near + [
             "-DPS3_PUBLIC=1", "-UPS3_HOME", '-DPS3_HOME="/dev_hdd0/game/%s/USRDIR"' % PUBLIC_ID]
     host_h = ([os.path.join(COMMON, f) for f in ("host.h", "hostmem.h", "pack.h", "cart.h", "testaid.h")] +
-              [os.path.join(HERE, f) for f in ("ps3.h", "first.h", "first_pages.h", "first_font.h")] + [os.path.join(objd, "rsx_shaders.h")])
+              [os.path.join(HERE, f) for f in ("ps3.h", "first.h", "first_pages.h", "first_font.h", "spu/job.h")] + [os.path.join(objd, "rsx_shaders.h")])
 
     def obj(src):
         return os.path.join(objd, os.path.splitext(os.path.basename(src))[0] + ".o")

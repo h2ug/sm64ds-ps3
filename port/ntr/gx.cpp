@@ -7424,6 +7424,8 @@ void gx_finish_readback(void)
 }
 void gx_aa_note_changed(unsigned long long n) { g_aa_changed += n; }
 
+static int g_geo_on;          /* GEOSPU1: this picture's triangles are the host's (1; 2: and in g.tris as well), see geo_start */
+static void geo_undo();
 void gx_render(Framebuffer &fb) {
     /* kept grids stay kept only for a frame the card draws whole */
     if (!g.grids.empty() &&
@@ -7534,8 +7536,8 @@ void gx_render(Framebuffer &fb) {
        herself. The flag is per frame (hardware clears it on the frame clear and
        on any opaque write), so the clear below is the whole of its lifetime. */
     MaskRow *const tlattr = g_tlattr;
-    bool have_shadow = false;
-    bool have_translucent = false;
+    bool have_shadow = g_geo_on != 0;      /* not known then: the planes are made ready in any case */
+    bool have_translucent = g_geo_on != 0;
     for (const GxTriangle &t : g.tris) {
         if (t.mode == 3) have_shadow = true;
         if (t.translucent) have_translucent = true;
@@ -7580,7 +7582,7 @@ void gx_render(Framebuffer &fb) {
     fog_latch();
     g_toon_shade = 0;
     {
-        size_t n2 = g.grid_mode2;
+        size_t n2 = g.grid_mode2 + (g_geo_on != 0);
         for (const GxTriangle &t : g.tris)
             if (t.mode == 2) ++n2;
         if (n2) g_toon_shade = gx_toon_table(g_toon8);
@@ -7735,7 +7737,16 @@ void gx_render(Framebuffer &fb) {
             f.pre = g_aa_src;
             f.pre_needed = capture_may_read() ? 1 : 0;
         }
-        if (g_gpu_opaque(&f) == 2) {
+        f.geo = g_geo_on;
+        int drew = g_gpu_opaque(&f);
+        if (drew != 2 && f.geo == 1) {
+            geo_undo();
+            f.geo = 0;
+            f.tris = g.tris.data();
+            f.count = g.tris.size();
+            drew = g_gpu_opaque(&f);
+        }
+        if (drew == 2) {
             gpu_full = 1;
             g_planes_stale = 1;
             if (g_cp_pending && gpu_out.kept) {
@@ -8961,6 +8972,7 @@ struct IpRec {
     /* FADEFLASH1: the events [screen_ev0, screen_ev1) were drawn fixed to the screen (the fader wipe's mesh, see
        gx_interp_screen_begin): a picture between ticks blends their matrices straight with tick N-1's range */
     uint32_t screen_ev0 = 0, screen_ev1 = 0;
+    int proj_back = 0;           // GEOSPU1: the projection was popped, restored or reset somewhere (not in mtx)
 };
 
 IpRec g_ipr[3];
@@ -9253,6 +9265,7 @@ void ip_rec_bind_now() {
 void ip_build_groups(IpRec &r) {
     r.groups.clear();
     r.mtx.clear();
+    r.proj_back = 0;
     r.ev_group.assign(r.sealed, -1);
     int cur = -1;
     bool geom = false;
@@ -9275,6 +9288,7 @@ void ip_build_groups(IpRec &r) {
     for (uint32_t i = 0; i < r.sealed; ++i) {
         const IpEv &e = r.ev[i];
         if (e.kind == IPK_BIND) run_bind = (int)e.off;
+        if (e.mode == MTX_PROJ && e.kind == IPK_CMD && (e.cmd == 0x12 || e.cmd == 0x14 || e.cmd == 0x15)) r.proj_back = 1;
         if (e.kind == IPK_CMD && ip_is_mtx(e.cmd) && (cur < 0 || geom)) {
             close();
             IpGroup G;
@@ -10338,78 +10352,102 @@ void gx_world_draw(const int32_t view[12]) {
     world_emit(view, 1.0f);
 }
 
-int gx_interp_begin(float alpha) {
-    if (g_ip_open || !gx_interp_ready()) return 0;
-    const uint64_t z0 = g_gxz_on > 0 ? port_host_tb() : 0;
-    if (alpha < 0) alpha = 0;
-    if (alpha > 1) alpha = 1;
-    const IpRec &C = g_ipr[g_ip_c];
-    const IpRec &P = g_ipr[g_ip_p];
-    IpSaved &s = g_ip_saved;
-    s.g = std::move(g);
-    s.teximage = g_teximage;
-    s.plttbase = g_plttbase;
-    s.seen_pos = g_mtx_seen_pos;
-    s.seen_vec = g_mtx_seen_vec;
-    s.mtx_gen = g_mtx_gen;
-    s.similar = g_mtx_similar;
-    for (int i = 0; i < MTX_RING; ++i) {
-        s.ring[i] = g_mtx_ring[i];
-        s.ring_gen[i] = g_mtx_ring_gen[i];
-        s.ring_sim[i] = g_mtx_ring_sim[i];
+/* The words of matrix command i in the picture at alpha: tick N's own (0), or blended (1: rounded in pp, exact in g_ip_ex). */
+static int ip_mtx_words(const IpRec &C, const IpRec &P, uint32_t i, float alpha, const uint32_t *&pp) {
+    static uint32_t tmp[32], tex_adj[32];
+    const IpEv &e = C.ev[i];
+    const int gi = C.ev_group[i], hot = gx_hot();
+    bool tex_wrapped = false;
+    int ex_on = 0;
+    if (i >= C.screen_ev0 && i < C.screen_ev1) {
+        /* FADEFLASH1: a matrix fixed to the screen blends its words straight with the same event of tick N-1's
+           screen-fixed range (both are camera space, no camera goes in); with no such event it keeps tick N's */
+        const uint32_t k0 = i - C.screen_ev0;
+        if (alpha < 1.0f && e.mode != MTX_PROJ && P.screen_ev1 - P.screen_ev0 == C.screen_ev1 - C.screen_ev0 &&
+            P.screen_ev0 + k0 < P.ev.size()) {
+            const IpEv &pe = P.ev[P.screen_ev0 + k0];
+            if (pe.kind == IPK_CMD && pe.cmd == e.cmd && pe.np == e.np && pe.mode == e.mode) {
+                for (int k = 0; k < e.np; ++k) {
+                    tmp[k] = (uint32_t)ip_lerp(P.par[pe.off + k], pp[k], alpha);
+                    g_ip_ex[k] = (double)(int32_t)P.par[pe.off + k] * (1.0 - alpha) + (double)(int32_t)pp[k] * alpha;
+                }
+                pp = tmp;
+                ex_on = 1;
+            }
+        }
+    } else {
+        const int b = C.blend.empty() ? -1 : C.blend[i];
+        const int b2 = (C.has_p2 && !C.blend2.empty()) ? C.blend2[i] : -1;
+        if (b2 >= 0 && b < 0 && e.mode != MTX_TEX && g_ipr[g_ip_w].valid) {
+            /* a blinking model: N-2 -> N, the picture sits (1 + alpha) / 2 of the way */
+            const IpRec &P2 = g_ipr[g_ip_w];
+            const IpEv &pe = P2.ev[b2];
+            const double w2 = (1.0 + (double)alpha) * 0.5;
+            const int n = e.np < pe.np ? e.np : pe.np;
+            if (e.np == pe.np && e.mode != MTX_PROJ && e.cmd != 0x1B && e.cmd != 0x1C &&
+                ip_rot_blend(&P2.par[pe.off], pp, e.np, w2, tmp, g_ip_ex, true)) {
+                /* INTERPTURN1: a turn past the threshold blends as a turn */
+            } else
+            for (int k = 0; k < e.np; ++k) {
+                tmp[k] = k < n ? (uint32_t)ip_lerp(P2.par[pe.off + k], pp[k], w2) : pp[k];
+                g_ip_ex[k] = k < n ? (double)(int32_t)P2.par[pe.off + k] * (1.0 - w2) +
+                                     (double)(int32_t)pp[k] * w2
+                                   : (double)(int32_t)pp[k];
+            }
+            pp = tmp;
+            ex_on = 1;
+        } else if (b >= 0 && gi >= 0 && C.groups[gi].part && e.np == 12 && alpha < 1.0f && ip_proj_perspective() &&
+                   (ip_sparkle_mode() == 1 || (ip_sparkle_mode() >= 4 && ip_part_twinkle(C.groups[gi], P.groups[C.groups[gi].match])) ||
+                    (ip_sparkle_mode() >= 5 && ip_bind_is_sparkle(C, C.groups[gi].bind)))) {
+            /* INTERP093 I2: a particle keeps tick N's own matrix (size, turn, place): the sparkles twinkle and turn a lot between
+               two ticks and a blend of two billboards' matrices is neither; the point is re-viewed through the blended camera */
+            ip_recamera_trans(pp, tmp);
+            pp = tmp;
+            ex_on = 1;
+        } else if (b >= 0 && (e.mode != MTX_TEX || ip_tex_pair_ok(P, b, e, pp, tex_adj, tex_wrapped))) {
+            const IpEv &pe = P.ev[b];
+            const int n = e.np < pe.np ? e.np : pe.np;
+            /* TEXTBOX2: a step across a texture wrap blends to the matrix with the wrap taken out (tick N's own at alpha 1) */
+            if (e.mode == MTX_TEX && tex_wrapped && alpha < 1.0f) pp = tex_adj;
+            if (hot && e.np == pe.np && e.np <= 16 &&
+                ip_blend_words(&P.par[pe.off], pp, e.np, alpha, e.mode != MTX_TEX && e.mode != MTX_PROJ && e.cmd != 0x1B && e.cmd != 0x1C)) {
+                /* GXHOT1: done, in g_ip_ex */
+            } else if (e.np == pe.np && e.mode != MTX_TEX && e.mode != MTX_PROJ && e.cmd != 0x1B && e.cmd != 0x1C &&
+                ip_rot_blend(&P.par[pe.off], pp, e.np, alpha, tmp, g_ip_ex, true)) {
+                /* INTERPTURN1: a turn past the threshold blends as a turn */
+            } else
+            for (int k = 0; k < e.np; ++k) {
+                tmp[k] = k < n ? (uint32_t)ip_lerp(P.par[pe.off + k], pp[k], alpha)
+                               : pp[k];
+                g_ip_ex[k] = k < n ? (double)(int32_t)P.par[pe.off + k] * (1.0 - alpha) +
+                                     (double)(int32_t)pp[k] * alpha
+                                   : (double)(int32_t)pp[k];
+            }
+            pp = tmp;
+            ex_on = 1;
+        } else if (b == -3 && alpha < 1.0f && ip_proj_perspective()) {
+            ip_recamera_trans(pp, tmp);
+            pp = tmp;
+            ex_on = 1;
+        } else if (b == -2 && alpha < 1.0f && ip_proj_perspective()) {
+            /* at alpha 1 the blended camera IS tick N's and the
+               re-view is the identity: skip it, so the last picture
+               of a tick is the tick's own to the bit */
+            ip_recamera(pp, e.np, tmp);
+            pp = tmp;
+            ex_on = 1;
+        }
     }
-    s.rec = g_ip_rec;
-    g_ip_rec = 0;
-    g_ip_open = 1;
+    return ex_on;
+}
 
-    g = C.start;
-    /* MENUINTERP2: the replay starts from the tick's own wide-page answer (the callback reads ROM state and must not be asked again) */
-    g_ip_sprite_saved = g_menu_sprite;
-    g_menu_sprite = 0;
-    g_ip_sprxf_saved_on = g_menu_sprxf_on;
-    g_menu_sprxf_on = 0;
-    if (C.mw_eval) {
-        g.mw_eval = 1; g.mw_on = C.mw_on; g.mw_zoom = C.mw_zoom; g.mw_dy = C.mw_dy;
-        g.mw_kx = C.mw_kx; g.mw_tx = C.mw_tx; g.mw_ky = C.mw_ky; g.mw_ty = C.mw_ty;
-        if (g.mw_on) { g.vp_x = 0; g.vp_y = 0; g.vp_w = active_w; g.vp_h = active_h; }
-    }
-    g.tris = std::move(g_ip_tris);
-    g.grids = std::move(g_ip_grids);
-    g.grid_pts = std::move(g_ip_grid_pts);
-    g.grids.clear();
-    g.grid_pts.clear();
-    g.grid_subtris = 0;
-    g.grid_translucent = 0;
-    g.grid_mode2 = 0;
-    g_ip_grid_defer_saved = g_grid_defer;
-    g_grid_defer = grid_defer_wanted();
-    g.strip = std::move(g_ip_strip);
-    g.strip_raw = std::move(g_ip_strip_raw);
-    g.tris.clear();
-    g_ip_gh.clear();
-    g.strip.clear();
-    g.strip_raw.clear();
-    g_teximage = C.start_teximage;
-    g_plttbase = C.start_plttbase;
-    g_ip_rot_stat = IpRotStat{};
+/* The recorded frame's commands through the engine again, with the picture's own matrices: its triangles go into g.tris. */
+static void ip_replay(const IpRec &C, const IpRec &P, float alpha, int pic) {
     g_ip_ref_ok = 0;   // INTERPTURN1: every picture starts with no reference turn
-    g_ip_rot_alpha = alpha;
-    ip_cam_setup(P.view, C.view, alpha);
-    g_ip_group_tri0.assign(C.groups.size(), 0);
-    g_ip_group_tri1.assign(C.groups.size(), 0);
-
-    static int pic = 0;
-    ++pic;
-    g_ip_replaying = 1;
-    g_wm_cursor = 0;          /* SMOOTHWELD1: the replay reads the tick's weld answers from the top */
-    smooth_weld_picture();    /* WELDALL1: an in-between is its own picture for the weld's per-picture answer */
-    if (smooth_cracks_on()) smooth_crack_picture();
-    uint32_t tmp[32];
     int last_group = -1;
     g_hot_ok = 0;
     const int hot = gx_hot();   /* GXHOT1 */
     static const int pdraw = std::getenv("SM64DS_PART_DRAW") ? 1 : 0;
-    const uint64_t z1 = g_gxz_on > 0 ? port_host_tb() : 0;
     for (uint32_t i = 0; i < C.sealed; ++i) {
         const uint64_t zpre = g_gxz_on > 0 ? port_host_tb() : 0;
         const IpEv &e = C.ev[i];
@@ -10434,88 +10472,7 @@ int gx_interp_begin(float alpha) {
                 exec(e.cmd, pp, e.np);
                 break;
             }
-            int ex_on = 0;
-            uint32_t tex_adj[32];
-            bool tex_wrapped = false;
-            if (ip_is_mtx(e.cmd) && e.np <= 32 && i >= C.screen_ev0 && i < C.screen_ev1) {
-                /* FADEFLASH1: a matrix fixed to the screen blends its words straight with the same event of tick N-1's
-                   screen-fixed range (both are camera space, no camera goes in); with no such event it keeps tick N's */
-                const uint32_t k0 = i - C.screen_ev0;
-                if (alpha < 1.0f && e.mode != MTX_PROJ && P.screen_ev1 - P.screen_ev0 == C.screen_ev1 - C.screen_ev0 &&
-                    P.screen_ev0 + k0 < P.ev.size()) {
-                    const IpEv &pe = P.ev[P.screen_ev0 + k0];
-                    if (pe.kind == IPK_CMD && pe.cmd == e.cmd && pe.np == e.np && pe.mode == e.mode) {
-                        for (int k = 0; k < e.np; ++k) {
-                            tmp[k] = (uint32_t)ip_lerp(P.par[pe.off + k], pp[k], alpha);
-                            g_ip_ex[k] = (double)(int32_t)P.par[pe.off + k] * (1.0 - alpha) + (double)(int32_t)pp[k] * alpha;
-                        }
-                        pp = tmp;
-                        ex_on = 1;
-                    }
-                }
-            } else if (ip_is_mtx(e.cmd) && e.np <= 32) {
-                const int b = C.blend.empty() ? -1 : C.blend[i];
-                const int b2 = (C.has_p2 && !C.blend2.empty()) ? C.blend2[i] : -1;
-                if (b2 >= 0 && b < 0 && e.mode != MTX_TEX && g_ipr[g_ip_w].valid) {
-                    /* a blinking model: N-2 -> N, the picture sits (1 + alpha) / 2 of the way */
-                    const IpRec &P2 = g_ipr[g_ip_w];
-                    const IpEv &pe = P2.ev[b2];
-                    const double w2 = (1.0 + (double)alpha) * 0.5;
-                    const int n = e.np < pe.np ? e.np : pe.np;
-                    if (e.np == pe.np && e.mode != MTX_PROJ && e.cmd != 0x1B && e.cmd != 0x1C &&
-                        ip_rot_blend(&P2.par[pe.off], pp, e.np, w2, tmp, g_ip_ex, true)) {
-                        /* INTERPTURN1: a turn past the threshold blends as a turn */
-                    } else
-                    for (int k = 0; k < e.np; ++k) {
-                        tmp[k] = k < n ? (uint32_t)ip_lerp(P2.par[pe.off + k], pp[k], w2) : pp[k];
-                        g_ip_ex[k] = k < n ? (double)(int32_t)P2.par[pe.off + k] * (1.0 - w2) +
-                                             (double)(int32_t)pp[k] * w2
-                                           : (double)(int32_t)pp[k];
-                    }
-                    pp = tmp;
-                    ex_on = 1;
-                } else if (b >= 0 && gi >= 0 && C.groups[gi].part && e.np == 12 && alpha < 1.0f && ip_proj_perspective() &&
-                           (ip_sparkle_mode() == 1 || (ip_sparkle_mode() >= 4 && ip_part_twinkle(C.groups[gi], P.groups[C.groups[gi].match])) ||
-                            (ip_sparkle_mode() >= 5 && ip_bind_is_sparkle(C, C.groups[gi].bind)))) {
-                    /* INTERP093 I2: a particle keeps tick N's own matrix (size, turn, place): the sparkles twinkle and turn a lot between
-                       two ticks and a blend of two billboards' matrices is neither; the point is re-viewed through the blended camera */
-                    ip_recamera_trans(pp, tmp);
-                    pp = tmp;
-                    ex_on = 1;
-                } else if (b >= 0 && (e.mode != MTX_TEX || ip_tex_pair_ok(P, b, e, pp, tex_adj, tex_wrapped))) {
-                    const IpEv &pe = P.ev[b];
-                    const int n = e.np < pe.np ? e.np : pe.np;
-                    /* TEXTBOX2: a step across a texture wrap blends to the matrix with the wrap taken out (tick N's own at alpha 1) */
-                    if (e.mode == MTX_TEX && tex_wrapped && alpha < 1.0f) pp = tex_adj;
-                    if (hot && e.np == pe.np && e.np <= 16 &&
-                        ip_blend_words(&P.par[pe.off], pp, e.np, alpha, e.mode != MTX_TEX && e.mode != MTX_PROJ && e.cmd != 0x1B && e.cmd != 0x1C)) {
-                        /* GXHOT1: done, in g_ip_ex */
-                    } else if (e.np == pe.np && e.mode != MTX_TEX && e.mode != MTX_PROJ && e.cmd != 0x1B && e.cmd != 0x1C &&
-                        ip_rot_blend(&P.par[pe.off], pp, e.np, alpha, tmp, g_ip_ex, true)) {
-                        /* INTERPTURN1: a turn past the threshold blends as a turn */
-                    } else
-                    for (int k = 0; k < e.np; ++k) {
-                        tmp[k] = k < n ? (uint32_t)ip_lerp(P.par[pe.off + k], pp[k], alpha)
-                                       : pp[k];
-                        g_ip_ex[k] = k < n ? (double)(int32_t)P.par[pe.off + k] * (1.0 - alpha) +
-                                             (double)(int32_t)pp[k] * alpha
-                                           : (double)(int32_t)pp[k];
-                    }
-                    pp = tmp;
-                    ex_on = 1;
-                } else if (b == -3 && alpha < 1.0f && ip_proj_perspective()) {
-                    ip_recamera_trans(pp, tmp);
-                    pp = tmp;
-                    ex_on = 1;
-                } else if (b == -2 && alpha < 1.0f && ip_proj_perspective()) {
-                    /* at alpha 1 the blended camera IS tick N's and the
-                       re-view is the identity: skip it, so the last picture
-                       of a tick is the tick's own to the bit */
-                    ip_recamera(pp, e.np, tmp);
-                    pp = tmp;
-                    ex_on = 1;
-                }
-            }
+            const int ex_on = ip_is_mtx(e.cmd) && e.np <= 32 ? ip_mtx_words(C, P, i, alpha, pp) : 0;
             {
                 if (pdraw && gi >= 0 && C.groups[gi].part && e.np == 12 && e.cmd == 0x19) {
                     const double a_ = (int32_t)pp[0] / 4096.0, b_ = (int32_t)pp[1] / 4096.0;
@@ -10590,6 +10547,144 @@ int gx_interp_begin(float alpha) {
         }
     }
     if (last_group >= 0) g_ip_group_tri1[last_group] = (uint32_t)g.tris.size() + g.grid_subtris;
+}
+
+/* GEOSPU1 (2026-12-23): THE PICTURE BETWEEN TWO TICKS, ITS TRIANGLES MADE BY AN SPU (port_host.h, PortGpuGeo). A replay changes
+   nothing but matrices, so they are all that is worked out here; the host's processor goes through the recorded commands with them
+   and writes the chip's vertices itself, and g.tris stays empty. What only a debug switch, the co-op figure or a tall level asks of
+   the triangles keeps the replay, and so does a picture the host refuses (geo_undo). SM64DS_GEO: 1 (default) on, 0 off, 2 both
+   ways, compared by the host. */
+static int geo_start(const IpRec &C, const IpRec &P, float alpha) {
+#if defined(PORT_PLATFORM_WASM)
+    static int want = -1;
+    if (want < 0) {
+        const char *e = std::getenv("SM64DS_GEO");
+        want = std::getenv("SM64DS_TEX_ONLY") || std::getenv("SM64DS_PART_DRAW") ? 0 : e ? std::atoi(e) : 1;
+    }
+    const State &z = C.start;
+    if (!want || !gx_hot() || !tri_direct() || !mtx_texstack() || stargeo_on() || smooth_level() || tall || g_world_n || C.mw_on ||
+        C.proj_back || z.tex_rgba || g_teximage || !gpu_full_probe())
+        return 0;
+    g_ip_ref_ok = 0;                              /* as ip_replay */
+    static std::vector<float> words;
+    words.resize(16 * C.mtx.size());
+    size_t n = 0;
+    for (const int i : C.mtx) {
+        const IpEv &e = C.ev[i];
+        port_host_touch(C.par.data() + e.off + 96);
+        const uint32_t *pp = &C.par[e.off];
+        g_ip_ex_on = ip_mtx_words(C, P, (uint32_t)i, alpha, pp);
+        for (int k = 0; k < e.np; ++k) words[n++] = mtx_word(pp, k);
+        if (e.mode == MTX_PROJ) {                 /* ip_mtx_words asks for the projection */
+            g.mode = MTX_PROJ;
+            exec(e.cmd, pp, e.np);
+        }
+        g_ip_ex_on = 0;
+    }
+    const State &now = g_ip_saved.g;              /* the tick's own run left the frame's viewport there */
+    const float w = (float)active_w, h = (float)active_h;
+    PortGpuGeo j;
+    std::memcpy(j.proj, z.proj.m, sizeof j.proj);
+    static_assert(sizeof z.lights == sizeof j.light, "PortGpuGeo's lights are State's");
+    std::memcpy(j.light, z.lights, sizeof j.light);
+    j.place[0] = (float)now.vp_w / w;
+    j.place[1] = (float)(now.vp_w + 2 * now.vp_x) / w - 1.0f;
+    j.place[2] = (float)now.vp_h / h;
+    j.place[3] = 1.0f - (float)(now.vp_h + 2 * now.vp_y) / h;
+    j.widen = persp_widen();
+    j.ev = C.ev.data(); j.nev = C.sealed;
+    j.par = C.par.data(); j.npar = (uint32_t)C.par.size();
+    j.binds = C.binds.data(); j.nbinds = (uint32_t)C.binds.size();
+    j.mtx = words.data(); j.nmtx = (uint32_t)n;
+    j.light_mask = z.light_mask;
+    j.wdepth = frame_wdepth() ? 1 : 0;
+    const int ok = port_host_gpu_geo(&j);
+    g.proj = z.proj; g.mode = z.mode;
+    if (!ok || want == 2) return ok ? 2 : 0;
+    g.vp_x = now.vp_x; g.vp_y = now.vp_y; g.vp_w = now.vp_w; g.vp_h = now.vp_h;   /* raster_clip */
+    return 1;
+#else
+    (void)C; (void)P; (void)alpha;
+    return 0;
+#endif
+}
+static void geo_undo() {
+    const IpRec &C = g_ipr[g_ip_c];
+    g_geo_on = 0;
+    g.vp_x = C.start.vp_x; g.vp_y = C.start.vp_y; g.vp_w = C.start.vp_w; g.vp_h = C.start.vp_h;
+    g_ip_replaying = 1;
+    ip_replay(C, g_ipr[g_ip_p], g_ip_rot_alpha, 0);
+    g_ip_replaying = 0;
+}
+
+int gx_interp_begin(float alpha) {
+    if (g_ip_open || !gx_interp_ready()) return 0;
+    const uint64_t z0 = g_gxz_on > 0 ? port_host_tb() : 0;
+    if (alpha < 0) alpha = 0;
+    if (alpha > 1) alpha = 1;
+    const IpRec &C = g_ipr[g_ip_c];
+    const IpRec &P = g_ipr[g_ip_p];
+    IpSaved &s = g_ip_saved;
+    s.g = std::move(g);
+    s.teximage = g_teximage;
+    s.plttbase = g_plttbase;
+    s.seen_pos = g_mtx_seen_pos;
+    s.seen_vec = g_mtx_seen_vec;
+    s.mtx_gen = g_mtx_gen;
+    s.similar = g_mtx_similar;
+    for (int i = 0; i < MTX_RING; ++i) {
+        s.ring[i] = g_mtx_ring[i];
+        s.ring_gen[i] = g_mtx_ring_gen[i];
+        s.ring_sim[i] = g_mtx_ring_sim[i];
+    }
+    s.rec = g_ip_rec;
+    g_ip_rec = 0;
+    g_ip_open = 1;
+
+    g = C.start;
+    /* MENUINTERP2: the replay starts from the tick's own wide-page answer (the callback reads ROM state and must not be asked again) */
+    g_ip_sprite_saved = g_menu_sprite;
+    g_menu_sprite = 0;
+    g_ip_sprxf_saved_on = g_menu_sprxf_on;
+    g_menu_sprxf_on = 0;
+    if (C.mw_eval) {
+        g.mw_eval = 1; g.mw_on = C.mw_on; g.mw_zoom = C.mw_zoom; g.mw_dy = C.mw_dy;
+        g.mw_kx = C.mw_kx; g.mw_tx = C.mw_tx; g.mw_ky = C.mw_ky; g.mw_ty = C.mw_ty;
+        if (g.mw_on) { g.vp_x = 0; g.vp_y = 0; g.vp_w = active_w; g.vp_h = active_h; }
+    }
+    g.tris = std::move(g_ip_tris);
+    g.grids = std::move(g_ip_grids);
+    g.grid_pts = std::move(g_ip_grid_pts);
+    g.grids.clear();
+    g.grid_pts.clear();
+    g.grid_subtris = 0;
+    g.grid_translucent = 0;
+    g.grid_mode2 = 0;
+    g_ip_grid_defer_saved = g_grid_defer;
+    g_grid_defer = grid_defer_wanted();
+    g.strip = std::move(g_ip_strip);
+    g.strip_raw = std::move(g_ip_strip_raw);
+    g.tris.clear();
+    g_ip_gh.clear();
+    g.strip.clear();
+    g.strip_raw.clear();
+    g_teximage = C.start_teximage;
+    g_plttbase = C.start_plttbase;
+    g_ip_rot_stat = IpRotStat{};
+    g_ip_rot_alpha = alpha;
+    ip_cam_setup(P.view, C.view, alpha);
+    g_ip_group_tri0.assign(C.groups.size(), 0);
+    g_ip_group_tri1.assign(C.groups.size(), 0);
+
+    static int pic = 0;
+    ++pic;
+    g_ip_replaying = 1;
+    g_wm_cursor = 0;          /* SMOOTHWELD1: the replay reads the tick's weld answers from the top */
+    smooth_weld_picture();    /* WELDALL1: an in-between is its own picture for the weld's per-picture answer */
+    if (smooth_cracks_on()) smooth_crack_picture();
+    const uint64_t z1 = g_gxz_on > 0 ? port_host_tb() : 0;
+    g_geo_on = geo_start(C, P, alpha);
+    if (g_geo_on != 1) ip_replay(C, P, alpha, pic);
     g_ip_replaying = 0;
     const uint64_t z2 = g_gxz_on > 0 ? port_host_tb() : 0;
     if (g_world_n) {
@@ -10617,6 +10712,7 @@ void gx_interp_end() {
                      rs.hist[4], rs.hist[5], rs.hist[6], rs.hist[7]);
     }
     IpSaved &s = g_ip_saved;
+    g_geo_on = 0;
     g_hot_ok = 0;   /* GXHOT1 */
     g_ip_tris = std::move(g.tris);
     g_ip_grids = std::move(g.grids);
